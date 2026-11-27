@@ -18,8 +18,23 @@ pub struct Mcp {
 
 impl Mcp {
     pub fn start(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_comos"))
-            .args(["mcp", "--kind", kind, "--project", project])
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        cmd.args(["mcp", "--kind", kind, "--project", project]);
+        Self::spawn(cmd, home, cwd)
+    }
+
+    /// Like `start`, but with a shell between this process and `comos mcp`, as an agent that
+    /// runs its MCP servers through a shell would have.
+    pub fn start_under_shell(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
+        let mut cmd = Command::new("sh");
+        // The trailing `:` keeps sh from exec-ing into comos, so sh stays the parent.
+        cmd.args(["-c", "\"$0\" \"$@\"; :", env!("CARGO_BIN_EXE_comos")])
+            .args(["mcp", "--kind", kind, "--project", project]);
+        Self::spawn(cmd, home, cwd)
+    }
+
+    fn spawn(mut cmd: Command, home: &Path, cwd: &Path) -> Mcp {
+        let mut child = cmd
             .current_dir(cwd)
             .env("COMOS_HOME", home)
             .env_remove("COMOS_ENDPOINT")

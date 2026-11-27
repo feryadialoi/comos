@@ -191,6 +191,8 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
         .envs(proto.env())
         .current_dir(&spec.cwd)
         .env("PWD", &spec.cwd)
+        // Driven by comosd: `comos hook` stays quiet in it (DESIGN.md section 8).
+        .env("COMOS_MANAGED", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -1,5 +1,7 @@
 //! The `comos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod hook;
+
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
@@ -30,6 +32,21 @@ enum Cmd {
         /// Project name for endpoint names; defaults to $COMOS_PROJECT, then the cwd's basename.
         #[arg(long)]
         project: Option<String>,
+    },
+    /// Run by an agent's hooks: hand this session its unread mail (DESIGN.md section 8).
+    Hook {
+        /// Which agent runs this hook; picks the output form its hook system reads.
+        #[arg(long)]
+        kind: AgentKind,
+        /// busy (a turn starts), stop (a turn ends) or idle (wait for mail).
+        #[arg(value_enum)]
+        event: hook::Event,
+        /// Print the daemon's answer as JSON, for an extension (pi, opencode).
+        #[arg(long)]
+        json: bool,
+        /// Longest an idle hook waits, in seconds (default and cap: one day).
+        #[arg(long)]
+        timeout_s: Option<u64>,
     },
     /// List endpoints known to the daemon, or to a paired host.
     Peers {
@@ -186,6 +203,12 @@ async fn run(cmd: Cmd) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
+        Cmd::Hook {
+            kind,
+            event,
+            json,
+            timeout_s,
+        } => hook::run(paths, kind, event, json, timeout_s).await,
         Cmd::Peers { host } => print(
             Client::new(paths)
                 .call("peers", json!({ "host": host }))

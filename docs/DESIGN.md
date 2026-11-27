@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Phases 0 to 4 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), and the mesh between machines over QUIC.
+Status: draft, 2026-11-27. Phases 0 to 5 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, and live nudges through each agent's hooks.
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -203,17 +203,57 @@ be called again. This keeps every tool call under MCP client timeouts (Claude Co
 
 ## 8. Live nudges
 
-A live interactive session does not poll. Each agent's hook system tells it about unread mail at
-turn boundaries:
+A live interactive session does not poll. Each agent's own hook or plugin system runs
+`comos hook --kind <kind> <event>` at turn boundaries, and comosd hands the session its unread
+mail in the form that agent reads. Mail a hook hands over is marked read.
 
-| Agent | Hook | Status |
-|---|---|---|
-| Claude Code | `UserPromptSubmit` and `Stop` hooks run `comos hook` which prints unread count | known to work (same pattern as MemoryOS) |
-| Codex | `~/.codex/hooks.json` | `SessionStart` exists here; turn-level events unverified |
-| agy, opencode, pi | plugin / extension systems | unverified, fallback is agent calls `comos_inbox` |
+Events (the `nudge` RPC):
 
-The `Stop` hook can also block the stop when an `ask` addressed to this session is unanswered,
-so a live Claude session answers before going idle.
+- `busy`: a turn is starting (the user sent a prompt). Ends any idle watch, so a reply the turn
+  waits for with `comos_wait` is not taken from under it, and returns the waiting mail, which is
+  added to the turn.
+- `stop`: the turn is ending. Returns the waiting mail, for a hook that can keep the turn going.
+- `idle`: the session is idle. Blocks (up to a day) until mail arrives, then returns it, for a
+  hook that can start a turn by itself. One watch per endpoint: a newer `idle` or a `busy` ends
+  the older one.
+
+### 8.1 Per agent, as built and checked against each real CLI (phase 5)
+
+| Agent | Where | Events | Idle session answers by itself |
+|---|---|---|---|
+| Claude Code | settings `hooks`: SessionStart and Stop run `idle` with `"async": true, "asyncRewake": true, "timeout": 86400`; UserPromptSubmit runs `busy` | idle: mail on stderr, exit 2 wakes the session. busy: mail on stdout, added to the prompt | yes |
+| pi | extension `integrations/pi/comos.ts`: `idle` from `session_start` and `agent_settled`, `busy` from `before_agent_start` | mail arrives as `pi.sendMessage(..., { triggerTurn: true })` | yes |
+| opencode 2.2 | plugin `integrations/opencode/comos.ts`: `idle` from `experimental.idle`, `busy` from the `prompt` hook | mail arrives as `ctx.session.synthetic`, which starts a turn; busy mail goes into that turn's context | yes, once the session has had one turn (the plugin learns its session id then) |
+| Codex | `hooks.json`: UserPromptSubmit runs `busy`, Stop runs `stop` | `additionalContext`; `{"decision":"block","reason":...}` keeps the turn going | no: mail waits for the next prompt or turn end |
+| agy | `hooks.json`: Stop runs `stop` | `{"decision":"continue","reason":...}` keeps the turn going | no: mail waits for the end of the next turn |
+
+Which session a hook belongs to: a hook names no endpoint. Every `comos mcp` registers its
+process ancestry; a hook sends its own, and comosd picks the endpoint whose `comos mcp` parent
+(the agent process) is the hook's parent or grandparent (a shell may sit in between). Only the
+parent counts: a terminal multiplexer that starts agents without a shell (Rex, tmux) is the
+grandparent of every agent's MCP server, so matching on it would hand one session another's
+mail. That happened in the first done-check run and is now a unit test. `comos mcp` must be
+started by the agent directly, not through a wrapper shell.
+
+Woken turns and workers run with `COMOS_MANAGED=1`: their hooks stay quiet, because their mail
+is their prompt. A hook never fails the agent's turn: no daemon or no endpoint means no output.
+
+Found by running the real CLIs:
+
+- Claude's `asyncRewake` hook wakes an idle interactive session (exit 2, stderr delivered); a
+  `timeout` of 3600 s was honored past the 600 s default. The rewake shows as "Stop hook
+  feedback" in the transcript.
+- Codex reads project `.codex/hooks.json` and asks the user to trust new or changed hooks once.
+- agy reads project `.agents/hooks.json`; MCP servers come only from its global config or an
+  installed plugin (a project `.agents/plugins/` folder was not loaded).
+- opencode's `experimental.idle` event carries `background: []`, a list, so testing it as a flag
+  skips every session. The plugin loads from `~/.config/opencode/plugins/` or the project's
+  `.opencode/plugins/`; the Homebrew `opencode` 2.1.4 lacks these hooks, 2.2.5 has them.
+- pi's extension runs `comos hook` as a direct child; pi's MCP needs `-e builtin:mcp` where
+  settings disable it.
+
+Not built: an idle wake for Codex (`codex queue` exists; whether it reaches a standalone TUI is
+unverified) and for agy (no local push path found).
 
 ## 9. Control plane
 
@@ -412,7 +452,10 @@ crates/
   workers/   persistent workers over each CLI's control protocol
   mesh/      comosd to comosd over QUIC, pinned certificates
   mcp/       stdio MCP server
-  cli/       the comos binary, wires everything
+  cli/       the comos binary, wires everything (`comos hook` for live nudges)
+integrations/
+  pi/        pi extension for live nudges
+  opencode/  opencode plugin for live nudges
 ```
 
 Dependencies planned: tokio, serde, serde_json, uuid (v7), time, rusqlite (bundled), rmcp,
@@ -427,7 +470,7 @@ clap, tracing, thiserror. quinn, rustls (ring) and rcgen for the mesh.
 | 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs. Done 2026-11-27: 20/20 pairs with the real CLIs, plus session resume by endpoint name for all 5 kinds |
 | 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the comos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
 | 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply. Done 2026-11-27: `claude -p` (Haiku) on the Mac, using only the comos tools, asked `pi@@vps`; the VPS woke pi on its fast tier (`opencode-go/claude-haiku-5-5`) and the reply `391` came back from `pi.work.2@vps` on the same thread. The reverse also passed: claude on the VPS asked `claude@@mac`, which has no listener (NAT), over the connection the Mac dialed |
-| 5 | hooks for live nudges per agent | a live session answers an ask without the user typing |
+| 5 | hooks for live nudges per agent | a live session answers an ask without the user typing. Done 2026-11-27: `claude -p` (Haiku), using only the comos tools, asked `claude@live`, an idle interactive Claude Code session started beside a live pi session in the same terminal; its `asyncRewake` hook woke it and the reply `210` came back from `claude.live.1` with no typing. Live pi and opencode sessions also answered asks while idle, and Codex and agy answered asks that arrived mid-turn through their Stop hooks |
 
 ## 15. Decisions
 

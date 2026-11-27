@@ -58,6 +58,7 @@ impl State {
                 "session": self.cfg.session,
                 "cwd": self.cfg.cwd,
                 "name": self.cfg.endpoint,
+                "pids": comos_daemon::lineage::ancestry(),
             }),
         )
         .await?;

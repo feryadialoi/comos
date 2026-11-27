@@ -19,6 +19,7 @@ use uuid::Uuid;
 
 mod control;
 mod mesh;
+mod nudge;
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -55,6 +56,8 @@ struct Daemon {
     workers: Mutex<HashMap<String, control::WorkerSlot>>,
     /// Paired hosts and their QUIC connections (DESIGN.md section 12.1).
     mesh: mesh::MeshState,
+    /// Which endpoint a hook belongs to, and the armed idle watches (DESIGN.md section 8).
+    nudges: nudge::NudgeState,
 }
 
 /// What a wake needs, decided while the store lock is held.
@@ -125,6 +128,7 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         waking: Mutex::new(HashSet::new()),
         workers: Mutex::new(HashMap::new()),
         mesh,
+        nudges: nudge::NudgeState::default(),
     });
     daemon.start_mesh()?;
 
@@ -161,6 +165,9 @@ struct RegisterParams {
     session: Option<String>,
     cwd: Option<String>,
     name: Option<String>,
+    /// The registering `comos mcp`'s ancestry, nearest first, so its agent's hooks find it.
+    #[serde(default)]
+    pids: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -267,6 +274,7 @@ impl Daemon {
             write.write_all(&buf).await?;
         }
         if let Some(name) = registered {
+            self.nudges.disconnected(&name);
             if let Err(e) = self
                 .store()
                 .set_live(&name, false, OffsetDateTime::now_utc())
@@ -299,6 +307,7 @@ impl Daemon {
                 self.wait(p).await
             }
             "log" => self.log(params(req.params)?),
+            "nudge" => self.nudge(params(req.params)?).await,
             "spawn" => self.spawn_worker(params(req.params)?),
             "dispatch" => self.dispatch_task(params(req.params)?),
             "status" => self.status(params(req.params)?),
@@ -333,6 +342,7 @@ impl Daemon {
             )
             .map_err(store_err)?;
         eprintln!("comosd: {} registered", ep.name);
+        self.nudges.registered(&ep.name, p.pids);
         *registered = Some(ep.name.clone());
         to_value(ep)
     }
@@ -698,6 +708,8 @@ impl Daemon {
             .current_dir(&job.cwd)
             // Some CLIs (opencode) start their MCP servers in $PWD, not in their own cwd.
             .env("PWD", &job.cwd)
+            // Its mail is its prompt: `comos hook` stays quiet in it (DESIGN.md section 8).
+            .env("COMOS_MANAGED", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

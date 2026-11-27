@@ -1,0 +1,125 @@
+//! Process ancestry, used to find which endpoint a hook belongs to (DESIGN.md section 8).
+//!
+//! An agent starts its `comos mcp` server as a direct child, and its hooks as children too
+//! (sometimes through a shell). So the agent is the MCP server's parent, and that parent must
+//! appear among a hook's first ancestors. `comos mcp` registers its ancestry; `comos hook` sends
+//! its own.
+//!
+//! Looking further up is wrong: a terminal multiplexer that starts agents without a shell (Rex,
+//! tmux) is the grandparent of every agent's MCP server, so it would match any session.
+
+use std::collections::HashMap;
+use std::process::Command;
+
+/// How far above a hook its agent may sit: the hook itself, a shell, the agent.
+pub const HOOK_LEVEL: usize = 2;
+/// Where the agent sits above `comos mcp`: its parent.
+pub const MCP_LEVEL: usize = 1;
+
+/// This process followed by its ancestors, nearest first, stopping before pid 1. Empty when the
+/// process table cannot be read.
+pub fn ancestry() -> Vec<u32> {
+    let Ok(out) = Command::new("ps").args(["-A", "-o", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    chain(
+        std::process::id(),
+        &parse(&String::from_utf8_lossy(&out.stdout)),
+    )
+}
+
+fn parse(ps: &str) -> HashMap<u32, u32> {
+    ps.lines()
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            Some((it.next()?.parse().ok()?, it.next()?.parse().ok()?))
+        })
+        .collect()
+}
+
+fn chain(start: u32, parents: &HashMap<u32, u32>) -> Vec<u32> {
+    let mut out = vec![start];
+    let mut pid = start;
+    while let Some(&ppid) = parents.get(&pid) {
+        if ppid <= 1 || out.contains(&ppid) {
+            break;
+        }
+        out.push(ppid);
+        pid = ppid;
+    }
+    out
+}
+
+/// The candidate whose agent (the parent of its `comos mcp`) is nearest above `hook`, within
+/// `HOOK_LEVEL`. Ties go to the candidate listed last (the most recent registration).
+pub fn nearest<'a>(
+    hook: &[u32],
+    candidates: impl IntoIterator<Item = (&'a str, &'a [u32])>,
+) -> Option<&'a str> {
+    let mut best: Option<((usize, usize), &str)> = None;
+    for (name, chain) in candidates {
+        let Some(score) = hook
+            .iter()
+            .take(HOOK_LEVEL + 1)
+            .enumerate()
+            .find_map(|(i, pid)| {
+                chain
+                    .iter()
+                    .take(MCP_LEVEL + 1)
+                    .position(|p| p == pid)
+                    .map(|j| (i, j))
+            })
+        else {
+            continue;
+        };
+        if best.is_none_or(|(b, _)| score <= b) {
+            best = Some((score, name));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_walks_to_before_init() {
+        let t = parse("  1 0\n 10 1\n 20 10\n 30 20\n junk\n");
+        assert_eq!(chain(30, &t), vec![30, 20, 10]);
+        assert_eq!(chain(99, &t), vec![99]);
+    }
+
+    #[test]
+    fn ancestry_of_this_process_starts_with_it() {
+        let a = ancestry();
+        assert_eq!(a.first(), Some(&std::process::id()));
+    }
+
+    #[test]
+    fn nearest_matches_the_agent_not_the_terminal() {
+        // Two claude sessions (100, 200) under shells (11, 21) in one terminal (5).
+        let mcp_a: &[u32] = &[101, 100, 11, 5];
+        let mcp_b: &[u32] = &[201, 200, 21, 5];
+        let eps = [("a", mcp_a), ("b", mcp_b)];
+        // A hook run by session b directly, and one through a shell.
+        assert_eq!(nearest(&[300, 200, 21, 5], eps), Some("b"));
+        assert_eq!(nearest(&[301, 302, 100, 11, 5], eps), Some("a"));
+        // A session without comos (400) only shares the terminal: no match.
+        assert_eq!(nearest(&[401, 400, 41, 5], eps), None);
+        // Agents a terminal multiplexer (9) starts without a shell share it as grandparent.
+        // A hook of session 600, whose own comos mcp has not registered yet, must not match.
+        let mcp_c: &[u32] = &[501, 500, 9];
+        assert_eq!(nearest(&[601, 600, 9], [("c", mcp_c)]), None);
+        assert_eq!(nearest(&[502, 500, 9], [("c", mcp_c)]), Some("c"));
+        // Two registrations under one agent: the later one wins.
+        let again: &[u32] = &[102, 100, 11, 5];
+        assert_eq!(
+            nearest(&[300, 100], [("a", mcp_a), ("a2", again)]),
+            Some("a2")
+        );
+    }
+}

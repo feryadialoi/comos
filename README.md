@@ -7,10 +7,12 @@ Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi, in every direction.
 Each task carries a tier (`deep`, `standard`, `fast`) that maps to a model per agent,
 for example Opus for planning and Haiku for quick mechanical work.
 
-Status: phase 4. Agents ask and reply through a local daemon, and an `ask` to an agent that is
+Status: phase 5. Agents ask and reply through a local daemon, and an `ask` to an agent that is
 not running wakes it headless. Any agent can also supervise persistent workers of all five kinds:
 spawn, dispatch, watch, steer, approve their permission requests, cancel and kill. Daemons on
-different machines pair over QUIC, so an agent on one machine can ask an agent on another.
+different machines pair over QUIC, so an agent on one machine can ask an agent on another. A live
+session sees its mail through its own hooks, and an idle Claude Code, pi or opencode session
+answers an ask without anyone typing.
 See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use
@@ -81,6 +83,43 @@ comos peers --host vps
 Then any agent can address the other machine: `pi@@vps` (any pi there, woken if none is running),
 `codex@myproject@vps`, or an exact endpoint such as `pi.work.1@vps`.
 
+Live nudges: each agent's hooks run `comos hook`, which hands the session its unread mail. Claude
+Code, pi and opencode also answer while idle; Codex and agy pick mail up at the start or end of a
+turn. `comos mcp` must be registered as a direct command (no wrapper shell): a hook finds its
+session through it.
+
+Claude Code, in `~/.claude/settings.json`:
+
+```json
+{ "hooks": {
+  "SessionStart": [{ "hooks": [{ "type": "command", "command": "comos hook --kind claude idle", "async": true, "asyncRewake": true, "timeout": 86400 }] }],
+  "Stop":         [{ "hooks": [{ "type": "command", "command": "comos hook --kind claude idle", "async": true, "asyncRewake": true, "timeout": 86400 }] }],
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "comos hook --kind claude busy" }] }]
+} }
+```
+
+Codex, in `~/.codex/hooks.json` (Codex asks you to trust them once):
+
+```json
+{ "hooks": {
+  "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "comos hook --kind codex busy", "timeout": 10 }] }],
+  "Stop":             [{ "hooks": [{ "type": "command", "command": "comos hook --kind codex stop", "timeout": 10 }] }]
+} }
+```
+
+agy, as one more entry in `~/.gemini/config/hooks.json`:
+
+```json
+{ "comos": { "Stop": [{ "type": "command", "command": "comos hook --kind agy stop", "timeout": 10 }] } }
+```
+
+pi and opencode (2.2 or later), as an extension and a plugin:
+
+```sh
+cp integrations/pi/comos.ts ~/.pi/agent/extensions/comos.ts
+cp integrations/opencode/comos.ts ~/.config/opencode/plugins/comos.ts
+```
+
 ```sh
 comos peers          # who is registered, and live
 comos log            # recent messages
@@ -98,6 +137,7 @@ crates/workers persistent workers: each CLI's control protocol as one event mode
 crates/mesh    comosd to comosd over QUIC with pinned certificates
 crates/mcp     stdio MCP server
 crates/cli     the comos binary
+integrations   pi extension and opencode plugin for live nudges
 docs/DESIGN.md design draft and decisions
 ```
 
