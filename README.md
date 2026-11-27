@@ -24,6 +24,8 @@ claude mcp add comos -- comos mcp --kind claude
 codex mcp add comos -- comos mcp --kind codex
 agy mcp add comos comos mcp --kind agy
 pi mcp add comos -- comos mcp --kind pi
+# pi: list the tools directly (its default codemode hides them from small models)
+jq '.mcpServers.comos.exposure = "direct"' ~/.pi/agent/mcp.json > /tmp/m && mv /tmp/m ~/.pi/agent/mcp.json
 opencode mcp add    # interactive: a local server running `comos mcp --kind opencode`
 ```
 
@@ -39,6 +41,9 @@ fast = { model = "gemini-3.8-flash-low" }
 
 [tiers.pi]
 fast = { model = "opencode-go/claude-haiku-5-5" }
+
+[wake]
+registered = ["agy", "pi"]  # these load comos from their own MCP config (registered above)
 
 [programs]            # when the daemon's PATH does not include a CLI
 opencode = "/Users/you/.opencode/bin/opencode"

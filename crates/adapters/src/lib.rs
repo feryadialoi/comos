@@ -49,13 +49,19 @@ pub struct Outcome {
 }
 
 /// Whether this kind's CLI can load an MCP server for one session only.
-/// agy and pi read MCP servers only from their own config files, so a woken agy or pi turn
-/// has the comos tools only if the user registered `comos mcp` there.
+/// agy and pi read MCP servers only from their user config (`agy mcp add`, `pi mcp add`); see
+/// [`mcp_from_user_config`].
 pub fn supports_mcp_attach(kind: AgentKind) -> bool {
     matches!(
         kind,
         AgentKind::Claude | AgentKind::Codex | AgentKind::Opencode
     )
+}
+
+/// Kinds whose comos tools come from the user's own MCP config. For these, `McpAttach` only
+/// switches on what that config needs: pi's MCP extension, which pi settings may disable.
+pub fn mcp_from_user_config(kind: AgentKind) -> bool {
+    matches!(kind, AgentKind::Agy | AgentKind::Pi)
 }
 
 /// Whether a fresh session can be given an id up front.
@@ -154,6 +160,12 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             if let Some(id) = req.resume {
                 args.extend([s("--conversation"), s(id)]);
             }
+            if req.mcp.is_some() {
+                // Headless agy auto-denies the "mcp" permission. --settings applies to this
+                // session only and is never saved; `mcp(comos)` alone does not match the tools.
+                let settings = json!({ "permissions": { "allow": ["mcp(comos/*)"] } });
+                args.extend([s("--settings"), settings.to_string()]);
+            }
         }
         AgentKind::Opencode => {
             args.extend([s("run"), s("--format"), s("json")]);
@@ -192,6 +204,11 @@ pub fn build(req: &WakeRequest<'_>) -> Invocation {
             }
             if let Some(id) = req.resume.or(req.new_session) {
                 args.extend([s("--session-id"), s(id)]);
+            }
+            if req.mcp.is_some() {
+                // `"extensions": ["-builtin:mcp"]` in pi settings turns MCP off; -e turns it on
+                // for this run only. The comos server itself comes from ~/.pi/agent/mcp.json.
+                args.extend([s("-e"), s("builtin:mcp")]);
             }
             args.push(s(req.prompt));
         }
@@ -479,6 +496,8 @@ mod tests {
             match kind {
                 AgentKind::Codex => assert!(all.contains("default_tools_approval_mode"), "{all}"),
                 AgentKind::Opencode => assert!(inv.args.contains(&"--standalone".to_owned())),
+                AgentKind::Pi => assert!(inv.args.windows(2).any(|w| w == ["-e", "builtin:mcp"])),
+                AgentKind::Agy => assert!(all.contains("mcp(comos/*)"), "{all}"),
                 _ => {}
             }
         }

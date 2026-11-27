@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Phases 0 to 2 are built: wire types, SQLite store, comosd, `comos mcp`, live delivery, and waking idle agents of all five kinds.
+Status: draft, 2026-11-27. Phases 0 to 2 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, and waking idle agents of all five kinds.
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -153,9 +153,9 @@ reply; a failure becomes an `error` message on the thread with the CLI's own err
 |---|---|---|---|---|---|
 | claude | `claude -p --output-format json -- <prompt>` | `--resume <id>`, fresh gets `--session-id <uuid>` | `result` | `session_id` | `--mcp-config <json> --allowedTools mcp__comos` |
 | codex | `codex exec --json --skip-git-repo-check -s read-only <prompt>` | `codex exec resume <id> ...` | last `agent_message` item | `thread.started.thread_id` | `-c mcp_servers.comos.*` with `default_tools_approval_mode="approve"` |
-| agy | `agy -p <prompt> --output-format json` | `--conversation <id>` | `response` | `conversation_id` | only if registered in agy's user config |
+| agy | `agy -p <prompt> --output-format json` | `--conversation <id>` | `response` | `conversation_id` | `agy mcp add` once, plus `--settings` allowing `mcp(comos/*)` per run |
 | opencode | `opencode run --format json <prompt>` | `--session <id>` | text parts of the last message | `sessionID` | `OPENCODE_CONFIG_CONTENT` plus `--standalone` |
-| pi | `pi -p --mode json <prompt>` | `--session-id <id>` (also used for fresh) | last assistant `message_end` | `session` event `id` | only if registered in pi's user config or a trusted project's `.pi/mcp.json` |
+| pi | `pi -p --mode json <prompt>` | `--session-id <id>` (also used for fresh) | last assistant `message_end` | `session` event `id` | `pi mcp add` once with `"exposure": "direct"`, plus `-e builtin:mcp` per run |
 
 Found by running the real CLIs, not from docs:
 
@@ -166,6 +166,15 @@ Found by running the real CLIs, not from docs:
 - `opencode run` talks to a shared background service that never sees `OPENCODE_CONFIG_CONTENT`;
   `--standalone` starts a private server that does. opencode starts MCP servers in `$PWD`, not
   in its own cwd, so `PWD` must match.
+- agy and pi load MCP servers only from user config, so comos is registered there once and
+  `[wake] registered = ["agy", "pi"]` tells comosd. Headless agy auto-denies the `mcp` permission;
+  a per-session `--settings` allow rule `mcp(comos/*)` fixes it (`mcp(comos)` does not match).
+  pi settings can disable MCP entirely (`"extensions": ["-builtin:mcp"]`); `-e builtin:mcp`
+  enables it for one run. pi's default `codemode` exposure hides MCP tools behind a code tool
+  that small models do not find; `"exposure": "direct"` lists them as normal tools.
+- A woken turn told to answer in its final message may still call `comos_reply` (Claude did once).
+  comosd refuses `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the sender
+  gets one reply, and the wake prompt no longer shows the message id.
 - MCP requires `structuredContent` to be an object. Claude and Codex accepted an array; opencode
   rejected it. Lists are now wrapped as `{"items": [...]}`.
 - A woken turn gets `COMOS_ENDPOINT` (it registers under the name comosd gave it, so it is the same
@@ -375,7 +384,7 @@ clap, tracing, thiserror. quinn and rustls in phase 3.
 |---|---|---|
 | 0 | proto types, this doc | `cargo test` green. Done 2026-11-27 |
 | 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks. Done 2026-11-27: two `claude -p` Haiku sessions, ask routed by `claude@comos-e2e`, reply on the same thread with hops 1 |
-| 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs. 12 of 20 done 2026-11-27: senders claude, codex, opencode to every other kind, plus a resume test that passes for all 5 kinds. The 8 pairs with agy or pi as sender need `comos mcp` in their user-level MCP config |
+| 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs. Done 2026-11-27: 20/20 pairs with the real CLIs, plus session resume by endpoint name for all 5 kinds |
 | 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task |
 | 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply |
 | 5 | hooks for live nudges per agent | a live session answers an ask without the user typing |

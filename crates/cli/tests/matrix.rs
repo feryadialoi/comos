@@ -8,6 +8,8 @@
 //!
 //! The config gives the `fast` tier per kind (and `[programs]` paths); senders use the same tier.
 //! COMOS_MATRIX_SENDERS / COMOS_MATRIX_TARGETS (comma lists) narrow the run.
+//! COMOS_MATRIX_REGISTERED (comma list, such as agy,pi) names kinds whose own MCP config has
+//! `comos mcp`; agy and pi can be senders only when listed there.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -105,6 +107,29 @@ fn run_pair(home: &Path, root: &Path, cfg: &toml::Table, a: AgentKind, b: AgentK
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn sender");
+    // Drain both pipes while the sender runs: pi writes more than a pipe buffer holds and
+    // blocks forever if nobody reads.
+    let drain = |r: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            buf
+        })
+    };
+    let out_reader = drain(
+        child
+            .stdout
+            .take()
+            .map(|r| Box::new(r) as Box<dyn std::io::Read + Send>),
+    );
+    let err_reader = drain(
+        child
+            .stderr
+            .take()
+            .map(|r| Box::new(r) as Box<dyn std::io::Read + Send>),
+    );
     let deadline = Instant::now() + Duration::from_secs(480);
     let status = loop {
         if let Some(s) = child.try_wait().expect("wait") {
@@ -112,15 +137,17 @@ fn run_pair(home: &Path, root: &Path, cfg: &toml::Table, a: AgentKind, b: AgentK
         }
         if Instant::now() > deadline {
             let _ = child.kill();
+            let _ = child.wait();
             break None;
         }
         std::thread::sleep(Duration::from_millis(500));
     };
-    let out = child.wait_with_output().expect("output");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let _ = std::fs::write(cwd.join("sender.stdout"), &out.stdout);
-    let _ = std::fs::write(cwd.join("sender.stderr"), &out.stderr);
+    let out_bytes = out_reader.join().unwrap_or_default();
+    let err_bytes = err_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&out_bytes);
+    let stderr = String::from_utf8_lossy(&err_bytes);
+    let _ = std::fs::write(cwd.join("sender.stdout"), &out_bytes);
+    let _ = std::fs::write(cwd.join("sender.stderr"), &err_bytes);
 
     // The daemon's log is the source of truth: an ask from an A endpoint in this pair's project,
     // answered on the same thread by a B endpoint whose text holds the token.
@@ -202,12 +229,13 @@ fn every_sender_wakes_every_target() {
     std::fs::write(home.join("config.toml"), &cfg_text).expect("config");
     let root = dir.path().join("p");
 
+    let registered = kinds("COMOS_MATRIX_REGISTERED", &[]);
     let senders: Vec<AgentKind> = kinds("COMOS_MATRIX_SENDERS", &AgentKind::ALL)
         .into_iter()
         .filter(|k| {
-            let ok = supports_mcp_attach(*k);
+            let ok = supports_mcp_attach(*k) || registered.contains(k);
             if !ok {
-                eprintln!("skip sender {k}: its CLI cannot attach an MCP server for one run");
+                eprintln!("skip sender {k}: needs comos mcp in its own MCP config and COMOS_MATRIX_REGISTERED");
             }
             ok
         })

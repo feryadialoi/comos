@@ -4,6 +4,7 @@
 //! [wake]
 //! enabled = true        # wake an idle agent for an `ask` (never for a `tell`)
 //! attach_mcp = true     # give woken claude/codex/opencode turns the comos tools
+//! registered = ["agy", "pi"]  # kinds whose own MCP config has `comos mcp` (agy/pi mcp add)
 //!
 //! [limits]
 //! max_concurrent_wakes = 2
@@ -30,6 +31,8 @@ use serde::Deserialize;
 pub struct WakeConfig {
     pub enabled: bool,
     pub attach_mcp: bool,
+    /// Kinds the user registered `comos mcp` for in their own MCP config.
+    pub registered: Vec<AgentKind>,
 }
 
 impl Default for WakeConfig {
@@ -37,7 +40,16 @@ impl Default for WakeConfig {
         WakeConfig {
             enabled: true,
             attach_mcp: true,
+            registered: Vec::new(),
         }
+    }
+}
+
+impl WakeConfig {
+    /// Whether a woken turn of `kind` gets the comos tools.
+    pub fn attaches(&self, kind: AgentKind) -> bool {
+        self.attach_mcp
+            && (comos_adapters::supports_mcp_attach(kind) || self.registered.contains(&kind))
     }
 }
 
@@ -167,6 +179,16 @@ mod tests {
         assert_eq!(cfg.program(AgentKind::Agy), "agy");
         let std = cfg.model_for(AgentKind::Claude, &ModelChoice::default());
         assert_eq!(std.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn registered_kinds_get_the_comos_tools() {
+        let cfg: Config = toml::from_str("[wake]\nregistered = [\"pi\"]\n").expect("parse");
+        assert!(cfg.wake.attaches(AgentKind::Claude));
+        assert!(cfg.wake.attaches(AgentKind::Pi));
+        assert!(!cfg.wake.attaches(AgentKind::Agy));
+        let off: Config = toml::from_str("[wake]\nattach_mcp = false\n").expect("parse");
+        assert!(!off.wake.attaches(AgentKind::Claude));
     }
 
     #[test]

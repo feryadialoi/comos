@@ -20,11 +20,15 @@ impl Drop for Env {
 }
 
 async fn start() -> Env {
+    // Live delivery only; waking real agent CLIs is covered in crates/cli/tests/matrix.rs.
+    start_with("[wake]\nenabled = false\n").await
+}
+
+async fn start_with(config: &str) -> Env {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::new(dir.path().join("c"));
-    // These tests cover live delivery; waking real agent CLIs is covered in crates/cli/tests.
     paths.ensure_home().expect("home");
-    std::fs::write(paths.config(), "[wake]\nenabled = false\n").expect("config");
+    std::fs::write(paths.config(), config).expect("config");
     let p = paths.clone();
     let daemon = tokio::spawn(async move {
         comos_daemon::serve(p).await.expect("serve");
@@ -315,4 +319,52 @@ async fn tell_to_an_idle_agent_is_never_woken() {
         .await
         .expect_err("no live codex");
     assert_eq!(reason(e), "no_live_endpoint");
+}
+
+#[tokio::test]
+async fn a_failed_wake_answers_with_an_error() {
+    // The agent CLI exists but fails: the sender must get an error on the thread, not silence.
+    let env = start_with("[programs]\nclaude = \"/usr/bin/false\"\n").await;
+    let cwd = env.paths.home.display().to_string();
+    let a = Presence::register(
+        &env.paths,
+        json!({ "kind": "codex", "project": "x", "cwd": cwd }),
+    )
+    .await
+    .expect("register");
+    let sent = env
+        .client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": "claude", "kind": "ask", "text": "hi" }),
+        )
+        .await
+        .expect("send");
+    assert_eq!(sent["woken"], json!(true));
+    assert_eq!(sent["to_endpoint"], json!("claude.x.1"));
+    let r = env
+        .client
+        .call(
+            "wait",
+            json!({ "as": a.name, "thread": sent["thread"], "timeout_s": 20 }),
+        )
+        .await
+        .expect("wait");
+    let m = &r["messages"][0];
+    assert_eq!(m["kind"], json!("error"), "{r}");
+    assert_eq!(m["from"], json!("claude.x.1"));
+    assert!(
+        m["body"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("wake failed"),
+        "{m}"
+    );
+    // The woken endpoint stays known (idle) so a later ask by name can try again.
+    let peers = env
+        .client
+        .call("peers", json!({ "kind": "claude" }))
+        .await
+        .expect("peers");
+    assert_eq!(peers[0]["live"], json!(false));
 }
