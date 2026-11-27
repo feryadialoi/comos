@@ -1,0 +1,275 @@
+//! comosd over its real unix socket and real SQLite file. No mocks.
+
+use std::time::Duration;
+
+use comos_daemon::client::ClientError;
+use comos_daemon::{Client, Paths, Presence};
+use serde_json::{Value, json};
+
+struct Env {
+    _dir: tempfile::TempDir,
+    paths: Paths,
+    client: Client,
+    daemon: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Env {
+    fn drop(&mut self) {
+        self.daemon.abort();
+    }
+}
+
+async fn start() -> Env {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let paths = Paths::new(dir.path().join("c"));
+    let p = paths.clone();
+    let daemon = tokio::spawn(async move {
+        comos_daemon::serve(p).await.expect("serve");
+    });
+    let client = Client::new(paths.clone());
+    for _ in 0..100 {
+        if client.call("ping", Value::Null).await.is_ok() {
+            return Env {
+                _dir: dir,
+                paths,
+                client,
+                daemon,
+            };
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("daemon did not start");
+}
+
+async fn register(env: &Env, kind: &str, project: &str) -> Presence {
+    Presence::register(&env.paths, json!({ "kind": kind, "project": project }))
+        .await
+        .expect("register")
+}
+
+fn reason(e: ClientError) -> String {
+    match e {
+        ClientError::Rpc(r) => r.reason().unwrap_or("").to_owned(),
+        other => panic!("expected rpc error, got {other}"),
+    }
+}
+
+#[tokio::test]
+async fn ask_and_reply_between_two_sessions() {
+    let env = start().await;
+    let a = register(&env, "claude", "comos").await;
+    let b = register(&env, "claude", "comos").await;
+    assert_eq!(a.name, "claude.comos.1");
+    assert_eq!(b.name, "claude.comos.2");
+
+    // `claude@comos` from A must reach B, never A itself.
+    let sent = env
+        .client
+        .call("send", json!({ "as": a.name, "to": "claude@comos", "kind": "ask", "text": "2+2?", "tier": "fast" }))
+        .await
+        .expect("send");
+    assert_eq!(sent["to_endpoint"], json!(b.name));
+    let thread = sent["thread"].clone();
+
+    let got = env
+        .client
+        .call("wait", json!({ "as": b.name, "timeout_s": 5 }))
+        .await
+        .expect("wait b");
+    assert_eq!(got["pending"], json!(false));
+    let ask = &got["messages"][0];
+    assert_eq!(ask["body"]["text"], json!("2+2?"));
+    assert_eq!(ask["model"]["tier"], json!("fast"));
+
+    env.client
+        .call(
+            "reply",
+            json!({ "as": b.name, "message_id": ask["id"], "text": "4" }),
+        )
+        .await
+        .expect("reply");
+
+    let back = env
+        .client
+        .call(
+            "wait",
+            json!({ "as": a.name, "thread": thread, "timeout_s": 5 }),
+        )
+        .await
+        .expect("wait a");
+    assert_eq!(back["messages"][0]["body"]["text"], json!("4"));
+    assert_eq!(back["messages"][0]["kind"], json!("reply"));
+    assert_eq!(back["messages"][0]["hops"], json!(1));
+
+    let log = env
+        .client
+        .call("log", json!({ "thread": thread }))
+        .await
+        .expect("log");
+    assert_eq!(log.as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn wait_wakes_when_a_message_arrives() {
+    let env = start().await;
+    let a = register(&env, "pi", "x").await;
+    let b = register(&env, "codex", "x").await;
+    let client = env.client.clone();
+    let b_name = b.name.clone();
+    let waiter = tokio::spawn(async move {
+        let t = std::time::Instant::now();
+        let r = client
+            .call("wait", json!({ "as": b_name, "timeout_s": 20 }))
+            .await
+            .expect("wait");
+        (r, t.elapsed())
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    env.client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": "codex", "kind": "tell", "text": "hi" }),
+        )
+        .await
+        .expect("send");
+    let (r, took) = waiter.await.expect("join");
+    assert_eq!(r["messages"][0]["body"]["text"], json!("hi"));
+    assert!(took < Duration::from_secs(5), "wait took {took:?}");
+}
+
+#[tokio::test]
+async fn wait_times_out_with_pending() {
+    let env = start().await;
+    let a = register(&env, "agy", "x").await;
+    let r = env
+        .client
+        .call("wait", json!({ "as": a.name, "timeout_s": 1 }))
+        .await
+        .expect("wait");
+    assert_eq!(r["pending"], json!(true));
+    assert_eq!(r["messages"], json!([]));
+}
+
+#[tokio::test]
+async fn disconnected_endpoint_is_not_live() {
+    let env = start().await;
+    let a = register(&env, "claude", "x").await;
+    let b = register(&env, "opencode", "x").await;
+    drop(b);
+    // The daemon notices the closed connection asynchronously.
+    let mut last = None;
+    for _ in 0..50 {
+        match env
+            .client
+            .call(
+                "send",
+                json!({ "as": a.name, "to": "opencode@x", "kind": "ask", "text": "?" }),
+            )
+            .await
+        {
+            Err(e) => {
+                last = Some(reason(e));
+                break;
+            }
+            Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    }
+    assert_eq!(last.as_deref(), Some("no_live_endpoint"));
+    let peers = env
+        .client
+        .call("peers", json!({ "kind": "opencode" }))
+        .await
+        .expect("peers");
+    assert_eq!(peers[0]["live"], json!(false));
+}
+
+#[tokio::test]
+async fn reply_only_by_the_addressee_and_within_hop_limit() {
+    let env = start().await;
+    let a = register(&env, "claude", "x").await;
+    let b = register(&env, "pi", "x").await;
+    let c = register(&env, "codex", "x").await;
+    let sent = env
+        .client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": b.name, "kind": "ask", "text": "ping" }),
+        )
+        .await
+        .expect("send");
+
+    let err = env
+        .client
+        .call(
+            "reply",
+            json!({ "as": c.name, "message_id": sent["id"], "text": "no" }),
+        )
+        .await
+        .expect_err("c is not the addressee");
+    assert_eq!(reason(err), "not_addressed_to_you");
+
+    // Ping-pong replies on one thread until the hop limit (6) stops it.
+    let mut last_id = sent["id"].clone();
+    let (mut me, mut other) = (b.name.clone(), a.name.clone());
+    let mut hops = 0;
+    let stopped = loop {
+        match env
+            .client
+            .call(
+                "reply",
+                json!({ "as": me, "message_id": last_id, "text": "pong" }),
+            )
+            .await
+        {
+            Ok(r) => {
+                hops += 1;
+                last_id = r["id"].clone();
+                std::mem::swap(&mut me, &mut other);
+            }
+            Err(e) => break reason(e),
+        }
+        assert!(hops < 20, "hop limit never hit");
+    };
+    assert_eq!(stopped, "hop_limit");
+    assert_eq!(hops, 6);
+}
+
+#[tokio::test]
+async fn second_daemon_refuses_the_same_home() {
+    let env = start().await;
+    let err = comos_daemon::serve(env.paths.clone())
+        .await
+        .expect_err("must refuse");
+    assert!(err.to_string().contains("already holds"), "{err}");
+    env.client
+        .call("ping", Value::Null)
+        .await
+        .expect("first daemon still serves");
+}
+
+#[tokio::test]
+async fn unknown_caller_and_bad_address_are_rejected() {
+    let env = start().await;
+    let a = register(&env, "claude", "x").await;
+    let e = env
+        .client
+        .call(
+            "send",
+            json!({ "as": "ghost.x.1", "to": a.name, "kind": "tell", "text": "boo" }),
+        )
+        .await
+        .expect_err("ghost");
+    assert_eq!(reason(e), "unknown_caller");
+    let e = env
+        .client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": "a@b@c", "kind": "tell", "text": "x" }),
+        )
+        .await
+        .expect_err("bad address");
+    assert!(
+        matches!(e, ClientError::Rpc(ref r) if r.code == -32602),
+        "{e}"
+    );
+}

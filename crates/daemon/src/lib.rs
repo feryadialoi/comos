@@ -1,0 +1,15 @@
+//! comosd: the per-machine daemon (DESIGN.md sections 3, 6 and 12) and the client that reaches it.
+//!
+//! Wire: JSON-RPC 2.0, one JSON object per line, over `$COMOS_HOME/comosd.sock`.
+//! A connection that calls `register` holds that endpoint live until it closes.
+//! Every other call names its caller with the `as` param.
+
+pub mod client;
+pub mod paths;
+pub mod rpc;
+pub mod server;
+
+pub use client::{Client, Presence, ensure_running};
+pub use paths::Paths;
+pub use rpc::RpcError;
+pub use server::serve;

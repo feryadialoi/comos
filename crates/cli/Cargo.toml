@@ -11,8 +11,16 @@ name = "comos"
 path = "src/main.rs"
 
 [dependencies]
-comos-proto.workspace = true
 clap.workspace = true
+comos-daemon.workspace = true
+comos-mcp.workspace = true
+comos-proto.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true }
+
+[dev-dependencies]
+serde_json.workspace = true
+tempfile = "3"
 
 [lints]
 workspace = true

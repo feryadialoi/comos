@@ -1,0 +1,149 @@
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+
+use crate::paths::Paths;
+use crate::rpc::RpcError;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ClientError {
+    #[error("cannot reach comosd at {path}: {source}")]
+    Connect {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("io: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Rpc(#[from] RpcError),
+    #[error("bad response from comosd: {0}")]
+    Protocol(String),
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct Conn {
+    lines: tokio::io::Lines<BufReader<OwnedReadHalf>>,
+    write: OwnedWriteHalf,
+}
+
+impl Conn {
+    async fn open(paths: &Paths) -> Result<Self, ClientError> {
+        let sock = paths.socket();
+        let stream = UnixStream::connect(&sock)
+            .await
+            .map_err(|source| ClientError::Connect {
+                path: sock.display().to_string(),
+                source,
+            })?;
+        let (read, write) = stream.into_split();
+        Ok(Conn {
+            lines: BufReader::new(read).lines(),
+            write,
+        })
+    }
+
+    async fn call(&mut self, method: &str, params: Value) -> Result<Value, ClientError> {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let req = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        let mut buf = serde_json::to_vec(&req).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        buf.push(b'\n');
+        self.write.write_all(&buf).await?;
+        let line = self
+            .lines
+            .next_line()
+            .await?
+            .ok_or_else(|| ClientError::Protocol("comosd closed the connection".into()))?;
+        let mut resp: Value =
+            serde_json::from_str(&line).map_err(|e| ClientError::Protocol(e.to_string()))?;
+        if let Some(err) = resp.get_mut("error").filter(|e| !e.is_null()) {
+            let err: RpcError = serde_json::from_value(err.take())
+                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+            return Err(err.into());
+        }
+        Ok(resp
+            .get_mut("result")
+            .map(Value::take)
+            .unwrap_or(Value::Null))
+    }
+}
+
+/// Stateless client: one connection per call, so calls never queue behind a long `wait`.
+#[derive(Debug, Clone)]
+pub struct Client {
+    paths: Paths,
+}
+
+impl Client {
+    pub fn new(paths: Paths) -> Self {
+        Client { paths }
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
+        Conn::open(&self.paths).await?.call(method, params).await
+    }
+}
+
+/// A registered endpoint. The endpoint stays live while this value (its connection) exists.
+pub struct Presence {
+    _conn: Conn,
+    pub endpoint: Value,
+    pub name: String,
+}
+
+impl Presence {
+    pub async fn register(paths: &Paths, params: Value) -> Result<Self, ClientError> {
+        let mut conn = Conn::open(paths).await?;
+        let endpoint = conn.call("register", params).await?;
+        let name = endpoint
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ClientError::Protocol("register returned no name".into()))?
+            .to_owned();
+        Ok(Presence {
+            _conn: conn,
+            endpoint,
+            name,
+        })
+    }
+}
+
+/// Make sure a daemon answers on the socket, starting `exe daemon` in the background if not.
+pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError> {
+    let client = Client::new(paths.clone());
+    if client.call("ping", Value::Null).await.is_ok() {
+        return Ok(());
+    }
+    paths.ensure_home()?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths.log())?;
+    {
+        use std::os::unix::process::CommandExt;
+        Command::new(exe)
+            .arg("daemon")
+            .env("COMOS_HOME", &paths.home)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log)
+            // Own process group, so the agent's Ctrl-C does not take the daemon down with it.
+            .process_group(0)
+            .spawn()?;
+    }
+    let mut last = None;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        match client.call("ping", Value::Null).await {
+            Ok(_) => return Ok(()),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| ClientError::Protocol("comosd did not start".into())))
+}

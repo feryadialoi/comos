@@ -1,9 +1,11 @@
-//! The `comos` binary. Only `kinds` and `parse` work in phase 0; the rest arrive per DESIGN.md section 14.
+//! The `comos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use comos_daemon::{Client, Paths};
 use comos_proto::{Address, AgentKind};
+use serde_json::{Value, json};
 
 #[derive(Parser)]
 #[command(
@@ -18,6 +20,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Run comosd in the foreground. `comos mcp` starts it on demand.
+    Daemon,
+    /// Stdio MCP server for one agent session. Register it in each agent's MCP config.
+    Mcp {
+        /// Which agent runs this server.
+        #[arg(long)]
+        kind: AgentKind,
+        /// Project name for endpoint names; defaults to $COMOS_PROJECT, then the cwd's basename.
+        #[arg(long)]
+        project: Option<String>,
+    },
+    /// List endpoints known to the daemon.
+    Peers,
+    /// Print recent messages, or one thread.
+    Log {
+        #[arg(long)]
+        thread: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
     /// List the agent kinds ComOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
@@ -25,7 +47,8 @@ enum Cmd {
 }
 
 fn main() -> ExitCode {
-    match Cli::parse().cmd {
+    let cli = Cli::parse();
+    match cli.cmd {
         Cmd::Kinds => {
             for k in AgentKind::ALL {
                 println!("{k}");
@@ -37,10 +60,81 @@ fn main() -> ExitCode {
                 println!("{a:?}");
                 ExitCode::SUCCESS
             }
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
+            Err(e) => fail(e),
         },
+        cmd => match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt.block_on(run(cmd)),
+            Err(e) => fail(e),
+        },
+    }
+}
+
+fn fail(e: impl std::fmt::Display) -> ExitCode {
+    eprintln!("comos: {e}");
+    ExitCode::FAILURE
+}
+
+async fn run(cmd: Cmd) -> ExitCode {
+    let paths = match Paths::from_env() {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    match cmd {
+        Cmd::Daemon => match comos_daemon::serve(paths).await {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => fail(e),
+        },
+        Cmd::Mcp { kind, project } => {
+            let cwd = std::env::current_dir().ok();
+            let project = project
+                .or_else(|| {
+                    std::env::var("COMOS_PROJECT")
+                        .ok()
+                        .filter(|p| !p.is_empty())
+                })
+                .or_else(|| {
+                    cwd.as_ref()
+                        .and_then(|c| c.file_name())
+                        .map(|n| n.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "default".into());
+            let exe = match std::env::current_exe() {
+                Ok(e) => e,
+                Err(e) => return fail(e),
+            };
+            let cfg = comos_mcp::Config {
+                kind,
+                paths,
+                exe,
+                project,
+                session: std::env::var("COMOS_SESSION")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                cwd: cwd.map(|c| c.display().to_string()),
+            };
+            match comos_mcp::serve(cfg).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            }
+        }
+        Cmd::Peers => print(Client::new(paths).call("peers", json!({})).await),
+        Cmd::Log { thread, limit } => {
+            let p = json!({ "thread": thread, "limit": limit });
+            print(Client::new(paths).call("log", p).await)
+        }
+        Cmd::Kinds | Cmd::Parse { .. } => ExitCode::SUCCESS,
+    }
+}
+
+fn print(r: Result<Value, comos_daemon::client::ClientError>) -> ExitCode {
+    match r {
+        Ok(v) => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+            );
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
     }
 }

@@ -1,0 +1,19 @@
+[package]
+name = "comos-mcp"
+description = "comos mcp: stdio MCP server that gives an agent the ComOS tools"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+comos-daemon.workspace = true
+comos-proto.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

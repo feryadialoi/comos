@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Nothing here is built yet except `comos-proto` types.
+Status: draft, 2026-11-27. Phases 0 and 1 are built: wire types, SQLite store, comosd, `comos mcp`, live delivery.
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -345,8 +345,8 @@ clap, tracing, thiserror. quinn and rustls in phase 3.
 
 | Phase | Scope | Done when |
 |---|---|---|
-| 0 | proto types, this doc | `cargo test` green (now) |
-| 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks |
+| 0 | proto types, this doc | `cargo test` green. Done 2026-11-27 |
+| 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks. Done 2026-11-27: two `claude -p` Haiku sessions, ask routed by `claude@comos-e2e`, reply on the same thread with hops 1 |
 | 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs |
 | 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task |
 | 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply |
