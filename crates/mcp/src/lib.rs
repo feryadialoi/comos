@@ -241,6 +241,16 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             state.call_as("wait", p).await.map(summarize)
         }
         "comos_inbox" => state.call_as("inbox", json!({})).await.map(summarize),
+        // Control plane (DESIGN.md 9.4): each maps to the daemon method of the same name.
+        "comos_spawn" | "comos_dispatch" | "comos_steer" | "comos_approve" | "comos_cancel"
+        | "comos_kill" | "comos_status" | "comos_watch" => {
+            let method = name.trim_start_matches("comos_");
+            let mut p = if args.is_object() { args } else { json!({}) };
+            if method == "watch" && p.get("timeout_s").is_none() {
+                p["timeout_s"] = json!(30);
+            }
+            state.call_as(method, p).await
+        }
         other => return Err(format!("unknown tool {other}")),
     };
     r.map_err(|e| e.to_string())
@@ -337,6 +347,84 @@ fn tools() -> Value {
             "name": "comos_inbox",
             "description": "Return unread messages sent to you, without waiting, and mark them read.",
             "inputSchema": { "type": "object", "properties": {} },
+        },
+        {
+            "name": "comos_spawn",
+            "description": "Start a persistent worker agent you supervise. Returns its name. tier picks the model: deep (Opus-class) for planning and review, fast (Haiku-class) for mechanical work.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["claude", "codex", "agy", "opencode", "pi"] },
+                    "tier": tier,
+                    "model": model,
+                    "cwd": { "type": "string", "description": "Working directory; defaults to yours." },
+                },
+                "required": ["kind"],
+            },
+        },
+        {
+            "name": "comos_dispatch",
+            "description": "Give a worker a task. Returns a task id at once; follow it with comos_watch. Tasks queue if the worker is busy.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "worker": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers the worker's permission requests. Default supervisor: you, with comos_approve." },
+                    "wall_s": { "type": "integer", "description": "Cancel the task after this many seconds." },
+                },
+                "required": ["worker", "prompt"],
+            },
+        },
+        {
+            "name": "comos_status",
+            "description": "Workers and their state: starting, idle, busy, awaiting_approval, exited.",
+            "inputSchema": { "type": "object", "properties": { "worker": { "type": "string" } } },
+        },
+        {
+            "name": "comos_watch",
+            "description": "Events of a task after cursor `since` (tool calls, approval_needed with a request_id, turn_ended with the final text). Blocks up to timeout_s (max 50) for new events; pass the returned cursor next time.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string" },
+                    "since": { "type": "integer" },
+                    "timeout_s": { "type": "integer", "minimum": 0, "maximum": 50 },
+                },
+                "required": ["task"],
+            },
+        },
+        {
+            "name": "comos_steer",
+            "description": "Redirect a running task with new instructions. codex and pi take it mid-turn; the others interrupt and continue with it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "task": { "type": "string" }, "text": { "type": "string" } },
+                "required": ["task", "text"],
+            },
+        },
+        {
+            "name": "comos_approve",
+            "description": "Answer a worker's permission request (request_id from an approval_needed event). Only allow what you would run yourself.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "request_id": { "type": "string" },
+                    "allow": { "type": "boolean" },
+                    "note": { "type": "string", "description": "Why, shown to the worker on a deny." },
+                },
+                "required": ["request_id", "allow"],
+            },
+        },
+        {
+            "name": "comos_cancel",
+            "description": "Cancel a queued or running task. The worker stays up for the next task.",
+            "inputSchema": { "type": "object", "properties": { "task": { "type": "string" } }, "required": ["task"] },
+        },
+        {
+            "name": "comos_kill",
+            "description": "Stop a worker process. Its unfinished tasks fail.",
+            "inputSchema": { "type": "object", "properties": { "worker": { "type": "string" } }, "required": ["worker"] },
         },
         {
             "name": "comos_reply",

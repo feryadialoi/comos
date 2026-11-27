@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Phases 0 to 2 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, and waking idle agents of all five kinds.
+Status: draft, 2026-11-27. Phases 0 to 3 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, and the control plane (persistent workers of all five kinds).
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -218,17 +218,30 @@ structured protocol, so it can push a new prompt, interrupt, and route permissio
 
 ### 9.1 Control protocol per agent
 
-ACP (Agent Client Protocol) is the normalized model inside ComOS: `session/new`,
-`session/prompt`, `session/update` stream, `session/cancel`, `session/request_permission`.
-Agents that speak ACP natively are driven directly; the rest get a translator in their adapter.
+ACP's model is the normalized one inside ComOS (prompt, update stream, cancel, permission
+request). `crates/workers` drives each CLI's own protocol and maps it to one `Command` in /
+`Event` out model; no third-party bridge packages. As built and checked against each real CLI
+(2026-11-27):
 
-| Agent | Persistent mode | Translation | Status |
-|---|---|---|---|
-| agy | `agy acp` | none, native ACP | `acp` subcommand verified in `--help` |
-| opencode | `opencode acp` | none, native ACP | `acp` subcommand verified in `--help` |
-| claude | `claude -p --input-format stream-json --output-format stream-json`, permissions via `--permission-prompts` | stream-json to ACP | flags verified in `--help`, cancel semantics unverified |
-| pi | `pi --mode rpc` | pi RPC to ACP | `rpc` mode verified; steer and abort commands unverified |
-| codex | `codex app-server` (marked experimental) | app-server protocol to ACP | subcommand verified in `--help` 0.172.0; protocol not yet read (`codex app-server generate-json-schema` dumps it) |
+| Agent | Process | Prompt / end of turn | Cancel | Steer | Permission requests |
+|---|---|---|---|---|---|
+| agy | `agy acp` | `session/prompt` / its `stopReason` | `session/cancel` | interrupt, then new prompt | `session/request_permission` |
+| opencode | `opencode acp` | same as agy; model by `session/set_config_option` (no `session/set_model`) | `session/cancel` | interrupt, then new prompt | none: its own permission config decides |
+| claude | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | user message / `result` | `interrupt` control request (the result comes back `is_error`, read as cancelled) | interrupt, then new prompt (a mid-turn message only queues) | `can_use_tool` control request |
+| codex | `codex app-server` | `turn/start` / `turn/completed` | `turn/interrupt` with the live turn id | `turn/steer`, in place | `item/*/requestApproval`, with `approvalPolicy: "untrusted"` |
+| pi | `pi --mode rpc` | `prompt` / `agent_settled` | `abort` | `steer`, in place | none: pi does not ask (its docs/security.md) |
+
+Findings from the real runs:
+
+- `claude --permission-prompts host` alone denies gated tools without asking; the host only sees
+  them with `--permission-prompt-tool stdio`.
+- agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
+  worker has the comos tools without any user config. pi still needs `pi mcp add` (phase 2).
+- Workers live in the daemon. When comosd restarts, unfinished tasks are marked failed.
+
+Not built yet from this section: `worktree` per task, `budget.turns`, `done_when`, the
+`worker_default` approvals mode, and the rule that a supervisor cannot grant more than its own
+permission mode allows (comosd does not know the supervisor's mode). `wall_s` is built.
 
 ### 9.2 Worker lifecycle
 
@@ -385,7 +398,7 @@ clap, tracing, thiserror. quinn and rustls in phase 3.
 | 0 | proto types, this doc | `cargo test` green. Done 2026-11-27 |
 | 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks. Done 2026-11-27: two `claude -p` Haiku sessions, ask routed by `claude@comos-e2e`, reply on the same thread with hops 1 |
 | 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs. Done 2026-11-27: 20/20 pairs with the real CLIs, plus session resume by endpoint name for all 5 kinds |
-| 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task |
+| 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the comos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
 | 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply |
 | 5 | hooks for live nudges per agent | a live session answers an ask without the user typing |
 

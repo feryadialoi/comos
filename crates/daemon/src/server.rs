@@ -17,6 +17,8 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+mod control;
+
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::rpc::{Request, Response, RpcError};
@@ -48,6 +50,8 @@ struct Daemon {
     /// Asks a wake is answering. The woken turn's final text is the reply, so comos_reply on
     /// them is refused; otherwise the sender gets two replies.
     waking: Mutex<HashSet<Uuid>>,
+    /// Persistent workers (DESIGN.md section 9). They die with the daemon.
+    workers: Mutex<HashMap<String, control::WorkerSlot>>,
 }
 
 /// What a wake needs, decided while the store lock is held.
@@ -95,6 +99,12 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
     let exe = std::env::current_exe()?;
     let store = Store::open(&paths.db())?;
     let stale = store.mark_all_idle()?;
+    let lost = store.fail_unfinished_tasks(OffsetDateTime::now_utc())?;
+    if lost > 0 {
+        eprintln!(
+            "comosd: {lost} unfinished tasks failed: their workers ended with the last daemon"
+        );
+    }
     eprintln!(
         "comosd: listening on {} ({stale} stale endpoints marked idle)",
         sock.display()
@@ -109,6 +119,7 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         exe,
         wakes_per_thread: Mutex::new(HashMap::new()),
         waking: Mutex::new(HashSet::new()),
+        workers: Mutex::new(HashMap::new()),
     });
 
     loop {
@@ -251,6 +262,15 @@ impl Daemon {
                 self.wait(p).await
             }
             "log" => self.log(params(req.params)?),
+            "spawn" => self.spawn_worker(params(req.params)?),
+            "dispatch" => self.dispatch_task(params(req.params)?),
+            "status" => self.status(params(req.params)?),
+            "tasks" => self.tasks(params(req.params)?),
+            "watch" => self.watch(params(req.params)?).await,
+            "steer" => self.steer(params(req.params)?),
+            "approve" => self.approve(params(req.params)?),
+            "cancel" => self.cancel(params(req.params)?),
+            "kill" => self.kill_worker(params(req.params)?),
             other => Err(RpcError::method_not_found(other)),
         }
     }

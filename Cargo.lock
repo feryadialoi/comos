@@ -162,6 +162,7 @@ dependencies = [
  "comos-adapters",
  "comos-proto",
  "comos-store",
+ "comos-workers",
  "serde",
  "serde_json",
  "tempfile",
@@ -205,6 +206,17 @@ dependencies = [
  "thiserror",
  "time",
  "uuid",
+]
+
+[[package]]
+name = "comos-workers"
+version = "0.0.1"
+dependencies = [
+ "comos-proto",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]

@@ -368,3 +368,76 @@ async fn a_failed_wake_answers_with_an_error() {
         .expect("peers");
     assert_eq!(peers[0]["live"], json!(false));
 }
+
+#[tokio::test]
+async fn workers_belong_to_their_supervisor_and_an_exited_worker_takes_no_tasks() {
+    // pi reports ready at once; /usr/bin/false then exits, like a CLI that cannot start.
+    let env = start_with("[programs]\npi = \"/usr/bin/false\"\n").await;
+    let cwd = env.paths.home.display().to_string();
+    let a = Presence::register(
+        &env.paths,
+        json!({ "kind": "claude", "project": "x", "cwd": cwd }),
+    )
+    .await
+    .expect("register a");
+    let b = Presence::register(
+        &env.paths,
+        json!({ "kind": "codex", "project": "x", "cwd": cwd }),
+    )
+    .await
+    .expect("register b");
+    let w = env
+        .client
+        .call(
+            "spawn",
+            json!({ "as": a.name, "kind": "pi", "tier": "fast" }),
+        )
+        .await
+        .expect("spawn");
+    let name = w["name"].as_str().expect("name").to_owned();
+    assert!(name.starts_with("pi.") && name.ends_with(".w1"), "{name}");
+    assert_eq!(w["supervisor"], json!(a.name));
+
+    let e = env
+        .client
+        .call(
+            "dispatch",
+            json!({ "as": b.name, "worker": name, "prompt": "hi" }),
+        )
+        .await
+        .expect_err("b does not supervise it");
+    assert_eq!(reason(e), "not_supervisor");
+
+    let mut state = String::new();
+    for _ in 0..100 {
+        let s = env
+            .client
+            .call("status", json!({ "worker": name }))
+            .await
+            .expect("status");
+        state = s[0]["state"].as_str().unwrap_or("").to_owned();
+        if state == "exited" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(state, "exited");
+    let e = env
+        .client
+        .call(
+            "dispatch",
+            json!({ "as": a.name, "worker": name, "prompt": "hi" }),
+        )
+        .await
+        .expect_err("exited");
+    assert_eq!(reason(e), "worker_exited");
+    let e = env
+        .client
+        .call(
+            "approve",
+            json!({ "as": a.name, "request_id": "nope", "allow": true }),
+        )
+        .await
+        .expect_err("no such approval");
+    assert_eq!(reason(e), "unknown_request");
+}

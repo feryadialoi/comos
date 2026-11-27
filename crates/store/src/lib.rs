@@ -50,6 +50,59 @@ pub struct StoredMessage {
     pub read: bool,
 }
 
+/// One unit of work dispatched to a worker. DESIGN.md section 9.3.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Task {
+    pub id: Uuid,
+    pub worker: String,
+    pub supervisor: String,
+    pub prompt: String,
+    /// `supervisor` or `human`: who may answer the worker's permission requests.
+    pub approvals: String,
+    /// queued, running, awaiting_approval, done, cancelled, failed
+    pub state: String,
+    pub result: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub updated_at: OffsetDateTime,
+}
+
+impl Task {
+    pub fn is_finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "cancelled" | "failed")
+    }
+}
+
+/// One thing that happened to a worker or task, in order. `seq` is the watch cursor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskEvent {
+    pub seq: i64,
+    pub task: Option<Uuid>,
+    pub worker: String,
+    pub kind: String,
+    pub data: serde_json::Value,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
+fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let id: String = row.get("id")?;
+    Ok(Task {
+        id: id.parse().map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        worker: row.get("worker")?,
+        supervisor: row.get("supervisor")?,
+        prompt: row.get("prompt")?,
+        approvals: row.get("approvals")?,
+        state: row.get("state")?,
+        result: row.get("result")?,
+        created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
+        updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
+    })
+}
+
 pub struct NewEndpoint<'a> {
     pub kind: AgentKind,
     pub project: &'a str,
@@ -85,6 +138,26 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_endpoint, read_at);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread);
+CREATE TABLE IF NOT EXISTS tasks (
+    id         TEXT PRIMARY KEY,
+    worker     TEXT NOT NULL,
+    supervisor TEXT NOT NULL,
+    prompt     TEXT NOT NULL,
+    approvals  TEXT NOT NULL,
+    state      TEXT NOT NULL,
+    result     TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS events (
+    seq    INTEGER PRIMARY KEY AUTOINCREMENT,
+    task   TEXT,
+    worker TEXT NOT NULL,
+    kind   TEXT NOT NULL,
+    data   TEXT NOT NULL,
+    at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
 ";
 
 fn ts(t: OffsetDateTime) -> Result<String> {
@@ -251,6 +324,117 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    pub fn insert_task(&self, t: &Task) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                t.id.to_string(),
+                t.worker,
+                t.supervisor,
+                t.prompt,
+                t.approvals,
+                t.state,
+                t.result,
+                ts(t.created_at)?,
+                ts(t.updated_at)?
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Move a task to `state`. A finished task never moves again; returns whether it moved.
+    pub fn set_task_state(
+        &self,
+        id: Uuid,
+        state: &str,
+        result: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET state = ?2, result = COALESCE(?3, result), updated_at = ?4
+             WHERE id = ?1 AND state NOT IN ('done', 'cancelled', 'failed')",
+            params![id.to_string(), state, result, ts(now)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT * FROM tasks WHERE id = ?1",
+                params![id.to_string()],
+                task_from_row,
+            )
+            .optional()?)
+    }
+
+    /// The most recent `limit` tasks, oldest first.
+    pub fn tasks(&self, limit: u32) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM (SELECT * FROM tasks ORDER BY created_at DESC, id DESC LIMIT ?1)
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![limit], task_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Workers die with the daemon, so on start every unfinished task has failed.
+    pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
+        Ok(self.conn.execute(
+            "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
+             WHERE state NOT IN ('done', 'cancelled', 'failed')",
+            params![ts(now)?],
+        )?)
+    }
+
+    pub fn add_event(
+        &self,
+        task: Option<Uuid>,
+        worker: &str,
+        kind: &str,
+        data: &serde_json::Value,
+        now: OffsetDateTime,
+    ) -> Result<i64> {
+        self.conn.execute(
+            "INSERT INTO events (task, worker, kind, data, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                task.map(|t| t.to_string()),
+                worker,
+                kind,
+                data.to_string(),
+                ts(now)?
+            ],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// Events of one task after cursor `since`, oldest first.
+    pub fn events(&self, task: Uuid, since: i64, limit: u32) -> Result<Vec<TaskEvent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, task, worker, kind, data, at FROM events
+             WHERE task = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![task.to_string(), since, limit], |r| {
+                let task: Option<String> = r.get(1)?;
+                let data: String = r.get(4)?;
+                Ok(TaskEvent {
+                    seq: r.get(0)?,
+                    task: task.and_then(|t| t.parse().ok()),
+                    worker: r.get(2)?,
+                    kind: r.get(3)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                    at: parse_ts(&r.get::<_, String>(5)?)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
     }
 
     pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
@@ -556,6 +740,83 @@ mod tests {
         assert_eq!(claimed.session.as_deref(), Some("S1"));
         assert!(claimed.live);
         assert_eq!(s.project_cwd("comos").expect("cwd").as_deref(), Some("/w"));
+    }
+
+    #[test]
+    fn tasks_finish_once_and_events_page_by_cursor() {
+        let s = Store::open_in_memory().expect("open");
+        let t = Task {
+            id: Uuid::now_v7(),
+            worker: "pi.x.w1".into(),
+            supervisor: "claude.x.1".into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            state: "queued".into(),
+            result: None,
+            created_at: now(),
+            updated_at: now(),
+        };
+        s.insert_task(&t).expect("insert");
+        assert!(s.set_task_state(t.id, "running", None, now()).expect("run"));
+        assert!(
+            s.set_task_state(t.id, "done", Some("ok"), now())
+                .expect("done")
+        );
+        assert!(
+            !s.set_task_state(t.id, "failed", Some("late"), now())
+                .expect("finished stays")
+        );
+        let got = s.task(t.id).expect("q").expect("task");
+        assert_eq!(
+            (got.state.as_str(), got.result.as_deref()),
+            ("done", Some("ok"))
+        );
+
+        let a = s
+            .add_event(
+                Some(t.id),
+                "pi.x.w1",
+                "tool",
+                &serde_json::json!({ "n": 1 }),
+                now(),
+            )
+            .expect("ev");
+        s.add_event(
+            Some(t.id),
+            "pi.x.w1",
+            "turn_ended",
+            &serde_json::json!({ "n": 2 }),
+            now(),
+        )
+        .expect("ev");
+        s.add_event(None, "pi.x.w1", "ready", &serde_json::json!({}), now())
+            .expect("ev");
+        let all = s.events(t.id, 0, 10).expect("events");
+        assert_eq!(all.len(), 2);
+        let after = s.events(t.id, a, 10).expect("events");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].kind, "turn_ended");
+    }
+
+    #[test]
+    fn unfinished_tasks_fail_on_restart() {
+        let s = Store::open_in_memory().expect("open");
+        let mut t = Task {
+            id: Uuid::now_v7(),
+            worker: "w".into(),
+            supervisor: "s".into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            state: "running".into(),
+            result: None,
+            created_at: now(),
+            updated_at: now(),
+        };
+        s.insert_task(&t).expect("insert");
+        t.id = Uuid::now_v7();
+        t.state = "done".into();
+        s.insert_task(&t).expect("insert");
+        assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
     }
 
     #[test]

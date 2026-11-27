@@ -7,10 +7,10 @@ Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi, in every direction.
 Each task carries a tier (`deep`, `standard`, `fast`) that maps to a model per agent,
 for example Opus for planning and Haiku for quick mechanical work.
 
-Status: phase 2. Agents ask and reply through a local daemon. An `ask` to an agent that is not
-running wakes it headless (all five kinds), and its final answer comes back as the reply; asking
-that endpoint again by name resumes the same session. The control plane and the cross-machine
-mesh are next. See [docs/DESIGN.md](docs/DESIGN.md).
+Status: phase 3. Agents ask and reply through a local daemon, and an `ask` to an agent that is
+not running wakes it headless. Any agent can also supervise persistent workers of all five kinds:
+spawn, dispatch, watch, steer, approve their permission requests, cancel and kill. The
+cross-machine mesh is next. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use
 
@@ -49,6 +49,21 @@ registered = ["agy", "pi"]  # these load comos from their own MCP config (regist
 opencode = "/Users/you/.opencode/bin/opencode"
 ```
 
+Supervising workers, from an agent through the tools `comos_spawn`, `comos_dispatch`,
+`comos_watch`, `comos_steer`, `comos_approve`, `comos_cancel`, `comos_kill` and `comos_status`,
+or from the CLI as `human`:
+
+```sh
+comos spawn --kind codex --tier fast           # -> codex.myproject.w1
+comos dispatch codex.myproject.w1 "add a test for parse()"
+comos watch <task>                             # events until the task ends
+comos approve <request_id> --allow             # or --deny --note "why"
+comos cancel <task>
+comos status
+comos tasks
+comos kill codex.myproject.w1
+```
+
 ```sh
 comos peers          # who is registered, and live
 comos log            # recent messages
@@ -62,6 +77,7 @@ crates/proto   envelope, addresses, agent kinds, tiers, limits (no IO)
 crates/store   SQLite endpoints and mailboxes
 crates/daemon  comosd socket server, wake runner, config, client
 crates/adapters per-agent headless command and output parser
+crates/workers persistent workers: each CLI's control protocol as one event model
 crates/mcp     stdio MCP server
 crates/cli     the comos binary
 docs/DESIGN.md design draft and decisions
@@ -75,4 +91,8 @@ cargo clippy --all-targets -- -D warnings
 
 # Real agent CLIs, spends tokens: every sender wakes every target, and resume per kind.
 COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test matrix -- --ignored --nocapture
+# Each worker driver against its real CLI: prompt, approval, cancel, next turn.
+cargo test -p comos-workers --test live -- --ignored --nocapture
+# An Opus supervisor runs a worker of every kind, approves one request, cancels one task.
+COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test control -- --ignored --nocapture
 ```

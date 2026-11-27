@@ -40,6 +40,52 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+    /// Start a worker you supervise from the CLI (as `human`).
+    Spawn {
+        #[arg(long)]
+        kind: AgentKind,
+        /// Working directory; defaults to the current one.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// deep, standard or fast.
+        #[arg(long)]
+        tier: Option<String>,
+        #[arg(long)]
+        model: Option<String>,
+    },
+    /// Give a worker a task.
+    Dispatch {
+        worker: String,
+        prompt: String,
+        /// supervisor (default) or human.
+        #[arg(long)]
+        approvals: Option<String>,
+        #[arg(long)]
+        wall_s: Option<u64>,
+    },
+    /// Workers and their state.
+    Status,
+    /// Recent tasks and their results.
+    Tasks {
+        #[arg(long, default_value_t = 50)]
+        limit: u32,
+    },
+    /// Follow a task's events until it finishes.
+    Watch { task: String },
+    /// Answer a worker's permission request.
+    Approve {
+        request_id: String,
+        #[arg(long, conflicts_with = "deny")]
+        allow: bool,
+        #[arg(long)]
+        deny: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Cancel a task.
+    Cancel { task: String },
+    /// Stop a worker.
+    Kill { worker: String },
     /// List the agent kinds ComOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
@@ -129,7 +175,92 @@ async fn run(cmd: Cmd) -> ExitCode {
             let p = json!({ "thread": thread, "limit": limit });
             print(Client::new(paths).call("log", p).await)
         }
+        Cmd::Spawn {
+            kind,
+            cwd,
+            tier,
+            model,
+        } => {
+            let cwd = cwd.or_else(|| {
+                std::env::current_dir()
+                    .ok()
+                    .map(|c| c.display().to_string())
+            });
+            let p =
+                json!({ "as": "human", "kind": kind, "cwd": cwd, "tier": tier, "model": model });
+            print(Client::new(paths).call("spawn", p).await)
+        }
+        Cmd::Dispatch {
+            worker,
+            prompt,
+            approvals,
+            wall_s,
+        } => {
+            let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "wall_s": wall_s });
+            print(Client::new(paths).call("dispatch", p).await)
+        }
+        Cmd::Status => print(Client::new(paths).call("status", json!({})).await),
+        Cmd::Tasks { limit } => print(
+            Client::new(paths)
+                .call("tasks", json!({ "limit": limit }))
+                .await,
+        ),
+        Cmd::Watch { task } => watch(Client::new(paths), task).await,
+        Cmd::Approve {
+            request_id,
+            allow,
+            deny,
+            note,
+        } => {
+            if allow == deny {
+                return fail("pass exactly one of --allow or --deny");
+            }
+            let p =
+                json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note });
+            print(Client::new(paths).call("approve", p).await)
+        }
+        Cmd::Cancel { task } => print(
+            Client::new(paths)
+                .call("cancel", json!({ "as": "human", "task": task }))
+                .await,
+        ),
+        Cmd::Kill { worker } => print(
+            Client::new(paths)
+                .call("kill", json!({ "as": "human", "worker": worker }))
+                .await,
+        ),
         Cmd::Kinds | Cmd::Parse { .. } => ExitCode::SUCCESS,
+    }
+}
+
+/// Print each event of a task as one line until the task finishes.
+async fn watch(client: Client, task: String) -> ExitCode {
+    let mut since = 0i64;
+    loop {
+        let r = match client
+            .call(
+                "watch",
+                json!({ "task": task, "since": since, "timeout_s": 50 }),
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => return fail(e),
+        };
+        for e in r["events"].as_array().into_iter().flatten() {
+            println!(
+                "{} {:<18} {}",
+                e["seq"],
+                e["kind"].as_str().unwrap_or(""),
+                e["data"]
+            );
+        }
+        since = r["cursor"].as_i64().unwrap_or(since);
+        let state = r["task"]["state"].as_str().unwrap_or("");
+        if matches!(state, "done" | "cancelled" | "failed") {
+            println!("task {state}");
+            return ExitCode::SUCCESS;
+        }
     }
 }
 

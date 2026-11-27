@@ -1,0 +1,221 @@
+//! Pi as a persistent worker: `pi --mode rpc` (JSONL commands, responses and events).
+//!
+//! From pi's own docs/rpc.md, rpc-commands.md and json.md (2026-11-27): `prompt`, `steer` and
+//! `abort` commands; a run is over at `agent_settled` (with `aborted`); `message_end` carries the
+//! assistant message and `stopReason`; `tool_execution_start` names the tool. Pi does not ask
+//! before tool calls (docs/security.md), so a pi worker never needs approvals. Extension dialogs
+//! (`extension_ui_request`) are dismissed: nobody is at a terminal.
+
+use serde_json::{Value, json};
+
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+
+pub struct Pi {
+    model: Option<String>,
+    effort: Option<String>,
+    mcp: bool,
+    turn: Turn,
+    next: u64,
+    error: Option<String>,
+}
+
+impl Pi {
+    pub fn new(spec: &Spec) -> Self {
+        Pi {
+            model: spec.model.clone(),
+            effort: spec.effort.clone(),
+            mcp: spec.mcp.is_some(),
+            turn: Turn::default(),
+            next: 0,
+            error: None,
+        }
+    }
+
+    fn send(&mut self, mut v: Value, out: &mut Out) {
+        self.next += 1;
+        v["id"] = json!(format!("comos-{}", self.next));
+        out.write(v);
+    }
+
+    fn prompt(&mut self, text: String, out: &mut Out) {
+        self.turn.start();
+        self.error = None;
+        self.send(json!({ "type": "prompt", "message": text }), out);
+    }
+}
+
+impl Protocol for Pi {
+    fn args(&self) -> Vec<String> {
+        let mut a = vec!["--mode".to_owned(), "rpc".to_owned()];
+        if let Some(m) = &self.model {
+            let m = match &self.effort {
+                Some(e) if !m.contains(':') => format!("{m}:{e}"),
+                _ => m.clone(),
+            };
+            a.extend(["--model".to_owned(), m]);
+        }
+        if self.mcp {
+            // comos comes from ~/.pi/agent/mcp.json; pi settings may switch MCP off.
+            a.extend(["-e".to_owned(), "builtin:mcp".to_owned()]);
+        }
+        a
+    }
+
+    fn on_start(&mut self, out: &mut Out) {
+        out.event(Event::Ready { session: None });
+    }
+
+    fn on_line(&mut self, msg: Value, out: &mut Out) {
+        match str_at(&msg, "/type") {
+            Some("response") => {
+                if msg.get("success") == Some(&json!(false))
+                    && str_at(&msg, "/command") == Some("prompt")
+                {
+                    let e = str_at(&msg, "/error")
+                        .unwrap_or("prompt rejected")
+                        .to_owned();
+                    if let Some(next) = self.turn.end(Outcome::Failed, e, out) {
+                        self.prompt(next, out);
+                    }
+                }
+            }
+            Some("message_end") if str_at(&msg, "/message/role") == Some("assistant") => {
+                let m = msg.get("message").cloned().unwrap_or(Value::Null);
+                if str_at(&m, "/stopReason") == Some("error") {
+                    self.error = Some(str_at(&m, "/errorMessage").unwrap_or("error").to_owned());
+                }
+                let text: String = m
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|bs| {
+                        bs.iter()
+                            .filter(|b| str_at(b, "/type") == Some("text"))
+                            .filter_map(|b| str_at(b, "/text"))
+                            .collect::<Vec<_>>()
+                            .join("")
+                    })
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    self.turn.text = text;
+                }
+            }
+            Some("tool_execution_start") => out.event(Event::Tool {
+                name: str_at(&msg, "/toolName").unwrap_or("tool").to_owned(),
+                detail: msg.get("args").map(compact).unwrap_or_default(),
+            }),
+            Some("agent_settled") if self.turn.busy => {
+                let aborted = msg.get("aborted").and_then(Value::as_bool).unwrap_or(false);
+                let (outcome, text) = match (aborted, self.error.take()) {
+                    (true, _) => (Outcome::Cancelled, std::mem::take(&mut self.turn.text)),
+                    (false, Some(e)) => (Outcome::Failed, e),
+                    (false, None) => (Outcome::Done, std::mem::take(&mut self.turn.text)),
+                };
+                if let Some(next) = self.turn.end(outcome, text, out) {
+                    self.prompt(next, out);
+                }
+            }
+            Some("extension_ui_request") => {
+                if let (Some(id), Some("select" | "confirm" | "input" | "editor")) =
+                    (msg.get("id").cloned(), str_at(&msg, "/method"))
+                {
+                    out.write(
+                        json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_command(&mut self, cmd: Command, out: &mut Out) {
+        match cmd {
+            Command::Prompt(t) => self.prompt(t, out),
+            Command::Cancel if self.turn.busy => {
+                self.turn.cancelling = true;
+                self.send(json!({ "type": "abort" }), out);
+            }
+            Command::Cancel => {}
+            Command::Steer(t) if self.turn.busy => {
+                self.send(json!({ "type": "steer", "message": t }), out);
+                out.event(Event::Note {
+                    text: "steered the running turn".into(),
+                });
+            }
+            Command::Steer(t) => self.prompt(t, out),
+            Command::Answer { request, .. } => out.event(Event::Note {
+                text: format!("pi does not ask for approvals ({request})"),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::{Step, run, spec};
+    use comos_proto::AgentKind;
+
+    #[test]
+    fn prompt_steer_abort() {
+        let mut p = Pi::new(&spec(AgentKind::Pi));
+        let (writes, events) = run(
+            &mut p,
+            vec![
+                Step::Cmd(Command::Prompt("hi".into())),
+                Step::Line(
+                    json!({ "type": "tool_execution_start", "toolCallId": "c", "toolName": "bash", "args": { "command": "ls" } }),
+                ),
+                Step::Line(
+                    json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "stop", "content": [{ "type": "text", "text": "pong" }] } }),
+                ),
+                Step::Line(json!({ "type": "agent_settled", "aborted": false })),
+                Step::Cmd(Command::Prompt("count".into())),
+                Step::Cmd(Command::Steer("stop".into())),
+                Step::Cmd(Command::Cancel),
+                Step::Line(json!({ "type": "agent_settled", "aborted": true })),
+            ],
+        );
+        let types: Vec<_> = writes
+            .iter()
+            .map(|w| w["type"].as_str().unwrap_or("").to_owned())
+            .collect();
+        assert_eq!(types, ["prompt", "prompt", "steer", "abort"]);
+        let ends: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TurnEnded { outcome, text } => Some((*outcome, text.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (Outcome::Done, "pong".into()),
+                (Outcome::Cancelled, String::new())
+            ]
+        );
+        assert!(events.contains(&Event::Tool {
+            name: "bash".into(),
+            detail: r#"{"command":"ls"}"#.into()
+        }));
+    }
+
+    #[test]
+    fn a_model_error_fails_the_turn() {
+        let mut p = Pi::new(&spec(AgentKind::Pi));
+        let (_, events) = run(
+            &mut p,
+            vec![
+                Step::Cmd(Command::Prompt("hi".into())),
+                Step::Line(
+                    json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "error", "errorMessage": "Refresh token expired", "content": [] } }),
+                ),
+                Step::Line(json!({ "type": "agent_settled", "aborted": false })),
+            ],
+        );
+        assert!(events.contains(&Event::TurnEnded {
+            outcome: Outcome::Failed,
+            text: "Refresh token expired".into()
+        }));
+    }
+}
