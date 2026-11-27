@@ -22,6 +22,9 @@ impl Drop for Env {
 async fn start() -> Env {
     let dir = tempfile::tempdir().expect("tempdir");
     let paths = Paths::new(dir.path().join("c"));
+    // These tests cover live delivery; waking real agent CLIs is covered in crates/cli/tests.
+    paths.ensure_home().expect("home");
+    std::fs::write(paths.config(), "[wake]\nenabled = false\n").expect("config");
     let p = paths.clone();
     let daemon = tokio::spawn(async move {
         comos_daemon::serve(p).await.expect("serve");
@@ -272,4 +275,44 @@ async fn unknown_caller_and_bad_address_are_rejected() {
         matches!(e, ClientError::Rpc(ref r) if r.code == -32602),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn inherited_hops_are_enforced_on_send() {
+    let env = start().await;
+    let a = register(&env, "claude", "x").await;
+    let b = register(&env, "pi", "x").await;
+    let ok = env
+        .client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": b.name, "kind": "tell", "text": "x", "hops": 6 }),
+        )
+        .await
+        .expect("6 hops is the limit, still allowed");
+    assert!(ok["id"].is_string());
+    let e = env
+        .client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": b.name, "kind": "tell", "text": "x", "hops": 7 }),
+        )
+        .await
+        .expect_err("7 hops");
+    assert_eq!(reason(e), "hop_limit");
+}
+
+#[tokio::test]
+async fn tell_to_an_idle_agent_is_never_woken() {
+    let env = start().await;
+    let a = register(&env, "claude", "x").await;
+    let e = env
+        .client
+        .call(
+            "send",
+            json!({ "as": a.name, "to": "codex@x", "kind": "tell", "text": "x" }),
+        )
+        .await
+        .expect_err("no live codex");
+    assert_eq!(reason(e), "no_live_endpoint");
 }

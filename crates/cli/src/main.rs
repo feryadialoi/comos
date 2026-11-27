@@ -111,6 +111,13 @@ async fn run(cmd: Cmd) -> ExitCode {
                     .ok()
                     .filter(|s| !s.is_empty()),
                 cwd: cwd.map(|c| c.display().to_string()),
+                endpoint: std::env::var("COMOS_ENDPOINT")
+                    .ok()
+                    .filter(|s| !s.is_empty()),
+                hops: std::env::var("COMOS_HOPS")
+                    .ok()
+                    .and_then(|h| h.parse().ok())
+                    .unwrap_or(0),
             };
             match comos_mcp::serve(cfg).await {
                 Ok(()) => ExitCode::SUCCESS,

@@ -1,0 +1,115 @@
+//! Shared by the integration tests: drive a real `comos mcp` process over stdio.
+#![allow(dead_code)]
+
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde_json::{Value, json};
+
+pub struct Mcp {
+    child: Child,
+    stdin: ChildStdin,
+    rx: mpsc::Receiver<Value>,
+    next: u64,
+}
+
+impl Mcp {
+    pub fn start(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .args(["mcp", "--kind", kind, "--project", project])
+            .current_dir(cwd)
+            .env("COMOS_HOME", home)
+            .env_remove("COMOS_ENDPOINT")
+            .env_remove("COMOS_HOPS")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn comos mcp");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<Value>(&line)
+                    && tx.send(v).is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let mut m = Mcp {
+            child,
+            stdin,
+            rx,
+            next: 1,
+        };
+        let init = m.request(
+            "initialize",
+            json!({ "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
+        );
+        assert_eq!(init["serverInfo"]["name"], json!("comos"));
+        writeln!(
+            m.stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })
+        )
+        .expect("write");
+        m
+    }
+
+    pub fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.next;
+        self.next += 1;
+        writeln!(
+            self.stdin,
+            "{}",
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+        )
+        .expect("write");
+        loop {
+            let msg = self
+                .rx
+                .recv_timeout(Duration::from_secs(120))
+                .expect("mcp response");
+            if msg["id"] == json!(id) {
+                assert!(msg.get("error").is_none(), "{msg}");
+                return msg["result"].clone();
+            }
+        }
+    }
+
+    /// Call a tool and return its structured result, failing the test on a tool error.
+    pub fn tool(&mut self, name: &str, args: Value) -> Value {
+        let r = self.request("tools/call", json!({ "name": name, "arguments": args }));
+        assert_ne!(r["isError"], json!(true), "{name}: {r}");
+        r["structuredContent"].clone()
+    }
+}
+
+impl Drop for Mcp {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Wait on a thread until a reply or error arrives, calling comos_wait up to `rounds` times.
+pub fn wait_reply(m: &mut Mcp, thread: &Value, rounds: u32) -> Option<Value> {
+    for _ in 0..rounds {
+        let r = m.tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+        if let Some(msg) = r["messages"].as_array().and_then(|a| a.first()) {
+            return Some(msg.clone());
+        }
+    }
+    None
+}
+
+pub fn stop_daemon(home: &Path) {
+    let pid = std::fs::read_to_string(home.join("comosd.lock")).expect("lock file holds the pid");
+    let status = Command::new("kill").arg(pid.trim()).status().expect("kill");
+    assert!(status.success(), "kill {pid}");
+}

@@ -28,6 +28,10 @@ pub struct Config {
     pub project: String,
     pub session: Option<String>,
     pub cwd: Option<String>,
+    /// Name comosd gave a woken turn (COMOS_ENDPOINT), claimed at registration.
+    pub endpoint: Option<String>,
+    /// Hops this turn inherits (COMOS_HOPS); every send from it carries them.
+    pub hops: u8,
 }
 
 struct State {
@@ -51,6 +55,7 @@ impl State {
                 "project": self.cfg.project,
                 "session": self.cfg.session,
                 "cwd": self.cfg.cwd,
+                "name": self.cfg.endpoint,
             }),
         )
         .await?;
@@ -170,10 +175,18 @@ async fn handle(state: &State, id: Value, method: &str, params: Value) -> Value 
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = match call_tool(state, name, args).await {
-                Ok(v) => json!({
-                    "content": [{ "type": "text", "text": pretty(&v) }],
-                    "structuredContent": v,
-                }),
+                Ok(v) => {
+                    // MCP requires structuredContent to be an object; wrap lists such as peers.
+                    let structured = if v.is_object() {
+                        v.clone()
+                    } else {
+                        json!({ "items": v })
+                    };
+                    json!({
+                        "content": [{ "type": "text", "text": pretty(&v) }],
+                        "structuredContent": structured,
+                    })
+                }
                 Err(msg) => json!({
                     "content": [{ "type": "text", "text": msg }],
                     "isError": true,
@@ -211,6 +224,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "kind": kind,
                 "tier": args.get("tier"),
                 "model": args.get("model"),
+                "hops": state.cfg.hops,
             });
             state.call_as("send", p).await
         }

@@ -33,6 +33,10 @@ impl Paths {
         self.home.join("comosd.lock")
     }
 
+    pub fn config(&self) -> PathBuf {
+        self.home.join("config.toml")
+    }
+
     pub fn log(&self) -> PathBuf {
         self.home.join("comosd.log")
     }

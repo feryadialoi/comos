@@ -55,6 +55,9 @@ pub struct NewEndpoint<'a> {
     pub project: &'a str,
     pub session: Option<&'a str>,
     pub cwd: Option<&'a str>,
+    /// Claim this exact name, as a woken turn does with the name comosd gave it.
+    /// Ignored when that name is live already.
+    pub name: Option<&'a str>,
 }
 
 pub struct Store {
@@ -153,34 +156,109 @@ impl Store {
             .execute("UPDATE endpoints SET live = 0 WHERE live = 1", [])?)
     }
 
-    /// Register a live endpoint under the lowest `kind.project.n` not held by a live endpoint.
+    /// Register a live endpoint. It claims `new.name` when that is given and not live; otherwise
+    /// it takes the lowest `kind.project.n` that is neither live nor holding a resumable session
+    /// (a woken endpoint keeps its session so a later ask can resume it).
     pub fn register(&mut self, new: NewEndpoint<'_>, now: OffsetDateTime) -> Result<Endpoint> {
         let project = clean_project(new.project);
-        let prefix = format!("{}.{}.", new.kind, project);
         let tx = self.conn.transaction()?;
-        let live: Vec<String> = {
-            let mut stmt = tx.prepare(
-                "SELECT name FROM endpoints WHERE live = 1 AND kind = ?1 AND project = ?2",
-            )?;
-            stmt.query_map(params![new.kind.as_str(), project], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?
+        let claimed = match new.name {
+            Some(n) => tx
+                .query_row(
+                    "SELECT live FROM endpoints WHERE name = ?1",
+                    params![n],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .is_none_or(|live| live == 0)
+                .then(|| n.to_owned()),
+            None => None,
         };
-        let name = (1u32..)
-            .map(|n| format!("{prefix}{n}"))
-            .find(|n| !live.contains(n))
-            .ok_or_else(|| StoreError::Invalid("no free endpoint name".into()))?;
+        let name = match claimed {
+            Some(n) => n,
+            None => {
+                let taken: Vec<String> = {
+                    let mut stmt = tx.prepare(
+                        "SELECT name FROM endpoints
+                         WHERE kind = ?1 AND project = ?2 AND (live = 1 OR session IS NOT NULL)",
+                    )?;
+                    stmt.query_map(params![new.kind.as_str(), project], |r| r.get(0))?
+                        .collect::<rusqlite::Result<_>>()?
+                };
+                lowest_free(new.kind, &project, &taken)?
+            }
+        };
         let now_s = ts(now)?;
         tx.execute(
             "INSERT INTO endpoints (name, kind, project, session, cwd, live, registered_at, last_seen)
              VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?6)
              ON CONFLICT (name) DO UPDATE SET
-                session = excluded.session, cwd = excluded.cwd, live = 1,
+                session = COALESCE(excluded.session, endpoints.session),
+                cwd = COALESCE(excluded.cwd, endpoints.cwd), live = 1,
                 registered_at = excluded.registered_at, last_seen = excluded.last_seen",
             params![name, new.kind.as_str(), project, new.session, new.cwd, now_s],
         )?;
         tx.commit()?;
         self.endpoint(&name)?
             .ok_or_else(|| StoreError::Invalid(format!("endpoint {name} vanished")))
+    }
+
+    /// Create an idle endpoint for a woken turn, under a name no endpoint has used.
+    pub fn create_idle(
+        &mut self,
+        kind: AgentKind,
+        project: &str,
+        cwd: &str,
+        session: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<Endpoint> {
+        let project = clean_project(project);
+        let tx = self.conn.transaction()?;
+        let taken: Vec<String> = {
+            let mut stmt =
+                tx.prepare("SELECT name FROM endpoints WHERE kind = ?1 AND project = ?2")?;
+            stmt.query_map(params![kind.as_str(), project], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let name = lowest_free(kind, &project, &taken)?;
+        let now_s = ts(now)?;
+        tx.execute(
+            "INSERT INTO endpoints (name, kind, project, session, cwd, live, registered_at, last_seen)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, ?6)",
+            params![name, kind.as_str(), project, session, cwd, now_s],
+        )?;
+        tx.commit()?;
+        self.endpoint(&name)?
+            .ok_or_else(|| StoreError::Invalid(format!("endpoint {name} vanished")))
+    }
+
+    pub fn set_session(&self, name: &str, session: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE endpoints SET session = ?2 WHERE name = ?1",
+            params![name, session],
+        )?;
+        Ok(())
+    }
+
+    /// The most recent cwd any endpoint of `project` reported.
+    pub fn project_cwd(&self, project: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT cwd FROM endpoints WHERE project = ?1 AND cwd IS NOT NULL
+                 ORDER BY last_seen DESC LIMIT 1",
+                params![clean_project(project)],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
+        self.conn.execute(
+            "UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL",
+            params![id.to_string(), ts(now)?],
+        )?;
+        Ok(())
     }
 
     pub fn set_live(&self, name: &str, live: bool, now: OffsetDateTime) -> Result<()> {
@@ -326,6 +404,13 @@ impl Store {
     }
 }
 
+fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<String> {
+    (1u32..)
+        .map(|n| format!("{kind}.{project}.{n}"))
+        .find(|n| !taken.contains(n))
+        .ok_or_else(|| StoreError::Invalid("no free endpoint name".into()))
+}
+
 fn message_row(row: &Row<'_>) -> rusqlite::Result<(String, String, Option<String>)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
@@ -346,6 +431,7 @@ mod tests {
                 project,
                 session: None,
                 cwd: None,
+                name: None,
             },
             now(),
         )
@@ -438,6 +524,38 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].envelope.body.text, "b");
         assert_eq!(s.take_unread("y.p.1", None, now()).expect("take").len(), 1);
+    }
+
+    #[test]
+    fn woken_endpoints_keep_their_name_and_session() {
+        let mut s = Store::open_in_memory().expect("open");
+        let live = reg(&mut s, AgentKind::Codex, "comos");
+        let woken = s
+            .create_idle(AgentKind::Codex, "comos", "/w", Some("S1"), now())
+            .expect("create");
+        assert_eq!(woken.name, "codex.comos.2");
+        assert!(!woken.live);
+        // A plain registration after the live one leaves must not take the woken name.
+        s.set_live(&live.name, false, now()).expect("idle");
+        assert_eq!(reg(&mut s, AgentKind::Codex, "comos").name, "codex.comos.1");
+        assert_eq!(reg(&mut s, AgentKind::Codex, "comos").name, "codex.comos.3");
+        // The woken turn's MCP server claims its name and keeps the session.
+        let claimed = s
+            .register(
+                NewEndpoint {
+                    kind: AgentKind::Codex,
+                    project: "comos",
+                    session: None,
+                    cwd: None,
+                    name: Some("codex.comos.2"),
+                },
+                now(),
+            )
+            .expect("claim");
+        assert_eq!(claimed.name, "codex.comos.2");
+        assert_eq!(claimed.session.as_deref(), Some("S1"));
+        assert!(claimed.live);
+        assert_eq!(s.project_cwd("comos").expect("cwd").as_deref(), Some("/w"));
     }
 
     #[test]

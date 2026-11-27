@@ -1,0 +1,14 @@
+[package]
+name = "comos-adapters"
+description = "Per-agent wake adapters: build each CLI's headless command and parse its output"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+comos-proto.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -257,6 +257,7 @@ impl Envelope {
 
 /// Hard limits from DESIGN.md section 10, enforced by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Limits {
     pub max_hops: u8,
     pub max_wakes_per_thread: u16,

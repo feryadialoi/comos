@@ -5,11 +5,13 @@
 //! Every other call names its caller with the `as` param.
 
 pub mod client;
+pub mod config;
 pub mod paths;
 pub mod rpc;
 pub mod server;
 
 pub use client::{Client, Presence, ensure_running};
+pub use config::Config;
 pub use paths::Paths;
 pub use rpc::RpcError;
 pub use server::serve;

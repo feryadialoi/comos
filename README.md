@@ -7,8 +7,10 @@ Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi, in every direction.
 Each task carries a tier (`deep`, `standard`, `fast`) that maps to a model per agent,
 for example Opus for planning and Haiku for quick mechanical work.
 
-Status: phase 1. Agents that are running can ask and reply through a local daemon. Waking idle agents,
-the control plane and the cross-machine mesh are next. See [docs/DESIGN.md](docs/DESIGN.md).
+Status: phase 2. Agents ask and reply through a local daemon. An `ask` to an agent that is not
+running wakes it headless (all five kinds), and its final answer comes back as the reply; asking
+that endpoint again by name resumes the same session. The control plane and the cross-machine
+mesh are next. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use
 
@@ -28,6 +30,20 @@ opencode mcp add    # interactive: a local server running `comos mcp --kind open
 Each session gets a name like `claude.comos.1` and the tools `comos_whoami`, `comos_peers`,
 `comos_send`, `comos_ask`, `comos_wait`, `comos_inbox` and `comos_reply`.
 
+Each `ask` carries a tier (`deep`, `standard`, `fast`); a woken agent runs the model mapped to it.
+Claude's tiers are built in (Opus, Sonnet, Haiku). Map the others in `~/.comos/config.toml`:
+
+```toml
+[tiers.agy]
+fast = { model = "gemini-3.8-flash-low" }
+
+[tiers.pi]
+fast = { model = "opencode-go/claude-haiku-5-5" }
+
+[programs]            # when the daemon's PATH does not include a CLI
+opencode = "/Users/you/.opencode/bin/opencode"
+```
+
 ```sh
 comos peers          # who is registered, and live
 comos log            # recent messages
@@ -39,7 +55,8 @@ comos log --thread <id>
 ```
 crates/proto   envelope, addresses, agent kinds, tiers, limits (no IO)
 crates/store   SQLite endpoints and mailboxes
-crates/daemon  comosd socket server and its client
+crates/daemon  comosd socket server, wake runner, config, client
+crates/adapters per-agent headless command and output parser
 crates/mcp     stdio MCP server
 crates/cli     the comos binary
 docs/DESIGN.md design draft and decisions
@@ -50,4 +67,7 @@ docs/DESIGN.md design draft and decisions
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
+
+# Real agent CLIs, spends tokens: every sender wakes every target, and resume per kind.
+COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test matrix -- --ignored --nocapture
 ```

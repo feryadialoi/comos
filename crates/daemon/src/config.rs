@@ -1,0 +1,177 @@
+//! `$COMOS_HOME/config.toml`. Every field is optional; DESIGN.md sections 9.5 and 10.
+//!
+//! ```toml
+//! [wake]
+//! enabled = true        # wake an idle agent for an `ask` (never for a `tell`)
+//! attach_mcp = true     # give woken claude/codex/opencode turns the comos tools
+//!
+//! [limits]
+//! max_concurrent_wakes = 2
+//! wake_wall_s = 900
+//!
+//! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
+//! codex = "/opt/homebrew/bin/codex"
+//!
+//! [tiers.pi]
+//! fast = { model = "opencode-go/claude-haiku-5-5" }
+//!
+//! [defaults]
+//! tier = "standard"
+//! ```
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use comos_proto::{AgentKind, Limits, ModelChoice, Tier};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct WakeConfig {
+    pub enabled: bool,
+    pub attach_mcp: bool,
+}
+
+impl Default for WakeConfig {
+    fn default() -> Self {
+        WakeConfig {
+            enabled: true,
+            attach_mcp: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct TierModel {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Defaults {
+    pub tier: Tier,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub wake: WakeConfig,
+    pub limits: Limits,
+    pub programs: HashMap<AgentKind, String>,
+    /// kind -> tier -> model. Merged over the built-in Claude tiers.
+    pub tiers: HashMap<AgentKind, HashMap<Tier, TierModel>>,
+    pub defaults: Defaults,
+}
+
+/// The only tier mapping ComOS ships: Claude model ids are stable and known.
+/// Other kinds use their CLI's default model unless config.toml maps the tier.
+fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
+    let m = |model: &str, effort: Option<&str>| TierModel {
+        model: Some(model.to_owned()),
+        effort: effort.map(str::to_owned),
+    };
+    match (kind, tier) {
+        (AgentKind::Claude, Tier::Deep) => m("claude-opus-5-5", Some("high")),
+        (AgentKind::Claude, Tier::Standard) => m("claude-sonnet-5-5", None),
+        (AgentKind::Claude, Tier::Fast) => m("claude-haiku-5-5", Some("low")),
+        _ => TierModel::default(),
+    }
+}
+
+impl Config {
+    /// Missing file means defaults; a malformed file is an error, never silently ignored.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
+            Err(e) => Err(format!("{}: {e}", path.display())),
+        }
+    }
+
+    /// Model and effort for one wake: explicit model > tier > `[defaults] tier`.
+    pub fn model_for(&self, kind: AgentKind, choice: &ModelChoice) -> TierModel {
+        let tier = choice.tier.unwrap_or(self.defaults.tier);
+        let mapped = self
+            .tiers
+            .get(&kind)
+            .and_then(|t| t.get(&tier))
+            .cloned()
+            .unwrap_or_else(|| builtin(kind, tier));
+        match &choice.model {
+            Some(m) => TierModel {
+                model: Some(m.clone()),
+                effort: mapped.effort,
+            },
+            None => mapped,
+        }
+    }
+
+    pub fn program(&self, kind: AgentKind) -> String {
+        self.programs
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| kind.as_str().to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier_resolution_order() {
+        let cfg: Config = toml::from_str(
+            r#"
+            [tiers.pi]
+            fast = { model = "opencode-go/claude-haiku-5-5" }
+            [tiers.claude]
+            fast = { model = "claude-haiku-5-5" }
+            [defaults]
+            tier = "fast"
+            "#,
+        )
+        .expect("parse");
+        let none = ModelChoice::default();
+        assert_eq!(
+            cfg.model_for(AgentKind::Pi, &none).model.as_deref(),
+            Some("opencode-go/claude-haiku-5-5")
+        );
+        // Config replaces the builtin entry whole, effort included.
+        assert_eq!(cfg.model_for(AgentKind::Claude, &none).effort, None);
+        let deep = ModelChoice {
+            tier: Some(Tier::Deep),
+            model: None,
+        };
+        assert_eq!(
+            cfg.model_for(AgentKind::Claude, &deep).model.as_deref(),
+            Some("claude-opus-5-5")
+        );
+        assert_eq!(cfg.model_for(AgentKind::Codex, &deep), TierModel::default());
+        let explicit = ModelChoice {
+            tier: Some(Tier::Deep),
+            model: Some("x".into()),
+        };
+        let got = cfg.model_for(AgentKind::Claude, &explicit);
+        assert_eq!(
+            (got.model.as_deref(), got.effort.as_deref()),
+            (Some("x"), Some("high"))
+        );
+    }
+
+    #[test]
+    fn defaults_without_a_file() {
+        let cfg = Config::load(Path::new("/nonexistent/comos/config.toml")).expect("defaults");
+        assert!(cfg.wake.enabled);
+        assert_eq!(cfg.limits, Limits::default());
+        assert_eq!(cfg.program(AgentKind::Agy), "agy");
+        let std = cfg.model_for(AgentKind::Claude, &ModelChoice::default());
+        assert_eq!(std.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn rejects_unknown_kinds_and_tiers() {
+        assert!(toml::from_str::<Config>("[tiers.gpt]\nfast = {}\n").is_err());
+        assert!(toml::from_str::<Config>("[tiers.claude]\nturbo = {}\n").is_err());
+    }
+}
