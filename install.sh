@@ -15,6 +15,22 @@
 
 set -eu
 
+usage() {
+    cat <<'USAGE'
+Install ComOS and connect it to the coding agents on this machine.
+
+  curl -fsSL https://raw.githubusercontent.com/feryadialoi/comos/main/install.sh | sh
+  curl -fsSL .../install.sh | sh -s -- --no-agents     only the binary
+  ./install.sh                                         from a checkout: builds this source
+  ./install.sh --agents "claude pi"                    only these agents
+
+For each agent it finds (claude, codex, agy, opencode, pi) it registers the comos MCP server,
+adds the live-nudge hooks and, for claude and codex, allows the comos tools without a prompt.
+Every config file it edits is copied to <file>.bak-comos first. Running it again changes
+nothing that is already in place.
+USAGE
+}
+
 REPO="https://github.com/feryadialoi/comos"
 RAW="https://raw.githubusercontent.com/feryadialoi/comos/main"
 AGENTS="claude codex agy opencode pi"
@@ -24,7 +40,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --no-agents) SETUP_AGENTS=0 ;;
         --agents) shift; AGENTS="${1:?--agents needs a list, such as \"claude pi\"}" ;;
-        -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
         *) echo "comos install: unknown option $1" >&2; exit 2 ;;
     esac
     shift
