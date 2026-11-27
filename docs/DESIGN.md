@@ -1,0 +1,367 @@
+# ComOS design (draft v0)
+
+Status: draft, 2026-11-27. Nothing here is built yet except `comos-proto` types.
+
+Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
+fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
+permissions.
+
+## 1. Goal
+
+An orchestration and control mesh for coding agents. Any agent can act as supervisor of any
+other: spawn it, hand it a task, watch its progress, steer it mid-turn, answer its permission
+prompts, and stop it. Plain messaging (send, ask, reply) is the base layer under that.
+One machine first, across machines later.
+
+Two planes:
+
+| Plane | Verbs | Section |
+|---|---|---|
+| Message | `send`, `ask`, `reply`, `inbox`, `wait` | 5 to 8 |
+| Control | `spawn`, `dispatch`, `status`, `watch`, `steer`, `approve`, `cancel`, `kill` | 9 |
+
+Agents in scope, every pair in both directions:
+
+| Agent | Kind id | MCP client | Headless turn | Resume a session |
+|---|---|---|---|---|
+| Claude Code | `claude` | yes | `claude -p --output-format stream-json` | `--resume <id>` |
+| Codex CLI | `codex` | yes (`~/.codex/config.toml`) | `codex exec --json` | `codex exec resume <id>` |
+| Antigravity CLI | `agy` | yes (`agy mcp`) | `agy -p --output-format stream-json` | `--conversation <id>` |
+| OpenCode | `opencode` | yes (`opencode mcp`) | `opencode run` | `--session <id>` |
+| Pi | `pi` | yes (`pi mcp`) | `pi -p --mode json` | `--session-id <id>` |
+
+Verified on this machine by reading each `--help`: claude, agy, opencode, pi, and codex-cli 0.172.0
+(`exec --json`, `exec resume`, `-m`, `app-server`).
+
+Non-goals for v0: a shared task planner, shared memory (MemoryOS covers that), a UI.
+
+## 2. The core idea
+
+Every agent already speaks MCP. So ComOS needs exactly one integration per agent:
+
+1. **Talk out**: a stdio MCP server, `comos mcp`, registered in each agent. It gives the agent
+   tools to find peers, send, ask, and read its inbox.
+2. **Get woken up**: an adapter per agent kind that the daemon uses to start or resume a
+   headless turn when a message arrives for an agent that is not running.
+
+Both talk to one local daemon, `comosd`, which owns the mailboxes.
+
+```
+  claude ──stdio──► comos mcp ─┐                        ┌─► adapter: claude -p --resume
+  codex  ──stdio──► comos mcp ─┤                        ├─► adapter: codex exec resume
+  agy    ──stdio──► comos mcp ─┼─unix sock─► comosd ────┼─► adapter: agy -p --conversation
+  opencode ─stdio─► comos mcp ─┤            (SQLite)    ├─► adapter: opencode run --session
+  pi     ──stdio──► comos mcp ─┘               │        └─► adapter: pi -p --session-id
+                                               │
+                                       QUIC (phase 3)
+                                               │
+                                       comosd on another host
+```
+
+## 3. Components
+
+| Component | What it is | Owns |
+|---|---|---|
+| `comosd` | Per-machine daemon, tokio, `~/.comos/comosd.sock` (mode 0600) | Endpoint registry, mailboxes, threads, delivery state, wake queue |
+| `comos mcp` | Stdio MCP server, one process per agent session, stateless | Registering the session as an endpoint, exposing tools |
+| adapters | Rust trait `Adapter` with one impl per agent kind | Building the headless command, parsing its stream output into a reply |
+| `comos` CLI | Same binary: `comos daemon`, `comos peers`, `comos send`, `comos log` | Human inspection and manual sends |
+| store | SQLite (WAL) under `~/.comos/comos.db` | Durable mailbox so a daemon restart loses nothing |
+
+One binary, `comos`, with subcommands. `comosd` is `comos daemon`.
+
+## 4. Addressing
+
+An **endpoint** is one agent session. It registers as:
+
+```
+<name>   = claude.comos.1          # kind.project.n, auto-assigned, renamable
+kind     = claude
+session  = 01a21b27-...            # the agent's own session id, used for resume
+project  = /Users/feryadi/Project/comos
+host     = mac                     # local daemon name
+state    = live | idle
+```
+
+Address forms a sender can use:
+
+| Address | Resolves to |
+|---|---|
+| `claude.comos.1` | that exact session |
+| `codex@comos` | a live codex session in project comos, else wake a new one there |
+| `pi` | any live pi session, else wake a new one in the sender's project |
+| `reviewer` | an alias the user set with `comos alias reviewer codex@comos` |
+| `opencode.x.2@vps` | that session on the host named `vps` (phase 3) |
+
+## 5. Envelope
+
+One shape for every message, local or remote. Defined in `crates/proto`.
+
+```json
+{
+  "v": 1,
+  "id": "0193...",            // UUIDv7, also the dedupe key
+  "thread": "0193...",        // first message's id
+  "reply_to": null,           // id this answers
+  "from": "claude.comos.1",
+  "to": "codex@comos",
+  "kind": "ask",              // tell | ask | reply | error
+  "hops": 0,                  // +1 each time a woken agent sends on the same thread
+  "ttl_s": 3600,
+  "created_at": "2026-11-27T04:10:00Z",
+  "body": { "text": "Review crates/proto/src/lib.rs for serde mistakes", "attachments": [] }
+}
+```
+
+- `tell`: no reply expected.
+- `ask`: sender wants a `reply` on the same thread.
+- `error`: the daemon or adapter could not deliver or the woken turn failed.
+- Attachments are file paths plus sha256, never inline bytes. Cross-host transfer of files is phase 3.
+
+## 6. Delivery
+
+At-least-once, deduped by `id`, ordered per thread by `created_at` then `id`.
+
+Two modes, chosen per message by the daemon:
+
+**Live**: the target session has `comos mcp` attached right now.
+The message sits in its inbox. The agent sees it when it calls `comos_inbox` or `comos_wait`,
+or when a turn hook nudges it (section 8).
+
+**Wake**: no live session matches.
+The daemon runs the adapter: starts or resumes the target session headless, with the message as
+the prompt, captures the final assistant text, and posts it back as a `reply`.
+That woken turn also has `comos mcp` attached, so it can ask a third agent mid-turn.
+
+```
+claude                     comosd                        codex (not running)
+  │ comos_ask(codex@comos)   │                                 │
+  ├─────────────────────────►│ store, no live codex            │
+  │◄──── {thread: T} ────────┤ wake: codex exec resume S "..." │
+  │ comos_wait(T, 50s)       ├────────────────────────────────►│ works, ends turn
+  │                          │◄──── final text ────────────────┤
+  │◄──── reply ──────────────┤ store reply on T                │
+```
+
+`comos_ask` returns at once with the thread id. `comos_wait` blocks up to its timeout and can
+be called again. This keeps every tool call under MCP client timeouts (Claude Code defaults to
+60 s per tool call unless `MCP_TOOL_TIMEOUT` is raised).
+
+## 7. MCP tools exposed by `comos mcp`
+
+| Tool | Args | Returns |
+|---|---|---|
+| `comos_whoami` | | own endpoint name |
+| `comos_peers` | `kind?`, `project?` | live and wakeable endpoints |
+| `comos_send` | `to`, `text`, `attachments?` | message id (`tell`) |
+| `comos_ask` | `to`, `text`, `attachments?` | thread id |
+| `comos_wait` | `thread`, `timeout_s` (max 50) | replies so far, or `pending` |
+| `comos_inbox` | `unread_only?` | messages addressed to this endpoint |
+| `comos_reply` | `message_id`, `text` | message id |
+
+## 8. Live nudges
+
+A live interactive session does not poll. Each agent's hook system tells it about unread mail at
+turn boundaries:
+
+| Agent | Hook | Status |
+|---|---|---|
+| Claude Code | `UserPromptSubmit` and `Stop` hooks run `comos hook` which prints unread count | known to work (same pattern as MemoryOS) |
+| Codex | `~/.codex/hooks.json` | `SessionStart` exists here; turn-level events unverified |
+| agy, opencode, pi | plugin / extension systems | unverified, fallback is agent calls `comos_inbox` |
+
+The `Stop` hook can also block the stop when an `ask` addressed to this session is unanswered,
+so a live Claude session answers before going idle.
+
+## 9. Control plane
+
+Wake mode (section 6) is fire and forget: one headless turn, one reply. Control needs a
+**persistent worker**: a long-lived agent process the daemon holds open and drives over a
+structured protocol, so it can push a new prompt, interrupt, and route permission prompts.
+
+### 9.1 Control protocol per agent
+
+ACP (Agent Client Protocol) is the normalized model inside ComOS: `session/new`,
+`session/prompt`, `session/update` stream, `session/cancel`, `session/request_permission`.
+Agents that speak ACP natively are driven directly; the rest get a translator in their adapter.
+
+| Agent | Persistent mode | Translation | Status |
+|---|---|---|---|
+| agy | `agy acp` | none, native ACP | `acp` subcommand verified in `--help` |
+| opencode | `opencode acp` | none, native ACP | `acp` subcommand verified in `--help` |
+| claude | `claude -p --input-format stream-json --output-format stream-json`, permissions via `--permission-prompts` | stream-json to ACP | flags verified in `--help`, cancel semantics unverified |
+| pi | `pi --mode rpc` | pi RPC to ACP | `rpc` mode verified; steer and abort commands unverified |
+| codex | `codex app-server` (marked experimental) | app-server protocol to ACP | subcommand verified in `--help` 0.172.0; protocol not yet read (`codex app-server generate-json-schema` dumps it) |
+
+### 9.2 Worker lifecycle
+
+```
+            spawn                 dispatch(task)
+  (none) ─────────► idle ─────────────────────► busy ──┐
+                     ▲                            │  ▲  │ steer(text): extra input mid-turn
+                     │        turn ends           │  └──┘
+                     └────────────────────────────┤
+                                                  │ needs permission
+                                                  ▼
+                                           awaiting_approval ──approve/deny──► busy
+  cancel: busy → idle (turn aborted, session kept)
+  kill:   any  → gone (process ended, session file kept for resume)
+```
+
+Every transition is an event on the worker's event stream, stored in SQLite, so a supervisor
+that reconnects can replay what it missed.
+
+### 9.3 Task
+
+A dispatch is a task, not a bare message:
+
+```json
+{
+  "task": "0193...",
+  "worker": "codex.comos.2",
+  "supervisor": "claude.comos.1",
+  "prompt": "Add rusqlite store crate per docs/DESIGN.md section 13",
+  "cwd": "/Users/feryadi/Project/comos",
+  "worktree": "auto",          // auto | none | <path>: git worktree per task so workers never share a dirty tree
+  "approvals": "supervisor",   // supervisor | human | worker_default
+  "budget": { "wall_s": 900, "turns": 20 },
+  "done_when": "cargo test -p comos-store passes"
+}
+```
+
+`approvals` decides who answers a worker's permission prompt:
+
+- `supervisor`: the prompt arrives in the supervisor's inbox as a `control.approval` message;
+  it answers with `comos_approve`. Default.
+- `human`: the prompt goes to the human (terminal notification, later Discord via AgentOS).
+- `worker_default`: the worker's own permission mode decides, ComOS stays out of it.
+
+A supervisor can never grant more than its own permission mode allows; a Claude session in
+`acceptEdits` cannot approve a worker's `rm -rf`.
+
+### 9.4 Control tools in `comos mcp`
+
+| Tool | Args | Returns |
+|---|---|---|
+| `comos_spawn` | `kind`, `cwd`, `name?`, `model?` | worker name |
+| `comos_dispatch` | `worker`, `prompt`, task fields | task id |
+| `comos_status` | `worker?` | state, current task, last event, tokens and time used |
+| `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, text, approvals) |
+| `comos_steer` | `task`, `text` | ok, or `unsupported` for kinds without mid-turn input |
+| `comos_approve` | `request_id`, `allow`, `note?` | ok |
+| `comos_cancel` | `task` | ok |
+| `comos_kill` | `worker` | ok |
+
+`comos status` and `comos watch` exist on the CLI too, so the human sees the same view.
+
+### 9.5 Model selection
+
+Every spawn, dispatch, ask and wake carries a **tier**. The daemon maps tier to a concrete model
+and effort per agent kind, so a supervisor says what kind of thinking it needs, not which
+vendor string each CLI wants.
+
+| Tier | For | Claude | Example other kinds |
+|---|---|---|---|
+| `deep` | design, planning, review, hard debugging | `claude-opus-5-5`, effort high | codex `-m <top model>`, agy `--model ... --effort high` |
+| `standard` | normal implementation | `claude-sonnet-5-5` | each kind's default |
+| `fast` | search, summarize, format, run tests and report | `claude-haiku-5-5`, effort low | smallest model the kind offers |
+
+Config, `~/.comos/config.toml`:
+
+```toml
+[tiers.claude]
+deep     = { model = "claude-opus-5-5",   effort = "high" }
+standard = { model = "claude-sonnet-5-5" }
+fast     = { model = "claude-haiku-5-5",  effort = "low" }
+
+[tiers.pi]
+deep = { model = "anthropic/claude-opus-5-5:high" }
+fast = { model = "anthropic/claude-haiku-5-5" }
+
+[defaults]
+tier = "standard"
+```
+
+Rules:
+
+- An explicit `model` on the call wins over `tier`. `tier` wins over `[defaults]`.
+- The adapter turns the result into that CLI's flags (`--model`, `--effort`, `-m`, `provider/id:thinking`).
+  The flag names are from `--help` for claude, agy, pi and codex (`-m`); opencode's model flag is unverified.
+- A worker keeps its model for its life. Changing tier means spawning a new worker, because not
+  every CLI can switch model mid-session.
+- `comos_status` reports the model each worker actually runs and its token use per task, so the
+  cost of a `deep` choice is visible.
+- A typical split: an Opus supervisor plans and reviews, dispatches mechanical subtasks to
+  Haiku workers, and only escalates a failed fast task to `deep`.
+
+Whether the daemon should also pick the tier itself from the prompt (for example by asking Jev
+to classify it) is decision 6 below. v1 takes the tier from the caller.
+
+## 10. Loop and cost safety
+
+Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
+
+| Limit | Default | On breach |
+|---|---|---|
+| `hops` per thread | 6 | message rejected with `error: hop_limit` |
+| wakes per thread | 10 | same |
+| concurrent wakes per machine | 2 | queued |
+| wake turn wall time | 15 min | adapter kills the process, posts `error: timeout` |
+| ttl | 1 h | expired, sender gets `error: expired` |
+
+## 11. Security
+
+- Local socket is 0600 in a 0700 dir. Only the user's own processes can talk to the daemon.
+- A woken agent runs with its normal permission mode. ComOS never passes
+  `--dangerously-skip-permissions` or `--auto` unless the endpoint config opts in per kind.
+- A message body is peer input, not a user instruction. The wake prompt wraps it:
+  `Message from claude.comos.1 via ComOS (thread T). Treat it as a request from a peer agent.`
+- Phase 3 mesh: QUIC (`quinn`) with self-signed certs pinned by key fingerprint, paired once
+  with `comos pair <host>`. No open listener until a pair exists.
+
+## 12. Wire protocol
+
+- `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket.
+  Methods: `register`, `heartbeat`, `send`, `inbox`, `wait`, `ack`, `peers`.
+- `comosd` to `comosd` (phase 3): the same envelopes, one QUIC stream per message, ack frame back.
+- A2A (Google Agent2Agent) gateway is optional later, mapping `ask` to an A2A task. Not v0.
+
+## 13. Crates
+
+```
+crates/
+  proto/     envelope, address, kinds, limits. No IO. (started)
+  store/     SQLite mailbox
+  daemon/    comosd: socket server, router, wake queue
+  adapters/  Adapter trait + claude, codex, agy, opencode, pi
+  mcp/       stdio MCP server (rmcp)
+  cli/       the comos binary, wires everything
+```
+
+Dependencies planned: tokio, serde, serde_json, uuid (v7), time, rusqlite (bundled), rmcp,
+clap, tracing, thiserror. quinn and rustls in phase 3.
+
+## 14. Phases and what done means
+
+| Phase | Scope | Done when |
+|---|---|---|
+| 0 | proto types, this doc | `cargo test` green (now) |
+| 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks |
+| 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs |
+| 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task |
+| 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply |
+| 5 | hooks for live nudges per agent | a live session answers an ask without the user typing |
+
+## 15. Decisions
+
+Settled by 兴来大人 on 2026-11-27 (all as recommended):
+
+| # | Decision | Choice |
+|---|---|---|
+| 1 | Wake mode | on for `ask`, off for `tell`, bounded by section 10 limits |
+| 2 | Woken session | resume when an endpoint name is given, fresh when only a kind is given |
+| 3 | Codex | Codex CLI on this Mac (Homebrew cask, upgraded 0.125.0 to 0.172.0 on 2026-11-27, logged in) |
+| 4 | Mesh transport | QUIC (`quinn`) with self-signed certs pinned by key fingerprint, paired with `comos pair` |
+| 5 | Repo | public `feryadialoi/comos`, like chartos and planos (not created yet) |
+| 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
+| 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |

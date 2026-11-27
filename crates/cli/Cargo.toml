@@ -1,0 +1,18 @@
+[package]
+name = "comos"
+description = "ComOS: messaging, orchestration and control mesh for coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "comos"
+path = "src/main.rs"
+
+[dependencies]
+comos-proto.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
