@@ -38,6 +38,10 @@ The script builds `comos` into `~/.cargo/bin`, then sets up every agent it finds
 | OpenCode | `mcp.comos` in `~/.config/opencode/opencode.json`, plugin `plugins/comos.ts` |
 | Pi | `mcpServers.comos` in `~/.pi/agent/mcp.json`, extension `extensions/comos.ts` |
 
+It also installs the `comos` skill, which teaches an agent when to delegate, which tier to pick,
+how to wait for a reply, how to answer mail and how to supervise workers: in
+`~/.claude/skills/comos/` for Claude Code and `~/.agents/skills/comos/` for the others.
+
 Each config file it edits is copied to `<file>.bak-comos` first, and running it again changes
 nothing that is already in place. `--no-agents` installs only the binary; `--agents "claude pi"`
 picks agents. Restart running agent sessions afterwards. Codex asks you once to trust the new
@@ -171,7 +175,7 @@ crates/workers  persistent workers: each CLI's control protocol as one event mod
 crates/mesh     comosd to comosd over QUIC with pinned certificates
 crates/mcp      stdio MCP server
 crates/cli      the comos binary
-integrations    Pi extension and OpenCode plugin for live nudges
+integrations    Pi extension and OpenCode plugin for live nudges, and the comos skill
 install.sh      installer and agent setup
 docs/DESIGN.md  design and decisions
 ```

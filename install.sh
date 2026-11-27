@@ -7,8 +7,8 @@
 #   ./install.sh --agents "claude pi"
 #
 # For each agent it finds (claude, codex, agy, opencode, pi) it registers the comos MCP server,
-# adds the live-nudge hooks (DESIGN.md section 8) and, for claude and codex, allows the comos
-# tools without a prompt. Every config file it edits is copied to <file>.bak-comos first.
+# adds the live-nudge hooks (DESIGN.md section 8) and the comos skill and, for claude and codex,
+# allows the comos tools without a prompt. Every config file it edits is copied to <file>.bak-comos first.
 # Running it again changes nothing that is already in place.
 
 # shellcheck disable=SC2016  # $bin and $s in single quotes are jq variables, not shell ones
@@ -25,8 +25,8 @@ Install ComOS and connect it to the coding agents on this machine.
   ./install.sh --agents "claude pi"                    only these agents
 
 For each agent it finds (claude, codex, agy, opencode, pi) it registers the comos MCP server,
-adds the live-nudge hooks and, for claude and codex, allows the comos tools without a prompt.
-Every config file it edits is copied to <file>.bak-comos first. Running it again changes
+adds the live-nudge hooks and the comos skill and, for claude and codex, allows the comos tools
+without a prompt. Every config file it edits is copied to <file>.bak-comos first. Running it again changes
 nothing that is already in place.
 USAGE
 }
@@ -100,6 +100,13 @@ integration() {
 }
 
 has() { command -v "$1" >/dev/null 2>&1; }
+
+# The comos skill (integrations/skill/comos/SKILL.md) into a skills folder.
+install_skill() {
+    mkdir -p "$1/comos"
+    integration skill/comos/SKILL.md "$1/comos/SKILL.md"
+    say "skill: $1/comos/SKILL.md"
+}
 
 # --- 3. Each agent -------------------------------------------------------------------------------
 
@@ -195,7 +202,17 @@ for agent in $AGENTS; do
     step "$agent"
     if [ "$found" = no ]; then say "not installed, skipped"; continue; fi
     "setup_$agent"
+    case "$agent" in
+        claude) install_skill "$HOME/.claude/skills" ;;
+        *) shared_skill=1 ;;
+    esac
 done
+
+# Codex, agy, OpenCode and Pi all read the shared Agent Skills folder.
+if [ "${shared_skill:-0}" = 1 ]; then
+    step "shared skill"
+    install_skill "$HOME/.agents/skills"
+fi
 
 step "Done"
 say "Restart running agent sessions to pick up comos. Pair machines with: comos hosts, comos pair."
