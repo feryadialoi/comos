@@ -88,9 +88,11 @@ pub enum Address {
     /// `claude.comos.1` or `claude.comos.1@vps`: one exact session.
     Endpoint { name: String, host: Option<String> },
     /// `codex@comos` or `pi`: any live session of that kind, else wake one.
+    /// `pi@comos@vps` or `pi@@vps`: the same on the paired host `vps`.
     Kind {
         kind: AgentKind,
         project: Option<String>,
+        host: Option<String>,
     },
     /// `reviewer`: a user-defined alias, resolved by the daemon.
     Alias(String),
@@ -104,10 +106,16 @@ impl FromStr for Address {
         if s.is_empty() {
             return Err(ProtoError::BadAddress(s.to_owned()));
         }
-        let (left, right) = match s.split_once('@') {
-            Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('@') => (l, Some(r)),
-            Some(_) => return Err(ProtoError::BadAddress(s.to_owned())),
-            None => (s, None),
+        let bad = || ProtoError::BadAddress(s.to_owned());
+        let parts: Vec<&str> = s.split('@').collect();
+        let (left, right, host) = match parts.as_slice() {
+            [l] => (*l, None, None),
+            [l, r] if !l.is_empty() && !r.is_empty() => (*l, Some(*r), None),
+            // Only a kind takes three parts; the project may be empty: `pi@@vps`.
+            [l, p, h] if !l.is_empty() && !h.is_empty() && !l.contains('.') => {
+                (*l, (!p.is_empty()).then_some(*p), Some(*h))
+            }
+            _ => return Err(bad()),
         };
         if left.contains('.') {
             return Ok(Address::Endpoint {
@@ -119,9 +127,34 @@ impl FromStr for Address {
             Ok(kind) => Ok(Address::Kind {
                 kind,
                 project: right.map(str::to_owned),
+                host: host.map(str::to_owned),
             }),
-            Err(_) if right.is_none() => Ok(Address::Alias(left.to_owned())),
-            Err(_) => Err(ProtoError::BadAddress(s.to_owned())),
+            Err(_) if right.is_none() && host.is_none() => Ok(Address::Alias(left.to_owned())),
+            Err(_) => Err(bad()),
+        }
+    }
+}
+
+impl Address {
+    /// The paired host this address names, if any.
+    pub fn host(&self) -> Option<&str> {
+        match self {
+            Address::Endpoint { host, .. } | Address::Kind { host, .. } => host.as_deref(),
+            Address::Alias(_) => None,
+        }
+    }
+
+    /// The same address with its host replaced (`None` makes it local).
+    pub fn with_host(&self, h: Option<&str>) -> Address {
+        let h = h.map(str::to_owned);
+        match self.clone() {
+            Address::Endpoint { name, .. } => Address::Endpoint { name, host: h },
+            Address::Kind { kind, project, .. } => Address::Kind {
+                kind,
+                project,
+                host: h,
+            },
+            a @ Address::Alias(_) => a,
         }
     }
 }
@@ -136,12 +169,16 @@ impl fmt::Display for Address {
             } => write!(f, "{name}@{h}"),
             Address::Kind {
                 kind,
-                project: None,
-            } => write!(f, "{kind}"),
-            Address::Kind {
-                kind,
-                project: Some(p),
-            } => write!(f, "{kind}@{p}"),
+                project,
+                host,
+            } => {
+                write!(f, "{kind}")?;
+                match (project, host) {
+                    (None, None) => Ok(()),
+                    (Some(p), None) => write!(f, "@{p}"),
+                    (p, Some(h)) => write!(f, "@{}@{h}", p.as_deref().unwrap_or("")),
+                }
+            }
             Address::Alias(a) => f.write_str(a),
         }
     }
@@ -328,22 +365,42 @@ mod tests {
             addr("codex@comos"),
             Address::Kind {
                 kind: AgentKind::Codex,
-                project: Some("comos".into())
+                project: Some("comos".into()),
+                host: None
             }
         );
         assert_eq!(
             addr("pi"),
             Address::Kind {
                 kind: AgentKind::Pi,
-                project: None
+                project: None,
+                host: None
             }
         );
+        assert_eq!(
+            addr("pi@@vps"),
+            Address::Kind {
+                kind: AgentKind::Pi,
+                project: None,
+                host: Some("vps".into())
+            }
+        );
+        assert_eq!(addr("pi@comos@vps").host(), Some("vps"));
         assert_eq!(addr("reviewer"), Address::Alias("reviewer".into()));
     }
 
     #[test]
     fn rejects_bad_addresses() {
-        for bad in ["", "@x", "pi@", "a@b@c", "reviewer@comos"] {
+        for bad in [
+            "",
+            "@x",
+            "pi@",
+            "a@b@c",
+            "reviewer@comos",
+            "pi@x@",
+            "a.b@c@d",
+            "pi@a@b@c",
+        ] {
             assert!(bad.parse::<Address>().is_err(), "{bad:?} should fail");
         }
     }
@@ -355,6 +412,8 @@ mod tests {
             "opencode.x.2@vps",
             "codex@comos",
             "pi",
+            "pi@@vps",
+            "pi@comos@vps",
             "reviewer",
         ] {
             assert_eq!(addr(s).to_string(), s);

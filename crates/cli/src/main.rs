@@ -31,8 +31,24 @@ enum Cmd {
         #[arg(long)]
         project: Option<String>,
     },
-    /// List endpoints known to the daemon.
-    Peers,
+    /// List endpoints known to the daemon, or to a paired host.
+    Peers {
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// This machine's mesh fingerprint and the paired hosts.
+    Hosts,
+    /// Pair a host: trust its fingerprint and call it LABEL in addresses (pi@@LABEL).
+    /// Run it on both machines, each with the other's fingerprint from `comos hosts`.
+    Pair {
+        label: String,
+        fingerprint: String,
+        /// Where to dial it (ip:port). Leave out for a host that dials in, such as one behind NAT.
+        #[arg(long)]
+        addr: Option<String>,
+    },
+    /// Forget a paired host and drop what is queued for it.
+    Unpair { label: String },
     /// Print recent messages, or one thread.
     Log {
         #[arg(long)]
@@ -170,7 +186,40 @@ async fn run(cmd: Cmd) -> ExitCode {
                 Err(e) => fail(e),
             }
         }
-        Cmd::Peers => print(Client::new(paths).call("peers", json!({})).await),
+        Cmd::Peers { host } => print(
+            Client::new(paths)
+                .call("peers", json!({ "host": host }))
+                .await,
+        ),
+        Cmd::Hosts => {
+            // The fingerprint is made by the daemon on its first start, so start it.
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            print(Client::new(paths).call("hosts", json!({})).await)
+        }
+        Cmd::Pair {
+            label,
+            fingerprint,
+            addr,
+        } => {
+            if let Err(e) = start_daemon(&paths).await {
+                return fail(e);
+            }
+            print(
+                Client::new(paths)
+                    .call(
+                        "pair",
+                        json!({ "label": label, "fingerprint": fingerprint, "addr": addr }),
+                    )
+                    .await,
+            )
+        }
+        Cmd::Unpair { label } => print(
+            Client::new(paths)
+                .call("unpair", json!({ "label": label }))
+                .await,
+        ),
         Cmd::Log { thread, limit } => {
             let p = json!({ "thread": thread, "limit": limit });
             print(Client::new(paths).call("log", p).await)
@@ -262,6 +311,13 @@ async fn watch(client: Client, task: String) -> ExitCode {
             return ExitCode::SUCCESS;
         }
     }
+}
+
+async fn start_daemon(paths: &Paths) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    comos_daemon::ensure_running(paths, &exe)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 fn print(r: Result<Value, comos_daemon::client::ClientError>) -> ExitCode {

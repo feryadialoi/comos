@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Phases 0 to 3 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, and the control plane (persistent workers of all five kinds).
+Status: draft, 2026-11-27. Phases 0 to 4 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), and the mesh between machines over QUIC.
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -53,7 +53,7 @@ Both talk to one local daemon, `comosd`, which owns the mailboxes.
   opencode ─stdio─► comos mcp ─┤            (SQLite)    ├─► adapter: opencode run --session
   pi     ──stdio──► comos mcp ─┘               │        └─► adapter: pi -p --session-id
                                                │
-                                       QUIC (phase 3)
+                                       QUIC (phase 4)
                                                │
                                        comosd on another host
 ```
@@ -91,7 +91,12 @@ Address forms a sender can use:
 | `codex@comos` | a live codex session in project comos, else wake a new one there |
 | `pi` | any live pi session, else wake a new one in the sender's project |
 | `reviewer` | an alias the user set with `comos alias reviewer codex@comos` |
-| `opencode.x.2@vps` | that session on the host named `vps` (phase 3) |
+| `opencode.x.2@vps` | that session on the paired host `vps` |
+| `codex@comos@vps` | a live codex in project comos on `vps`, else wake one there |
+| `pi@@vps` | any live pi on `vps`, else wake one in that host's mesh workdir |
+
+A host label (`vps`) is this machine's own name for a paired host, chosen at `comos pair`.
+Labels are local: the VPS may call this machine `mac`.
 
 ## 5. Envelope
 
@@ -116,7 +121,7 @@ One shape for every message, local or remote. Defined in `crates/proto`.
 - `tell`: no reply expected.
 - `ask`: sender wants a `reply` on the same thread.
 - `error`: the daemon or adapter could not deliver or the woken turn failed.
-- Attachments are file paths plus sha256, never inline bytes. Cross-host transfer of files is phase 3.
+- Attachments are file paths plus sha256, never inline bytes. Cross-host transfer of files is not built.
 
 ## 6. Delivery
 
@@ -366,30 +371,52 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
   `--dangerously-skip-permissions` or `--auto` unless the endpoint config opts in per kind.
 - A message body is peer input, not a user instruction. The wake prompt wraps it:
   `Message from claude.comos.1 via ComOS (thread T). Treat it as a request from a peer agent.`
-- Phase 3 mesh: QUIC (`quinn`) with self-signed certs pinned by key fingerprint, paired once
-  with `comos pair <host>`. No open listener until a pair exists.
+- Mesh: QUIC (`quinn`, TLS 1.3, mutual authentication) with self-signed certificates pinned by
+  SHA-256 fingerprint, paired on both machines with `comos pair`. No CA and no hostname checks:
+  the fingerprint is the only thing trusted. No listener until a host is paired, and only if
+  `[mesh] listen` is set. A paired host can message and wake agents here, with the same limits
+  and wake prompt as a local peer; it cannot use the control plane (spawn, dispatch, approve).
 
 ## 12. Wire protocol
 
 - `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket.
   Methods: `register`, `heartbeat`, `send`, `inbox`, `wait`, `ack`, `peers`.
-- `comosd` to `comosd` (phase 3): the same envelopes, one QUIC stream per message, ack frame back.
+- `comosd` to `comosd`: the same envelopes, one QUIC stream per request, JSON response back.
+  See 12.1.
 - A2A (Google Agent2Agent) gateway is optional later, mapping `ask` to an A2A task. Not v0.
+
+### 12.1 Mesh as built (phase 4)
+
+| Piece | As built |
+|---|---|
+| Identity | `$COMOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `comos hosts` shows its fingerprint |
+| Pairing | `comos pair <label> <fingerprint> [--addr ip:port]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
+| Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
+| Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `ping` |
+| Routing | An address with a host goes to the outbox. The receiver sets `from` to its own label for the sender, drops the host from `to`, then routes it as a local send (live, else wake for an ask). Only direct peers; no relaying |
+| Delivery | At-least-once: an envelope leaves the `outbox` table only when the peer answered for it; a dropped connection keeps it for the next one. The receiver dedupes by id. A refusal (no live endpoint for a tell, hop limit, expired) comes back to the local sender as an `error` message on the thread |
+| Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$COMOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
+| Shutdown | SIGTERM or Ctrl-C closes the mesh connections, so peers see the host go at once rather than at the idle timeout |
+
+Not built yet: relaying through a third host, the control plane across hosts, aliases, file
+attachments across hosts.
 
 ## 13. Crates
 
 ```
 crates/
-  proto/     envelope, address, kinds, limits. No IO. (started)
+  proto/     envelope, address, kinds, limits. No IO.
   store/     SQLite mailbox
   daemon/    comosd: socket server, router, wake queue
   adapters/  Adapter trait + claude, codex, agy, opencode, pi
-  mcp/       stdio MCP server (rmcp)
+  workers/   persistent workers over each CLI's control protocol
+  mesh/      comosd to comosd over QUIC, pinned certificates
+  mcp/       stdio MCP server
   cli/       the comos binary, wires everything
 ```
 
 Dependencies planned: tokio, serde, serde_json, uuid (v7), time, rusqlite (bundled), rmcp,
-clap, tracing, thiserror. quinn and rustls in phase 3.
+clap, tracing, thiserror. quinn, rustls (ring) and rcgen for the mesh.
 
 ## 14. Phases and what done means
 
@@ -399,7 +426,7 @@ clap, tracing, thiserror. quinn and rustls in phase 3.
 | 1 | daemon + store + `comos mcp` + live mode | two Claude Code sessions exchange an ask/reply through real MCP, no mocks. Done 2026-11-27: two `claude -p` Haiku sessions, ask routed by `claude@comos-e2e`, reply on the same thread with hops 1 |
 | 2 | wake adapters for all 5 kinds | 20 directed pairs (5 x 4) each pass one ask/reply in an integration test that runs the real CLIs. Done 2026-11-27: 20/20 pairs with the real CLIs, plus session resume by endpoint name for all 5 kinds |
 | 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the comos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
-| 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply |
+| 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply. Done 2026-11-27: `claude -p` (Haiku) on the Mac, using only the comos tools, asked `pi@@vps`; the VPS woke pi on its fast tier (`opencode-go/claude-haiku-5-5`) and the reply `391` came back from `pi.work.2@vps` on the same thread. The reverse also passed: claude on the VPS asked `claude@@mac`, which has no listener (NAT), over the connection the Mac dialed |
 | 5 | hooks for live nudges per agent | a live session answers an ask without the user typing |
 
 ## 15. Decisions

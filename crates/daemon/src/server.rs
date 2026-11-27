@@ -18,6 +18,7 @@ use tokio::time::Instant;
 use uuid::Uuid;
 
 mod control;
+mod mesh;
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -52,6 +53,8 @@ struct Daemon {
     waking: Mutex<HashSet<Uuid>>,
     /// Persistent workers (DESIGN.md section 9). They die with the daemon.
     workers: Mutex<HashMap<String, control::WorkerSlot>>,
+    /// Paired hosts and their QUIC connections (DESIGN.md section 12.1).
+    mesh: mesh::MeshState,
 }
 
 /// What a wake needs, decided while the store lock is held.
@@ -110,6 +113,7 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         sock.display()
     );
 
+    let mesh = mesh::MeshState::new(&paths, cfg.mesh.listen)?;
     let daemon = Arc::new(Daemon {
         store: Mutex::new(store),
         notify: Notify::new(),
@@ -120,18 +124,34 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         wakes_per_thread: Mutex::new(HashMap::new()),
         waking: Mutex::new(HashSet::new()),
         workers: Mutex::new(HashMap::new()),
+        mesh,
     });
+    daemon.start_mesh()?;
 
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
-        let (stream, _) = listener.accept().await?;
-        let d = daemon.clone();
-        tokio::spawn(async move {
-            if let Err(e) = d.connection(stream).await {
-                eprintln!("comosd: connection error: {e}");
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let d = daemon.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = d.connection(stream).await {
+                        eprintln!("comosd: connection error: {e}");
+                    }
+                });
             }
-        });
+            _ = term.recv() => break,
+            _ = tokio::signal::ctrl_c() => break,
+        }
     }
-    // `lock` lives as long as this future; the loop above never breaks.
+    // Close mesh connections so paired hosts see it now, not at their idle timeout. Workers
+    // and woken turns are killed when the runtime drops their tasks (kill_on_drop).
+    daemon.mesh.close().await;
+    let _ = std::fs::remove_file(&sock);
+    eprintln!("comosd: stopped");
+    drop(lock);
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -147,6 +167,8 @@ struct RegisterParams {
 struct PeersParams {
     kind: Option<AgentKind>,
     project: Option<String>,
+    /// A paired host: list its live endpoints instead.
+    host: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -199,6 +221,18 @@ fn store_err(e: comos_store::StoreError) -> RpcError {
 }
 
 impl Daemon {
+    /// Where a bare kind woken by a remote ask runs.
+    fn mesh_workdir(&self) -> std::io::Result<PathBuf> {
+        let dir = self
+            .cfg
+            .mesh
+            .workdir
+            .clone()
+            .unwrap_or_else(|| self.home.join("work"));
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
     fn store(&self) -> MutexGuard<'_, Store> {
         // A panic while holding the lock leaves SQLite consistent (each call is one statement
         // or one transaction), so a poisoned lock is safe to keep using.
@@ -252,7 +286,10 @@ impl Daemon {
         match req.method.as_str() {
             "ping" => Ok(json!("pong")),
             "register" => self.register(params(req.params)?, registered),
-            "peers" => self.peers(params(req.params)?),
+            "peers" => self.peers(params(req.params)?).await,
+            "hosts" => self.hosts(),
+            "pair" => self.pair(req.params),
+            "unpair" => self.unpair(req.params),
             "send" => self.send(params(req.params)?),
             "reply" => self.reply(params(req.params)?),
             "wait" => self.wait(params(req.params)?).await,
@@ -300,7 +337,10 @@ impl Daemon {
         to_value(ep)
     }
 
-    fn peers(&self, p: PeersParams) -> RpcResult {
+    async fn peers(&self, p: PeersParams) -> RpcResult {
+        if let Some(h) = &p.host {
+            return self.remote_peers(h, p.kind, p.project.as_deref()).await;
+        }
         let eps = self
             .store()
             .endpoints(p.kind, p.project.as_deref())
@@ -325,10 +365,12 @@ impl Daemon {
 
     fn resolve(&self, store: &Store, to: &Address, caller: &str) -> Result<String, RpcError> {
         match to {
-            Address::Endpoint { host: Some(h), .. } => Err(RpcError::app(
-                "unsupported",
-                format!("remote host {h}: cross-machine mesh is phase 4"),
-            )),
+            Address::Endpoint { host: Some(h), .. } | Address::Kind { host: Some(h), .. } => {
+                Err(RpcError::app(
+                    "unsupported",
+                    format!("{to} is on host {h}, not this machine"),
+                ))
+            }
             Address::Endpoint { name, host: None } => {
                 match store.endpoint(name).map_err(store_err)? {
                     Some(ep) if ep.live => Ok(ep.name),
@@ -342,7 +384,7 @@ impl Daemon {
                     )),
                 }
             }
-            Address::Kind { kind, project } => store
+            Address::Kind { kind, project, .. } => store
                 .resolve_live(*kind, project.as_deref(), caller)
                 .map_err(store_err)?
                 .map(|ep| ep.name)
@@ -379,18 +421,44 @@ impl Daemon {
             .limits
             .check_hops(&env)
             .map_err(|e| RpcError::app("hop_limit", e.to_string()))?;
+        if let Some(host) = to.host() {
+            {
+                let store = self.store();
+                self.check_caller(&store, &p.caller)?;
+                // Kept here too, so `comos log` on this machine shows the whole thread.
+                store.insert(&env, &to.to_string()).map_err(store_err)?;
+            }
+            self.forward(host, &env)?;
+            return Ok(json!({
+                "id": env.id, "thread": env.thread, "to_endpoint": to.to_string(),
+                "woken": false, "host": host,
+            }));
+        }
+        self.check_caller(&self.store(), &p.caller)?;
+        let (to_endpoint, woken) = self.deliver_local(&env, Some(&p.caller))?;
+        Ok(
+            json!({ "id": env.id, "thread": env.thread, "to_endpoint": to_endpoint, "woken": woken }),
+        )
+    }
+
+    /// Deliver an ask or tell addressed to this machine: to a live endpoint, else (an ask)
+    /// wake one. `caller` is the local sender; `None` for an envelope from a paired host.
+    fn deliver_local(
+        self: &Arc<Self>,
+        env: &Envelope,
+        caller: Option<&str>,
+    ) -> Result<(String, bool), RpcError> {
         let (to_endpoint, wake) = {
             let mut store = self.store();
-            self.check_caller(&store, &p.caller)?;
-            let (to_endpoint, wake) = match self.resolve(&store, &to, &p.caller) {
+            let (to_endpoint, wake) = match self.resolve(&store, &env.to, caller.unwrap_or("")) {
                 Ok(name) => (name, None),
                 // Decision 1: an ask to an agent that is not running wakes it; a tell never does.
                 Err(e)
                     if e.reason() == Some("no_live_endpoint")
-                        && p.kind == MessageKind::Ask
+                        && env.kind == MessageKind::Ask
                         && self.cfg.wake.enabled =>
                 {
-                    let job = self.plan_wake(&mut store, &to, &p.caller)?;
+                    let job = self.plan_wake(&mut store, &env.to, caller)?;
                     (job.endpoint.clone(), Some(job))
                 }
                 Err(e) => return Err(e),
@@ -398,7 +466,7 @@ impl Daemon {
             if wake.is_some() {
                 self.count_wake(env.thread)?;
             }
-            store.insert(&env, &to_endpoint).map_err(store_err)?;
+            store.insert(env, &to_endpoint).map_err(store_err)?;
             (to_endpoint, wake)
         };
         let woken = wake.is_some();
@@ -412,9 +480,7 @@ impl Daemon {
             tokio::spawn(async move { d.run_wake(job, ask).await });
         }
         self.notify.notify_waiters();
-        Ok(
-            json!({ "id": env.id, "thread": env.thread, "to_endpoint": to_endpoint, "woken": woken }),
-        )
+        Ok((to_endpoint, woken))
     }
 
     fn count_wake(&self, thread: Uuid) -> Result<(), RpcError> {
@@ -439,11 +505,14 @@ impl Daemon {
         &self,
         store: &mut Store,
         to: &Address,
-        caller: &str,
+        caller: Option<&str>,
     ) -> Result<WakeJob, RpcError> {
-        let me = store.endpoint(caller).map_err(store_err)?.ok_or_else(|| {
-            RpcError::app("unknown_caller", format!("no endpoint named {caller}"))
-        })?;
+        let me = match caller {
+            Some(c) => Some(store.endpoint(c).map_err(store_err)?.ok_or_else(|| {
+                RpcError::app("unknown_caller", format!("no endpoint named {c}"))
+            })?),
+            None => None,
+        };
         match to {
             Address::Endpoint { name, host: None } => {
                 let ep = store.endpoint(name).map_err(store_err)?.ok_or_else(|| {
@@ -461,14 +530,40 @@ impl Daemon {
                     new_session: fresh.then(|| Uuid::now_v7().to_string()),
                 })
             }
-            Address::Kind { kind, project } => {
-                let project = project.clone().unwrap_or_else(|| me.project.clone());
-                let cwd = if comos_store::clean_project(&project) == me.project {
-                    me.cwd.clone()
-                } else {
-                    store.project_cwd(&project).map_err(store_err)?
-                }
-                .ok_or_else(|| {
+            Address::Kind {
+                kind,
+                project,
+                host: None,
+            } => {
+                let (project, cwd) = match (&me, project) {
+                    // A local sender: its own project unless it names one.
+                    (Some(me), project) => {
+                        let project = project.clone().unwrap_or_else(|| me.project.clone());
+                        let cwd = if comos_store::clean_project(&project) == me.project {
+                            me.cwd.clone()
+                        } else {
+                            store.project_cwd(&project).map_err(store_err)?
+                        };
+                        (project, cwd)
+                    }
+                    // A remote sender naming a project: one this machine knows.
+                    (None, Some(project)) => (
+                        project.clone(),
+                        store.project_cwd(project).map_err(store_err)?,
+                    ),
+                    // A remote sender naming none: the mesh workdir.
+                    (None, None) => {
+                        let dir = self
+                            .mesh_workdir()
+                            .map_err(|e| RpcError::app("no_cwd", format!("mesh workdir: {e}")))?;
+                        let project = dir
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| "work".into());
+                        (project, Some(dir.display().to_string()))
+                    }
+                };
+                let cwd = cwd.ok_or_else(|| {
                     RpcError::app(
                         "no_cwd",
                         format!("no known working directory for project {project}"),
@@ -520,12 +615,28 @@ impl Daemon {
                 e
             }
         };
-        let back_to = match &ask.from {
-            Address::Endpoint { name, .. } => name.clone(),
-            other => other.to_string(),
-        };
-        if let Err(e) = self.store().insert(&env, &back_to) {
-            eprintln!("comosd: could not store wake reply: {e}");
+        match &ask.from {
+            Address::Endpoint {
+                name,
+                host: Some(host),
+            } => {
+                // Logged here under the sender's address, as `reply` does.
+                if let Err(e) = self.store().insert(&env, &format!("{name}@{host}")) {
+                    eprintln!("comosd: could not log wake reply: {e}");
+                }
+                if let Err(e) = self.forward(host, &env) {
+                    eprintln!("comosd: could not send wake reply to {host}: {}", e.message);
+                }
+            }
+            other => {
+                let back_to = match other {
+                    Address::Endpoint { name, .. } => name.clone(),
+                    other => other.to_string(),
+                };
+                if let Err(e) = self.store().insert(&env, &back_to) {
+                    eprintln!("comosd: could not store wake reply: {e}");
+                }
+            }
         }
         self.waking
             .lock()
@@ -614,8 +725,8 @@ impl Daemon {
         })
     }
 
-    fn reply(&self, p: ReplyParams) -> RpcResult {
-        let env = {
+    fn reply(self: &Arc<Self>, p: ReplyParams) -> RpcResult {
+        let (env, remote) = {
             let store = self.store();
             self.check_caller(&store, &p.caller)?;
             let orig = store
@@ -641,12 +752,12 @@ impl Daemon {
                     "this ask is answered by your final message; answer there, not with comos_reply",
                 ));
             }
-            let back_to = match &orig.envelope.from {
-                Address::Endpoint { name, host: None } => name.clone(),
+            let (back_to, remote) = match &orig.envelope.from {
+                Address::Endpoint { name, host } => (name.clone(), host.clone()),
                 other => {
                     return Err(RpcError::app(
                         "unsupported",
-                        format!("cannot reply to {other} on this machine"),
+                        format!("cannot reply to {other}"),
                     ));
                 }
             };
@@ -661,9 +772,18 @@ impl Daemon {
                 .limits
                 .check_hops(&env)
                 .map_err(|e| RpcError::app("hop_limit", e.to_string()))?;
-            store.insert(&env, &back_to).map_err(store_err)?;
-            env
+            match &remote {
+                // The reply goes to the sender's host; it is logged here under its address.
+                Some(h) => store
+                    .insert(&env, &format!("{back_to}@{h}"))
+                    .map_err(store_err)?,
+                None => store.insert(&env, &back_to).map_err(store_err)?,
+            };
+            (env, remote)
         };
+        if let Some(h) = remote {
+            self.forward(&h, &env)?;
+        }
         self.notify.notify_waiters();
         Ok(json!({ "id": env.id, "thread": env.thread }))
     }

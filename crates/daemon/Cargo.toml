@@ -11,12 +11,13 @@ comos-adapters.workspace = true
 comos-proto.workspace = true
 comos-store.workspace = true
 comos-workers.workspace = true
+comos-mesh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 time.workspace = true
-tokio = { workspace = true, features = ["process"] }
+tokio = { workspace = true, features = ["process", "signal"] }
 uuid.workspace = true
 
 [dev-dependencies]

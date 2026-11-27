@@ -113,6 +113,20 @@ pub struct NewEndpoint<'a> {
     pub name: Option<&'a str>,
 }
 
+/// A paired host of the mesh. DESIGN.md section 12.1.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Host {
+    /// This machine's name for it, used in addresses: `pi@@vps`.
+    pub label: String,
+    /// SHA-256 of its certificate, lowercase hex.
+    pub fingerprint: String,
+    /// Where to dial it. `None` for a host that only dials in (behind NAT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub addr: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub paired_at: OffsetDateTime,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -158,6 +172,18 @@ CREATE TABLE IF NOT EXISTS events (
     at     TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
+CREATE TABLE IF NOT EXISTS hosts (
+    label       TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL UNIQUE,
+    addr        TEXT,
+    paired_at   TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS outbox (
+    seq      INTEGER PRIMARY KEY AUTOINCREMENT,
+    id       TEXT NOT NULL UNIQUE,
+    host     TEXT NOT NULL,
+    envelope TEXT NOT NULL
+);
 ";
 
 fn ts(t: OffsetDateTime) -> Result<String> {
@@ -503,6 +529,93 @@ impl Store {
             .optional()?)
     }
 
+    /// Pair a host, or update its fingerprint and address. A fingerprint names one host only.
+    pub fn pair_host(
+        &self,
+        label: &str,
+        fingerprint: &str,
+        addr: Option<&str>,
+        now: OffsetDateTime,
+    ) -> Result<Host> {
+        let other: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT label FROM hosts WHERE fingerprint = ?1 AND label != ?2",
+                params![fingerprint, label],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(other) = other {
+            return Err(StoreError::Invalid(format!(
+                "fingerprint is already paired as {other}"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO hosts (label, fingerprint, addr, paired_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(label) DO UPDATE SET fingerprint = ?2, addr = ?3, paired_at = ?4",
+            params![label, fingerprint, addr, ts(now)?],
+        )?;
+        self.host(label)?
+            .ok_or_else(|| StoreError::Invalid(format!("host {label} vanished")))
+    }
+
+    /// Forget a host and drop what was waiting to go to it. Returns false if it was not paired.
+    pub fn unpair_host(&self, label: &str) -> Result<bool> {
+        self.conn
+            .execute("DELETE FROM outbox WHERE host = ?1", params![label])?;
+        Ok(self
+            .conn
+            .execute("DELETE FROM hosts WHERE label = ?1", params![label])?
+            == 1)
+    }
+
+    pub fn host(&self, label: &str) -> Result<Option<Host>> {
+        Ok(self.hosts()?.into_iter().find(|h| h.label == label))
+    }
+
+    pub fn hosts(&self) -> Result<Vec<Host>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT label, fingerprint, addr, paired_at FROM hosts ORDER BY label")?;
+        let rows = st.query_map([], |r| {
+            Ok(Host {
+                label: r.get(0)?,
+                fingerprint: r.get(1)?,
+                addr: r.get(2)?,
+                paired_at: parse_ts(&r.get::<_, String>(3)?)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Queue an envelope for a paired host. Returns false when it is queued already.
+    pub fn outbox_push(&self, host: &str, env: &Envelope) -> Result<bool> {
+        let n = self.conn.execute(
+            "INSERT OR IGNORE INTO outbox (id, host, envelope) VALUES (?1, ?2, ?3)",
+            params![env.id.to_string(), host, serde_json::to_string(env)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// What is waiting for `host`, oldest first.
+    pub fn outbox(&self, host: &str) -> Result<Vec<Envelope>> {
+        let mut st = self
+            .conn
+            .prepare("SELECT envelope FROM outbox WHERE host = ?1 ORDER BY seq")?;
+        let rows = st.query_map(params![host], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for json in rows {
+            out.push(serde_json::from_str(&json?)?);
+        }
+        Ok(out)
+    }
+
+    pub fn outbox_remove(&self, id: Uuid) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM outbox WHERE id = ?1", params![id.to_string()])?;
+        Ok(())
+    }
+
     /// Store a routed message. Returns false when this id was already stored (dedupe).
     pub fn insert(&self, env: &Envelope, to_endpoint: &str) -> Result<bool> {
         let n = self.conn.execute(
@@ -825,5 +938,39 @@ mod tests {
         reg(&mut s, AgentKind::Codex, "comos");
         assert_eq!(s.mark_all_idle().expect("idle"), 1);
         assert!(!s.endpoints(None, None).expect("list")[0].live);
+    }
+
+    #[test]
+    fn hosts_pair_unpair_and_outbox_order() {
+        let s = Store::open_in_memory().expect("open");
+        let now = OffsetDateTime::now_utc();
+        let fp = "a".repeat(64);
+        s.pair_host("vps", &fp, Some("1.2.3.4:7443"), now)
+            .expect("pair");
+        assert!(s.pair_host("other", &fp, None, now).is_err());
+        let h = s.pair_host("vps", &fp, None, now).expect("re-pair");
+        assert_eq!(h.addr, None);
+        let a = Envelope::new(
+            "claude.x.1".parse().expect("a"),
+            "pi@@vps".parse().expect("a"),
+            comos_proto::MessageKind::Ask,
+            "one",
+        );
+        let b = a.reply("claude.x.1".parse().expect("a"), "two");
+        assert!(s.outbox_push("vps", &a).expect("push"));
+        assert!(!s.outbox_push("vps", &a).expect("dup"));
+        s.outbox_push("vps", &b).expect("push");
+        let ids: Vec<_> = s
+            .outbox("vps")
+            .expect("outbox")
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, vec![a.id, b.id]);
+        s.outbox_remove(a.id).expect("remove");
+        assert_eq!(s.outbox("vps").expect("outbox").len(), 1);
+        assert!(s.unpair_host("vps").expect("unpair"));
+        assert!(s.outbox("vps").expect("outbox").is_empty());
+        assert!(s.hosts().expect("hosts").is_empty());
     }
 }

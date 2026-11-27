@@ -15,6 +15,7 @@ comos-daemon = { path = "crates/daemon" }
 comos-mcp = { path = "crates/mcp" }
 comos-adapters = { path = "crates/adapters" }
 comos-workers = { path = "crates/workers" }
+comos-mesh = { path = "crates/mesh" }
 
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

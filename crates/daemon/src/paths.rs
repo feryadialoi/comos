@@ -37,6 +37,11 @@ impl Paths {
         self.home.join("config.toml")
     }
 
+    /// This daemon's mesh certificate and key.
+    pub fn mesh(&self) -> PathBuf {
+        self.home.join("mesh")
+    }
+
     pub fn log(&self) -> PathBuf {
         self.home.join("comosd.log")
     }

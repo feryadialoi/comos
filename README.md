@@ -7,10 +7,11 @@ Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi, in every direction.
 Each task carries a tier (`deep`, `standard`, `fast`) that maps to a model per agent,
 for example Opus for planning and Haiku for quick mechanical work.
 
-Status: phase 3. Agents ask and reply through a local daemon, and an `ask` to an agent that is
+Status: phase 4. Agents ask and reply through a local daemon, and an `ask` to an agent that is
 not running wakes it headless. Any agent can also supervise persistent workers of all five kinds:
-spawn, dispatch, watch, steer, approve their permission requests, cancel and kill. The
-cross-machine mesh is next. See [docs/DESIGN.md](docs/DESIGN.md).
+spawn, dispatch, watch, steer, approve their permission requests, cancel and kill. Daemons on
+different machines pair over QUIC, so an agent on one machine can ask an agent on another.
+See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Use
 
@@ -64,6 +65,22 @@ comos tasks
 comos kill codex.myproject.w1
 ```
 
+Across machines: pair the two daemons once, each with the other's fingerprint. The machine that
+can be reached (a VPS) listens; one behind NAT only dials.
+
+```sh
+# on the VPS: ~/.comos/config.toml has  [mesh] listen = "0.0.0.0:7443"
+comos hosts                                    # prints this machine's fingerprint
+comos pair mac <mac fingerprint>
+# on the Mac
+comos pair vps <vps fingerprint> --addr 203.0.113.7:7443
+comos hosts                                    # vps: connected
+comos peers --host vps
+```
+
+Then any agent can address the other machine: `pi@@vps` (any pi there, woken if none is running),
+`codex@myproject@vps`, or an exact endpoint such as `pi.work.1@vps`.
+
 ```sh
 comos peers          # who is registered, and live
 comos log            # recent messages
@@ -78,6 +95,7 @@ crates/store   SQLite endpoints and mailboxes
 crates/daemon  comosd socket server, wake runner, config, client
 crates/adapters per-agent headless command and output parser
 crates/workers persistent workers: each CLI's control protocol as one event model
+crates/mesh    comosd to comosd over QUIC with pinned certificates
 crates/mcp     stdio MCP server
 crates/cli     the comos binary
 docs/DESIGN.md design draft and decisions

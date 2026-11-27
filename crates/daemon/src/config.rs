@@ -18,6 +18,10 @@
 //!
 //! [defaults]
 //! tier = "standard"
+//!
+//! [mesh]                # DESIGN.md section 12.1
+//! listen = "0.0.0.0:7443"   # accept paired hosts here; no listener until a host is paired
+//! workdir = "/home/me/work" # cwd for a bare kind woken by a remote ask (default $COMOS_HOME/work)
 //! ```
 
 use std::collections::HashMap;
@@ -66,8 +70,16 @@ pub struct Defaults {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MeshConfig {
+    pub listen: Option<std::net::SocketAddr>,
+    pub workdir: Option<std::path::PathBuf>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub mesh: MeshConfig,
     pub wake: WakeConfig,
     pub limits: Limits,
     pub programs: HashMap<AgentKind, String>,
@@ -189,6 +201,14 @@ mod tests {
         assert!(!cfg.wake.attaches(AgentKind::Agy));
         let off: Config = toml::from_str("[wake]\nattach_mcp = false\n").expect("parse");
         assert!(!off.wake.attaches(AgentKind::Claude));
+    }
+
+    #[test]
+    fn mesh_config() {
+        let cfg: Config = toml::from_str("[mesh]\nlisten = \"0.0.0.0:7443\"\n").expect("parse");
+        assert_eq!(cfg.mesh.listen.map(|a| a.port()), Some(7443));
+        assert!(Config::default().mesh.listen.is_none());
+        assert!(toml::from_str::<Config>("[mesh]\nlisten = \"nope\"\n").is_err());
     }
 
     #[test]
