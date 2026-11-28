@@ -62,9 +62,11 @@ A worker is a persistent agent you drive across several tasks.
 
 1. `comos_spawn` with `kind` (and `tier`, `cwd`): returns its name, such as `codex.myproject.w1`.
 2. `comos_dispatch` with `worker` and `prompt`: returns a `task`. Tasks queue if the worker is busy.
-3. `comos_watch` with `task`, then again with `since` set to the returned cursor, until the task
-   ends. Events show tool calls, `approval_needed` (with a `request_id`) and `turn_ended` with the
-   final text.
+3. `comos_wait` with `thread` set to the task id and `timeout_s` up to 50; on `pending: true`
+   call it again. The worker's mail arrives there as a `tell` when the task ends (first line
+   `task <id> on <worker>: done`, `cancelled` or `failed`, then the final text) or needs approval
+   (the tool, its detail and a `request_id`). After approving, wait on the same thread again. An
+   exited worker mails you too. Use `comos_watch` with `task` for detail, such as tool calls.
 4. `comos_approve` with `request_id` and `allow` (true or false, `note` to explain a deny). Allow
    only what you would run yourself.
 5. `comos_steer` to redirect a running task, `comos_cancel` to stop it (the worker stays up),

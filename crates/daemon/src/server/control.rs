@@ -114,6 +114,41 @@ pub(super) struct KillParams {
     worker: String,
 }
 
+/// The body of the supervisor mail for a worker event (DESIGN.md section 9.6): one line of
+/// state, then the detail. `None` for an event the supervisor is not mailed about.
+fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Option<String> {
+    let field = |key: &str| data[key].as_str().unwrap_or("");
+    let subject = match task {
+        Some(id) => format!("task {id} on {worker}"),
+        None => format!("worker {worker}"),
+    };
+    let (state, detail) = match kind {
+        "turn_ended" => (field("outcome"), field("text").to_owned()),
+        "approval_needed" => {
+            let id = field("request_id");
+            let answer = if field("approvals") == HUMAN {
+                "Only the human can answer it, with `comos approve` on the CLI.".to_owned()
+            } else {
+                format!("Answer with comos_approve: request_id {id}, allow true or false.")
+            };
+            (
+                "needs approval",
+                format!(
+                    "tool: {}\ndetail: {}\nrequest_id: {id}\n{answer}",
+                    field("tool"),
+                    field("detail"),
+                ),
+            )
+        }
+        "exited" => (
+            "exited",
+            format!("exit code {}: {}", data["code"], field("stderr")),
+        ),
+        _ => return None,
+    };
+    Some(format!("{subject}: {state}\n{detail}"))
+}
+
 fn outcome_state(o: Outcome) -> &'static str {
     match o {
         Outcome::Done => "done",
@@ -134,7 +169,43 @@ impl Daemon {
         {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
+        self.mail_supervisor(task, worker, kind, &data);
         self.notify.notify_waiters();
+    }
+
+    /// Put a `tell` from the worker in its supervisor's inbox, on thread = the task id, when
+    /// the event needs the supervisor. The caller wakes the waiters.
+    fn mail_supervisor(&self, task: Option<Uuid>, worker: &str, kind: &str, data: &Value) {
+        let Some(text) = mail_text(task, worker, kind, data) else {
+            return;
+        };
+        // A task's mail goes to whoever dispatched it, the rest to the worker's supervisor.
+        let supervisor = match task {
+            Some(id) => self.store().task(id).ok().flatten().map(|t| t.supervisor),
+            None => self
+                .workers()
+                .get(worker)
+                .map(|w| w.info.supervisor.clone()),
+        };
+        let Some(supervisor) = supervisor.filter(|s| s != HUMAN) else {
+            return;
+        };
+        let address = |name: &str| Address::Endpoint {
+            name: name.to_owned(),
+            host: None,
+        };
+        let mut env = Envelope::new(
+            address(worker),
+            address(&supervisor),
+            MessageKind::Tell,
+            text,
+        );
+        if let Some(id) = task {
+            env.thread = id;
+        }
+        if let Err(e) = self.store().insert(&env, &supervisor) {
+            eprintln!("comosd: could not mail {supervisor} about {worker}: {e}");
+        }
     }
 
     /// The live endpoint making the call, or `None` for the human at the CLI.

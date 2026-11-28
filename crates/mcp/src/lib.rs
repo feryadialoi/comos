@@ -293,7 +293,7 @@ fn tools() -> Value {
     let tier = json!({
         "type": "string",
         "enum": ["deep", "standard", "fast"],
-        "description": "What kind of thinking the request needs: deep (Opus-class), standard, fast (Haiku-class). Recorded now, applied when agents are woken (phase 2).",
+        "description": "What kind of thinking the request needs: deep (Opus-class), standard, fast (Haiku-class). It picks the model of a spawned worker or a woken agent; a live session keeps its own model.",
     });
     let model = json!({ "type": "string", "description": "Explicit model id; wins over tier." });
     let to = json!({
@@ -368,13 +368,13 @@ fn tools() -> Value {
         },
         {
             "name": "comos_dispatch",
-            "description": "Give a worker a task. Returns a task id at once; follow it with comos_watch. Tasks queue if the worker is busy.",
+            "description": "Give a worker a task. Returns a task id at once. Tasks queue if the worker is busy. When the task ends or needs approval you get a message on thread = task id, so comos_wait with that thread replaces polling comos_watch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "worker": { "type": "string" },
                     "prompt": { "type": "string" },
-                    "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers the worker's permission requests. Default supervisor: you, with comos_approve." },
+                    "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers the worker's permission requests. Default supervisor: you, with comos_approve. opencode and pi workers never ask for approval: they follow their own permission config." },
                     "wall_s": { "type": "integer", "description": "Cancel the task after this many seconds." },
                 },
                 "required": ["worker", "prompt"],
@@ -387,7 +387,7 @@ fn tools() -> Value {
         },
         {
             "name": "comos_watch",
-            "description": "Events of a task after cursor `since` (tool calls, approval_needed with a request_id, turn_ended with the final text). Blocks up to timeout_s (max 50) for new events; pass the returned cursor next time.",
+            "description": "Events of a task after cursor `since` (tool calls, approval_needed with a request_id, turn_ended with the final text). Blocks up to timeout_s (max 50) for new events; pass the returned cursor next time. Use it for detail: when the task ends or needs approval you get a message on thread = task id, so comos_wait with that thread replaces polling this.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
