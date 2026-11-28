@@ -116,15 +116,16 @@ fn valid_label(l: &str) -> bool {
 }
 
 /// The control plane methods (DESIGN.md section 9.4), local or across the mesh.
-pub(super) const CONTROL: [&str; 9] = [
+pub(super) const CONTROL: [&str; 10] = [
     "spawn", "dispatch", "status", "watch", "steer", "approve", "cancel", "kill", "tasks",
+    "handover",
 ];
 
 /// The control methods that only read, so their callers need not name themselves.
 const READS: [&str; 3] = ["status", "watch", "tasks"];
 
 /// Take the host a control call is for out of its params: the `host` field, or the `@<host>` of
-/// the worker name. `None` for a call on this machine.
+/// a worker name (`worker`, or a handover's `to`). `None` for a call on this machine.
 fn take_host(p: &mut Value) -> Result<Option<String>, RpcError> {
     let Some(map) = p.as_object_mut() else {
         return Ok(None);
@@ -134,19 +135,21 @@ fn take_host(p: &mut Value) -> Result<Option<String>, RpcError> {
         Some(Value::String(h)) => Some(h),
         Some(_) => return Err(RpcError::invalid_params("host must be a string")),
     };
-    let split = map
-        .get("worker")
-        .and_then(Value::as_str)
-        .and_then(|w| w.split_once('@'))
-        .map(|(w, h)| (w.to_owned(), h.to_owned()));
-    if let Some((worker, at)) = split {
-        if host.as_ref().is_some_and(|h| *h != at) {
-            return Err(RpcError::invalid_params(
-                "host and the worker's @host differ",
-            ));
+    for key in ["worker", "to"] {
+        let split = map
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|w| w.split_once('@'))
+            .map(|(w, h)| (w.to_owned(), h.to_owned()));
+        if let Some((worker, at)) = split {
+            if host.as_ref().is_some_and(|h| *h != at) {
+                return Err(RpcError::invalid_params(
+                    "host and the worker's @host differ",
+                ));
+            }
+            map.insert(key.into(), json!(worker));
+            host = Some(at);
         }
-        map.insert("worker".into(), json!(worker));
-        host = Some(at);
     }
     Ok(host)
 }
@@ -163,7 +166,7 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
     };
     match method {
         "spawn" => at(answer.get_mut("name")),
-        "dispatch" => at(answer.get_mut("worker")),
+        "dispatch" | "handover" => at(answer.get_mut("worker")),
         "status" | "tasks" => {
             let key = if method == "status" { "name" } else { "worker" };
             for item in answer.as_array_mut().into_iter().flatten() {
@@ -493,6 +496,7 @@ impl Daemon {
             "steer" => self.steer(params(p)?),
             "approve" => self.approve(params(p)?),
             "cancel" => self.cancel(params(p)?),
+            "handover" => self.handover(params(p)?),
             "kill" => self.kill_worker(params(p)?),
             other => Err(RpcError::method_not_found(other)),
         }

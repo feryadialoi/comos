@@ -149,6 +149,22 @@ enum Cmd {
     /// Cancel a task.
     Cancel {
         task: String,
+        /// First have the worker commit its work in progress and write a handoff note.
+        #[arg(long)]
+        wrap_up: bool,
+        /// The paired host the task runs on.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Move an unfinished task to another worker, with a handoff note.
+    Handover {
+        task: String,
+        /// An agent kind, which spawns a worker in the same directory, or a worker name.
+        #[arg(long)]
+        to: String,
+        /// Kill the old worker afterwards.
+        #[arg(long)]
+        kill_old: bool,
         /// The paired host the task runs on.
         #[arg(long)]
         host: Option<String>,
@@ -345,11 +361,28 @@ async fn run(cmd: Cmd) -> ExitCode {
             let p = json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note, "host": host });
             print(Client::new(paths).call("approve", p).await)
         }
-        Cmd::Cancel { task, host } => print(
+        Cmd::Cancel {
+            task,
+            wrap_up,
+            host,
+        } => print(
             Client::new(paths)
                 .call(
                     "cancel",
-                    json!({ "as": "human", "task": task, "host": host }),
+                    json!({ "as": "human", "task": task, "wrap_up": wrap_up, "host": host }),
+                )
+                .await,
+        ),
+        Cmd::Handover {
+            task,
+            to,
+            kill_old,
+            host,
+        } => print(
+            Client::new(paths)
+                .call(
+                    "handover",
+                    json!({ "as": "human", "task": task, "to": to, "kill_old": kill_old, "host": host }),
                 )
                 .await,
         ),

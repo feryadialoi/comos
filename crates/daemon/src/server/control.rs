@@ -30,6 +30,10 @@ pub(super) struct WorkerSlot {
     check: Option<oneshot::Sender<()>>,
     /// Public approval id -> the open request.
     approvals: HashMap<String, Approval>,
+    /// The tier and model asked for at spawn, for a successor of the same kind.
+    choice: ModelChoice,
+    /// The running task being cancelled with wrap-up.
+    wrapping: Option<Uuid>,
 }
 
 struct Approval {
@@ -58,6 +62,13 @@ pub(super) struct WorkerInfo {
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
 }
+
+/// What a worker is steered with before a cancel with wrap-up (DESIGN.md section 9.7).
+const WRAP_UP: &str = "Stop now: commit your work in progress as a WIP commit and write a \
+handoff note: what is done, what you tried, what is next.";
+
+/// Longest the wrap-up turn may take before it is interrupted.
+const WRAP_UP_WALL: Duration = Duration::from_secs(120);
 
 /// The caller acting through the CLI, outside any agent session.
 pub(super) const HUMAN: &str = "human";
@@ -127,6 +138,64 @@ pub(super) struct TaskParams {
     #[serde(rename = "as")]
     caller: String,
     task: Uuid,
+    #[serde(default)]
+    wrap_up: bool,
+}
+
+#[derive(Deserialize)]
+pub(super) struct HandoverParams {
+    #[serde(rename = "as")]
+    caller: String,
+    task: Uuid,
+    /// An agent kind to spawn, or an existing worker.
+    to: String,
+    #[serde(default)]
+    kill_old: bool,
+}
+
+/// What a handover does once the old task has ended.
+struct Handover {
+    old: comos_store::Task,
+    old_cwd: String,
+    /// Tell the old worker's slot apart from a later one under the same name.
+    old_commands: mpsc::UnboundedSender<Command>,
+    next: Uuid,
+    worker: String,
+    by: String,
+    kill_old: bool,
+}
+
+/// The original prompt plus what the next worker needs to carry on.
+fn handover_prompt(
+    prompt: &str,
+    worker: &str,
+    cwd: &str,
+    head: Option<&str>,
+    note: Option<&str>,
+) -> String {
+    let head = head.map_or_else(String::new, |h| format!("HEAD commit there: {h}\n"));
+    let note = note
+        .filter(|n| !n.trim().is_empty())
+        .unwrap_or("(none: check the directory for what was already done)");
+    format!(
+        "{prompt}\n\n## Handover from {worker}\n\n\
+         {worker} worked on this task in {cwd} and was stopped. Continue from where it left off.\n\
+         {head}\nHandoff note:\n{note}\n"
+    )
+}
+
+/// The HEAD commit of `cwd`, or `None` when it is not in a git repository.
+async fn head_commit(cwd: &str) -> Option<String> {
+    let out = tokio::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "HEAD"])
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
 #[derive(Deserialize)]
@@ -334,6 +403,20 @@ impl Daemon {
                 "{cwd} is not a directory"
             )));
         }
+        let choice = ModelChoice {
+            tier: p.tier,
+            model: p.model,
+        };
+        to_value(self.start_worker(p.kind, cwd, choice, p.caller)?)
+    }
+
+    fn start_worker(
+        self: &Arc<Self>,
+        kind: AgentKind,
+        cwd: String,
+        choice: ModelChoice,
+        supervisor: String,
+    ) -> Result<WorkerInfo, RpcError> {
         let project = comos_store::clean_project(
             std::path::Path::new(&cwd)
                 .file_name()
@@ -341,26 +424,20 @@ impl Daemon {
                 .as_deref()
                 .unwrap_or("default"),
         );
-        let model = self.cfg.model_for(
-            p.kind,
-            &ModelChoice {
-                tier: p.tier,
-                model: p.model.clone(),
-            },
-        );
+        let model = self.cfg.model_for(kind, &choice);
         let name = {
             let workers = self.workers();
             (1u32..)
-                .map(|n| format!("{}.{}.w{}", p.kind, project, n))
+                .map(|n| format!("{kind}.{project}.w{n}"))
                 .find(|n| workers.get(n).is_none_or(|w| w.info.state == "exited"))
                 .unwrap_or_default()
         };
         // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
         let attach = self.cfg.wake.attach_mcp
-            && (p.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
+            && (kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
         let spec = Spec {
-            kind: p.kind,
-            program: self.cfg.program(p.kind),
+            kind,
+            program: self.cfg.program(kind),
             cwd: cwd.clone().into(),
             model: model.model.clone(),
             effort: model.effort.clone(),
@@ -381,11 +458,11 @@ impl Daemon {
         })?;
         let info = WorkerInfo {
             name: name.clone(),
-            kind: p.kind,
+            kind,
             project,
             cwd,
             model: model.model,
-            supervisor: p.caller.clone(),
+            supervisor: supervisor.clone(),
             state: "starting",
             current_task: None,
             queued: 0,
@@ -405,9 +482,11 @@ impl Daemon {
                 current_wall: None,
                 check: None,
                 approvals: HashMap::new(),
+                choice,
+                wrapping: None,
             },
         );
-        eprintln!("comosd: spawned worker {name} for {}", p.caller);
+        eprintln!("comosd: spawned worker {name} for {supervisor}");
         self.event(None, &name, "spawned", to_value(&info)?);
         let d = self.clone();
         let mut events = handle.events;
@@ -417,7 +496,7 @@ impl Daemon {
                 d.clone().on_worker_event(&worker, ev);
             }
         });
-        to_value(info)
+        Ok(info)
     }
 
     fn on_worker_event(self: Arc<Self>, name: &str, ev: Event) {
@@ -490,6 +569,8 @@ impl Daemon {
                 usage,
             } => {
                 let mut checking = false;
+                let mut outcome = outcome;
+                let mut wrapped = false;
                 if let Some(w) = self.workers().get_mut(name) {
                     Usage::merge(&mut w.info.usage, usage.clone());
                     checking = w.check.is_some();
@@ -497,6 +578,7 @@ impl Daemon {
                         w.info.state = "idle";
                         w.approvals.clear();
                     }
+                    wrapped = w.wrapping.take().is_some_and(|t| Some(t) == current);
                 }
                 let Some(task) = current else {
                     self.start_next(name);
@@ -510,6 +592,13 @@ impl Daemon {
                     && let Err(e) = self.store().set_task_usage(task, &json!(u))
                 {
                     eprintln!("comosd: could not store the usage of {task}: {e}");
+                }
+                // The turn a wrap-up ended: its final text is the handoff note (DESIGN.md 9.7).
+                if wrapped {
+                    outcome = Outcome::Cancelled;
+                    if let Err(e) = self.store().set_task_handoff(task, &text) {
+                        eprintln!("comosd: could not store the handoff of {task}: {e}");
+                    }
                 }
                 // A statement of its own, so the store is unlocked before the next step.
                 let row = self.store().task(task).ok().flatten();
@@ -530,6 +619,7 @@ impl Daemon {
                         w.walls.clear();
                         // Stops a running check; its task fails below with the others.
                         w.check = None;
+                        w.wrapping = None;
                         w.info.queued = 0;
                         w.info
                             .current_task
@@ -771,6 +861,8 @@ impl Daemon {
             result: None,
             usage: None,
             check: p.check.clone(),
+            handoff: None,
+            handed_from: None,
             created_at: now,
             updated_at: now,
         };
@@ -967,17 +1059,17 @@ impl Daemon {
         if task.is_finished() {
             return Ok(json!({ "ok": true, "state": task.state }));
         }
-        let was_queued = match self.workers().get_mut(&task.worker) {
+        // Not running: queued, or a handover's task still waiting for the one before it.
+        let waiting = match self.workers().get_mut(&task.worker) {
             Some(w) => {
-                let before = w.queue.len();
                 w.queue.retain(|t| *t != task.id);
                 w.walls.remove(&task.id);
                 w.info.queued = w.queue.len();
-                w.queue.len() != before
+                w.info.current_task != Some(task.id)
             }
             None => false,
         };
-        if was_queued {
+        if waiting {
             let _ = self.store().set_task_state(
                 task.id,
                 "cancelled",
@@ -1001,6 +1093,10 @@ impl Daemon {
             Some(check) => {
                 let _ = check.send(());
             }
+            None if p.wrap_up => {
+                self.wrap_up(&task, &p.caller, commands);
+                return Ok(json!({ "ok": true, "state": "wrapping_up" }));
+            }
             None => {
                 let _ = commands.send(Command::Cancel);
             }
@@ -1012,6 +1108,233 @@ impl Daemon {
             json!({ "by": p.caller }),
         );
         Ok(json!({ "ok": true, "state": "cancelling" }))
+    }
+
+    /// Steer a running task to wrap up, and interrupt it if the turn has not ended after
+    /// [`WRAP_UP_WALL`]. A second request while it wraps up changes nothing.
+    fn wrap_up(
+        self: &Arc<Self>,
+        task: &comos_store::Task,
+        by: &str,
+        commands: mpsc::UnboundedSender<Command>,
+    ) {
+        let (id, worker) = (task.id, task.worker.clone());
+        match self.workers().get_mut(&worker) {
+            Some(w) if w.wrapping != Some(id) => w.wrapping = Some(id),
+            _ => return,
+        }
+        let _ = commands.send(Command::Steer(WRAP_UP.into()));
+        self.event(
+            Some(id),
+            &worker,
+            "cancel_requested",
+            json!({ "by": by, "wrap_up": true }),
+        );
+        let d = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(WRAP_UP_WALL).await;
+            let running = d
+                .workers()
+                .get(&worker)
+                .is_some_and(|w| w.info.current_task == Some(id));
+            if running {
+                d.event(
+                    Some(id),
+                    &worker,
+                    "note",
+                    json!({ "text": format!(
+                        "wrap-up took more than {}s, cancelling",
+                        WRAP_UP_WALL.as_secs()
+                    ) }),
+                );
+                let _ = commands.send(Command::Cancel);
+            }
+        });
+    }
+
+    /// Move an unfinished task to another worker: cancel it with wrap-up, then give the new
+    /// worker its prompt and the handoff note. Returns at once with the new worker and task,
+    /// so the caller stays free to answer the approvals the wrap-up may ask for.
+    pub(super) fn handover(self: &Arc<Self>, p: HandoverParams) -> RpcResult {
+        self.actor(&p.caller)?;
+        let old = self.task_row(p.task)?;
+        let old_commands = self.controlled(&old.worker, &p.caller)?;
+        if old.is_finished() {
+            return Err(RpcError::app(
+                "task_finished",
+                format!(
+                    "task {} is {}; dispatch a new task instead",
+                    old.id, old.state
+                ),
+            ));
+        }
+        if self.store().has_successor(old.id).map_err(store_err)? {
+            return Err(RpcError::app(
+                "handover_pending",
+                format!("task {} is being handed over already", old.id),
+            ));
+        }
+        let (old_kind, old_cwd, choice, supervisor) = {
+            let workers = self.workers();
+            let w = workers.get(&old.worker).ok_or_else(|| {
+                RpcError::app("unknown_worker", format!("no worker {}", old.worker))
+            })?;
+            (
+                w.info.kind,
+                w.info.cwd.clone(),
+                w.choice.clone(),
+                w.info.supervisor.clone(),
+            )
+        };
+        let (worker, supervisor) = match p.to.parse::<AgentKind>() {
+            Ok(kind) => {
+                // Another kind has its own models.
+                let choice = if kind == old_kind {
+                    choice
+                } else {
+                    ModelChoice::default()
+                };
+                let info = self.start_worker(kind, old_cwd.clone(), choice, supervisor)?;
+                (info.name, info.supervisor)
+            }
+            Err(_) => {
+                if p.to == old.worker {
+                    return Err(RpcError::invalid_params(
+                        "to must be another worker or an agent kind",
+                    ));
+                }
+                let workers = self.workers();
+                let w = workers.get(&p.to).ok_or_else(|| {
+                    RpcError::app("unknown_worker", format!("no worker {}", p.to))
+                })?;
+                Self::check_supervisor(&w.info.supervisor, &p.caller, &p.to)?;
+                if w.info.state == "exited" {
+                    return Err(RpcError::app(
+                        "worker_exited",
+                        format!("{} has exited", p.to),
+                    ));
+                }
+                (p.to.clone(), w.info.supervisor.clone())
+            }
+        };
+        let now = OffsetDateTime::now_utc();
+        // The row exists from now on; its prompt is completed when the old task has ended.
+        let next = comos_store::Task {
+            id: Uuid::now_v7(),
+            worker: worker.clone(),
+            supervisor,
+            prompt: old.prompt.clone(),
+            approvals: old.approvals.clone(),
+            state: "queued".into(),
+            result: None,
+            usage: None,
+            // The done check still decides when the work is finished.
+            check: old.check.clone(),
+            handoff: None,
+            handed_from: Some(old.id),
+            created_at: now,
+            updated_at: now,
+        };
+        self.store().insert_task(&next).map_err(store_err)?;
+        self.cancel(TaskParams {
+            caller: p.caller.clone(),
+            task: old.id,
+            wrap_up: true,
+        })?;
+        let answer = json!({ "task": next.id, "worker": worker, "handed_from": old.id });
+        let handover = Handover {
+            old,
+            old_cwd,
+            old_commands,
+            next: next.id,
+            worker,
+            by: p.caller,
+            kill_old: p.kill_old,
+        };
+        let d = self.clone();
+        tokio::spawn(async move { d.finish_handover(handover).await });
+        Ok(answer)
+    }
+
+    /// The task once it has finished.
+    async fn finished_task(&self, id: Uuid) -> Result<comos_store::Task, RpcError> {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let task = self.task_row(id)?;
+            if task.is_finished() {
+                return Ok(task);
+            }
+            notified.await;
+        }
+    }
+
+    async fn finish_handover(self: Arc<Self>, h: Handover) {
+        // A task can finish by failing too (its worker exited); it is handed over all the same.
+        let old = match self.finished_task(h.old.id).await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("comosd: handover of {}: {}", h.old.id, e.message);
+                return;
+            }
+        };
+        let head = head_commit(&h.old_cwd).await;
+        let prompt = handover_prompt(
+            &old.prompt,
+            &old.worker,
+            &h.old_cwd,
+            head.as_deref(),
+            old.handoff.as_deref(),
+        );
+        self.dispatch_successor(&h, &prompt);
+        if h.kill_old {
+            let kill = self
+                .workers()
+                .get_mut(&old.worker)
+                .filter(|w| w.commands.same_channel(&h.old_commands))
+                .and_then(|w| w.kill.take());
+            if let Some(k) = kill {
+                let _ = k.send(());
+                self.event(None, &old.worker, "kill_requested", json!({ "by": h.by }));
+            }
+        }
+    }
+
+    fn dispatch_successor(self: &Arc<Self>, h: &Handover, prompt: &str) {
+        let now = OffsetDateTime::now_utc();
+        // Not updated when the new task was cancelled while it waited.
+        if !matches!(self.store().set_task_prompt(h.next, prompt, now), Ok(true)) {
+            return;
+        }
+        self.event(
+            Some(h.next),
+            &h.worker,
+            "dispatched",
+            json!({ "by": h.by, "prompt": prompt, "handed_from": h.old.id }),
+        );
+        let queued = match self.workers().get_mut(&h.worker) {
+            Some(w) if w.info.state != "exited" => {
+                w.queue.push_back(h.next);
+                w.info.queued = w.queue.len();
+                true
+            }
+            _ => false,
+        };
+        if queued {
+            self.start_next(&h.worker);
+            return;
+        }
+        let why = format!("worker {} exited before the handover", h.worker);
+        let _ = self
+            .store()
+            .set_task_state(h.next, "failed", Some(&why), now);
+        self.event(
+            Some(h.next),
+            &h.worker,
+            "turn_ended",
+            json!({ "outcome": "failed", "text": why }),
+        );
     }
 
     pub(super) fn kill_worker(self: &Arc<Self>, p: KillParams) -> RpcResult {

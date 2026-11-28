@@ -64,6 +64,12 @@ pub struct Task {
     pub result: Option<String>,
     pub usage: Option<serde_json::Value>,
     pub check: Option<String>,
+    /// The worker's final text after a cancel with wrap-up. DESIGN.md section 9.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
+    /// The task this one took over from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_from: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -104,6 +110,18 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>("usage")?
             .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)),
         check: row.get("check")?,
+        handoff: row.get("handoff")?,
+        handed_from: row
+            .get::<_, Option<String>>("handed_from")?
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -172,7 +190,9 @@ CREATE TABLE IF NOT EXISTS tasks (
     usage      TEXT,
     \"check\"    TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    handoff     TEXT,
+    handed_from TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -211,6 +231,16 @@ fn migrate(conn: &Connection) -> Result<()> {
             "ALTER TABLE hosts ADD COLUMN control INTEGER NOT NULL DEFAULT 0",
             [],
         )?;
+    }
+    for column in ["usage", "check", "handoff", "handed_from"] {
+        let present: bool = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = ?1",
+            params![column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            conn.execute(&format!("ALTER TABLE tasks ADD COLUMN \"{column}\" TEXT"), [])?;
+        }
     }
     Ok(())
 }
@@ -269,7 +299,6 @@ impl Store {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
-        migrate_tasks(&conn)?;
         Ok(Store { conn })
     }
 
@@ -385,8 +414,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, usage, \"check\", created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -398,10 +427,40 @@ impl Store {
                 t.usage.as_ref().map(serde_json::Value::to_string),
                 t.check,
                 ts(t.created_at)?,
-                ts(t.updated_at)?
+                ts(t.updated_at)?,
+                t.handoff,
+                t.handed_from.map(|id| id.to_string())
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_task_handoff(&self, id: Uuid, handoff: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET handoff = ?2 WHERE id = ?1",
+            params![id.to_string(), handoff],
+        )?;
+        Ok(())
+    }
+
+    /// Whether an unfinished task is taking over from `id`.
+    pub fn has_successor(&self, id: Uuid) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE handed_from = ?1 AND state NOT IN ('done', 'cancelled', 'failed')",
+            params![id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Replace the prompt of an unfinished task; returns whether it did.
+    pub fn set_task_prompt(&self, id: Uuid, prompt: &str, now: OffsetDateTime) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET prompt = ?2, updated_at = ?3
+             WHERE id = ?1 AND state NOT IN ('done', 'cancelled', 'failed')",
+            params![id.to_string(), prompt, ts(now)?],
+        )?;
+        Ok(n == 1)
     }
 
     /// Move a task to `state`. A finished task never moves again; returns whether it moved.
@@ -748,20 +807,6 @@ impl Store {
 }
 
 /// Add the task columns that a database made by an older comosd does not have.
-fn migrate_tasks(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
-    let cols: Vec<String> = stmt
-        .query_map([], |r| r.get(1))?
-        .collect::<rusqlite::Result<_>>()?;
-    if !cols.iter().any(|c| c == "usage") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN usage TEXT", [])?;
-    }
-    if !cols.iter().any(|c| c == "check") {
-        conn.execute("ALTER TABLE tasks ADD COLUMN \"check\" TEXT", [])?;
-    }
-    Ok(())
-}
-
 fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<String> {
     (1u32..)
         .map(|n| format!("{kind}.{project}.{n}"))
@@ -929,6 +974,8 @@ mod tests {
             result: None,
             usage: None,
             check: None,
+            handoff: None,
+            handed_from: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -1027,6 +1074,8 @@ mod tests {
             result: None,
             usage: None,
             check: None,
+            handoff: None,
+            handed_from: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -1060,6 +1109,41 @@ mod tests {
         let s = Store { conn };
         let h = s.host("vps").expect("q").expect("kept");
         assert!(!h.control, "an old pairing gets no control");
+    }
+
+    #[test]
+    fn old_tasks_table_gains_the_handover_columns() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                state TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL);
+             INSERT INTO tasks VALUES ('01a21b40-a065-74c0-a26c-2d66e70b43b2', 'w', 's', 'p',
+                'supervisor', 'done', 'ok', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');",
+        )
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let mut t = s.tasks(1).expect("q").remove(0);
+        assert_eq!((&t.handoff, t.handed_from), (&None, None));
+        let old = t.id;
+        s.set_task_handoff(old, "note").expect("handoff");
+        let got = s.task(old).expect("q").expect("task");
+        assert_eq!(got.handoff.as_deref(), Some("note"));
+        assert!(!s.set_task_prompt(old, "late", now()).expect("finished"));
+        t.id = Uuid::now_v7();
+        t.state = "queued".into();
+        t.handed_from = Some(old);
+        s.insert_task(&t).expect("insert");
+        assert!(s.set_task_prompt(t.id, "full", now()).expect("prompt"));
+        let got = s.task(t.id).expect("q").expect("task");
+        assert_eq!((got.prompt.as_str(), got.handed_from), ("full", Some(old)));
+        assert!(s.has_successor(old).expect("pending"));
+        s.set_task_state(t.id, "done", None, now()).expect("done");
+        assert!(!s.has_successor(old).expect("finished"));
     }
 
     #[test]
