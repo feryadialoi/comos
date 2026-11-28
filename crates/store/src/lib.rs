@@ -68,6 +68,20 @@ pub struct Task {
     pub updated_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker {
+    pub name: String,
+    pub kind: AgentKind,
+    pub project: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub supervisor: String,
+    pub session: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+}
+
 impl Task {
     pub fn is_finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "cancelled" | "failed")
@@ -163,6 +177,10 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workers (
+ name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
+ model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
     task   TEXT,
@@ -246,6 +264,49 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
         Ok(Store { conn })
+    }
+
+    pub fn insert_worker(&self, w: &Worker) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?])?;
+        Ok(())
+    }
+    pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET session=COALESCE(?2, session) WHERE name=?1",
+            params![name, session],
+        )?;
+        Ok(())
+    }
+    pub fn delete_worker(&self, name: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM workers WHERE name=?1", params![name])?;
+        Ok(())
+    }
+    pub fn workers(&self) -> Result<Vec<Worker>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM workers ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let kind: String = r.get("kind")?;
+                Ok(Worker {
+                    name: r.get("name")?,
+                    kind: kind.parse().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?,
+                    project: r.get("project")?,
+                    cwd: r.get("cwd")?,
+                    model: r.get("model")?,
+                    effort: r.get("effort")?,
+                    supervisor: r.get("supervisor")?,
+                    session: r.get("session")?,
+                    started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// On daemon start no connection is open yet, so no endpoint can be live.
@@ -410,11 +471,11 @@ impl Store {
         Ok(rows)
     }
 
-    /// Workers die with the daemon, so on start every unfinished task has failed.
+    /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
-             WHERE state NOT IN ('done', 'cancelled', 'failed')",
+             WHERE state IN ('running', 'awaiting_approval')",
             params![ts(now)?],
         )?)
     }
@@ -715,6 +776,37 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<(String, String, Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_rows_persist_session_and_delete_on_kill() {
+        let s = Store::open_in_memory().expect("open");
+        let worker = Worker {
+            name: "claude.project.w1".into(),
+            kind: AgentKind::Claude,
+            project: "project".into(),
+            cwd: "/tmp/project".into(),
+            model: Some("haiku".into()),
+            effort: None,
+            supervisor: "human".into(),
+            session: None,
+            started_at: now(),
+        };
+        s.insert_worker(&worker).expect("insert worker");
+        s.worker_session(&worker.name, Some("session-1"))
+            .expect("set session");
+        assert_eq!(
+            s.workers().expect("workers")[0].session.as_deref(),
+            Some("session-1")
+        );
+        s.worker_session(&worker.name, None)
+            .expect("retain session");
+        assert_eq!(
+            s.workers().expect("workers")[0].session.as_deref(),
+            Some("session-1")
+        );
+        s.delete_worker(&worker.name).expect("delete worker");
+        assert!(s.workers().expect("workers").is_empty());
+    }
     use comos_proto::{Address, MessageKind};
 
     fn now() -> OffsetDateTime {
@@ -929,7 +1021,14 @@ mod tests {
         t.id = Uuid::now_v7();
         t.state = "done".into();
         s.insert_task(&t).expect("insert");
+        t.id = Uuid::now_v7();
+        t.state = "queued".into();
+        s.insert_task(&t).expect("queued");
         assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        assert_eq!(
+            s.task(t.id).expect("queued row").expect("queued").state,
+            "queued"
+        );
     }
 
     #[test]

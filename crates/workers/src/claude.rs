@@ -17,6 +17,8 @@ pub struct Claude {
     model: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
+    resume: Option<String>,
+    session: Option<String>,
     ready: bool,
     backlog: Vec<Command>,
     turn: Turn,
@@ -31,6 +33,8 @@ impl Claude {
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
+            resume: spec.resume.clone(),
+            session: None,
             ready: false,
             backlog: Vec::new(),
             turn: Turn::default(),
@@ -89,6 +93,9 @@ impl Protocol for Claude {
         if let Some(m) = &self.model {
             a.extend(["--model".into(), m.clone()]);
         }
+        if let Some(s) = &self.resume {
+            a.extend(["--resume".into(), s.clone()]);
+        }
         if let Some(e) = &self.effort {
             a.extend(["--effort".into(), e.clone()]);
         }
@@ -120,7 +127,9 @@ impl Protocol for Claude {
                 if str_at(&msg, "/response/request_id") == Some("comos-init") =>
             {
                 self.ready = true;
-                out.event(Event::Ready { session: None });
+                out.event(Event::Ready {
+                    session: self.session.clone(),
+                });
                 for c in std::mem::take(&mut self.backlog) {
                     self.on_command(c, out);
                 }
@@ -160,6 +169,10 @@ impl Protocol for Claude {
             }
             Some("system") if str_at(&msg, "/subtype") == Some("init") => {
                 if let Some(sid) = str_at(&msg, "/session_id") {
+                    self.session = Some(sid.to_owned());
+                    out.event(Event::Ready {
+                        session: self.session.clone(),
+                    });
                     out.event(Event::Note {
                         text: format!("session {sid}"),
                     });

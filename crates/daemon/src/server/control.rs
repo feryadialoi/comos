@@ -31,6 +31,7 @@ pub(super) struct WorkerInfo {
     project: String,
     cwd: String,
     model: Option<String>,
+    effort: Option<String>,
     supervisor: String,
     /// starting, idle, busy, awaiting_approval, exited
     state: &'static str,
@@ -198,20 +199,94 @@ impl Daemon {
                 .find(|n| workers.get(n).is_none_or(|w| w.info.state == "exited"))
                 .unwrap_or_default()
         };
-        // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
-        let attach = self.cfg.wake.attach_mcp
-            && (p.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
-        let spec = Spec {
+        let now = OffsetDateTime::now_utc();
+        let row = comos_store::Worker {
+            name,
             kind: p.kind,
-            program: self.cfg.program(p.kind),
-            cwd: cwd.clone().into(),
+            project,
+            cwd,
             model: model.model.clone(),
             effort: model.effort.clone(),
+            supervisor: p.caller,
+            session: None,
+            started_at: now,
+        };
+        self.store().insert_worker(&row).map_err(store_err)?;
+        let info = match self.launch_worker(&row, None) {
+            Ok(info) => info,
+            Err(e) => {
+                let _ = self.store().delete_worker(&row.name);
+                return Err(e);
+            }
+        };
+        to_value(info)
+    }
+
+    pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
+        for row in rows {
+            match self.launch_worker(&row, row.session.clone()) {
+                Ok(_) if row.supervisor != HUMAN => {
+                    let env = Envelope::new(
+                        Address::Endpoint {
+                            name: row.name.clone(),
+                            host: None,
+                        },
+                        Address::Endpoint {
+                            name: row.supervisor.clone(),
+                            host: None,
+                        },
+                        MessageKind::Tell,
+                        format!("Worker {} resumed after daemon restart", row.name),
+                    );
+                    if let Err(e) = self.deliver_local(&env, None) {
+                        eprintln!(
+                            "comosd: could not notify {} that {} resumed: {e}",
+                            row.supervisor, row.name
+                        );
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => eprintln!("comosd: could not restore worker {}: {e:?}", row.name),
+            }
+        }
+    }
+
+    pub(super) fn restore_queued(self: &Arc<Self>, tasks: Vec<comos_store::Task>) {
+        let mut names = std::collections::HashSet::new();
+        let mut workers = self.workers();
+        for task in tasks {
+            if let Some(w) = workers.get_mut(&task.worker) {
+                names.insert(task.worker.clone());
+                w.queue.push_back(task.id);
+                w.info.queued = w.queue.len();
+            }
+        }
+        drop(workers);
+        for name in names {
+            self.clone().start_next(&name);
+        }
+    }
+
+    fn launch_worker(
+        self: &Arc<Self>,
+        row: &comos_store::Worker,
+        resume: Option<String>,
+    ) -> Result<WorkerInfo, RpcError> {
+        // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
+        let attach = self.cfg.wake.attach_mcp
+            && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
+        let spec = Spec {
+            kind: row.kind,
+            program: self.cfg.program(row.kind),
+            cwd: row.cwd.clone().into(),
+            model: row.model.clone(),
+            effort: row.effort.clone(),
+            resume,
             mcp: attach.then(|| Mcp {
                 exe: self.exe.clone(),
                 env: vec![
                     ("COMOS_HOME".into(), self.home.display().to_string()),
-                    ("COMOS_ENDPOINT".into(), name.clone()),
+                    ("COMOS_ENDPOINT".into(), row.name.clone()),
                     ("COMOS_HOPS".into(), "1".into()),
                 ],
             }),
@@ -223,20 +298,21 @@ impl Daemon {
             )
         })?;
         let info = WorkerInfo {
-            name: name.clone(),
-            kind: p.kind,
-            project,
-            cwd,
-            model: model.model,
-            supervisor: p.caller.clone(),
+            name: row.name.clone(),
+            kind: row.kind,
+            project: row.project.clone(),
+            cwd: row.cwd.clone(),
+            model: row.model.clone(),
+            effort: row.effort.clone(),
+            supervisor: row.supervisor.clone(),
             state: "starting",
             current_task: None,
             queued: 0,
-            session: None,
-            started_at: OffsetDateTime::now_utc(),
+            session: row.session.clone(),
+            started_at: row.started_at,
         };
         self.workers().insert(
-            name.clone(),
+            row.name.clone(),
             WorkerSlot {
                 info: info.clone(),
                 commands: handle.commands,
@@ -247,17 +323,17 @@ impl Daemon {
                 approvals: HashMap::new(),
             },
         );
-        eprintln!("comosd: spawned worker {name} for {}", p.caller);
-        self.event(None, &name, "spawned", to_value(&info)?);
+        eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
+        self.event(None, &row.name, "spawned", to_value(&info)?);
         let d = self.clone();
         let mut events = handle.events;
-        let worker = name.clone();
+        let worker = row.name.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
                 d.clone().on_worker_event(&worker, ev);
             }
         });
-        to_value(info)
+        Ok(info)
     }
 
     fn on_worker_event(self: Arc<Self>, name: &str, ev: Event) {
@@ -266,11 +342,14 @@ impl Daemon {
             Event::Ready { session } => {
                 if let Some(w) = self.workers().get_mut(name) {
                     w.ready = true;
-                    w.info.session = session.clone();
+                    if session.is_some() {
+                        w.info.session = session.clone();
+                    }
                     if w.info.state == "starting" {
                         w.info.state = "idle";
                     }
                 }
+                let _ = self.store().worker_session(name, session.as_deref());
                 self.event(None, name, "ready", json!({ "session": session }));
                 self.start_next(name);
             }
@@ -674,6 +753,7 @@ impl Daemon {
         if let Some(k) = kill {
             let _ = k.send(());
         }
+        self.store().delete_worker(&p.worker).map_err(store_err)?;
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
         Ok(json!({ "ok": true }))
     }

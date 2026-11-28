@@ -19,12 +19,15 @@ enum Pending {
     NewSession,
     SetModel,
     Prompt,
+    LoadSession,
 }
 
 pub struct Acp {
     kind: AgentKind,
     cwd: String,
     model: Option<String>,
+    resume: Option<String>,
+    can_load: bool,
     mcp: Option<crate::Mcp>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -42,6 +45,8 @@ impl Acp {
             kind: spec.kind,
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
+            resume: spec.resume.clone(),
+            can_load: false,
             mcp: spec.mcp.clone(),
             next_id: 0,
             pending: HashMap::new(),
@@ -117,12 +122,39 @@ impl Acp {
                     None => json!([]),
                 };
                 let cwd = self.cwd.clone();
-                self.request(
-                    "session/new",
-                    json!({ "cwd": cwd, "mcpServers": servers }),
-                    Pending::NewSession,
-                    out,
-                );
+                self.can_load = msg
+                    .pointer("/result/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(session) = self.resume.clone() {
+                    if self.can_load {
+                        self.request(
+                            "session/load",
+                            json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
+                            Pending::LoadSession,
+                            out,
+                        );
+                    } else {
+                        out.event(Event::Note {
+                            text:
+                                "ACP agent does not support loadSession; prior context was not kept"
+                                    .into(),
+                        });
+                        self.request(
+                            "session/new",
+                            json!({"cwd": cwd, "mcpServers": servers}),
+                            Pending::NewSession,
+                            out,
+                        );
+                    }
+                } else {
+                    self.request(
+                        "session/new",
+                        json!({"cwd": cwd, "mcpServers": servers}),
+                        Pending::NewSession,
+                        out,
+                    );
+                }
             }
             Pending::NewSession => {
                 if let Some(e) = error {
@@ -147,6 +179,35 @@ impl Acp {
                         out,
                     ),
                     None => self.become_ready(out),
+                }
+            }
+            Pending::LoadSession => {
+                if let Some(e) = error {
+                    out.event(Event::Note {
+                        text: format!("session/load failed: {e}"),
+                    });
+                    return;
+                }
+                self.session = self.resume.clone();
+                let sid = self.session.clone().unwrap_or_default();
+                if let Some(m) = self.model.clone() {
+                    if self.kind == AgentKind::Opencode {
+                        self.request(
+                            "session/set_config_option",
+                            json!({"sessionId": sid, "configId": "model", "value": m}),
+                            Pending::SetModel,
+                            out,
+                        );
+                    } else {
+                        self.request(
+                            "session/set_model",
+                            json!({"sessionId": sid, "modelId": m}),
+                            Pending::SetModel,
+                            out,
+                        );
+                    }
+                } else {
+                    self.become_ready(out);
                 }
             }
             Pending::SetModel => {
@@ -420,5 +481,29 @@ mod tests {
             servers["env"],
             json!([{ "name": "COMOS_HOME", "value": "/h" }])
         );
+    }
+
+    #[test]
+    fn resumes_when_supported_and_notes_context_loss_when_not() {
+        for (capabilities, expected) in [
+            (json!({"loadSession": true}), "session/load"),
+            (json!({}), "session/new"),
+        ] {
+            let mut s = spec(AgentKind::Agy);
+            s.resume = Some("S-old".into());
+            let mut p = Acp::new(&s);
+            let (writes, events) = run(
+                &mut p,
+                vec![Step::Line(
+                    json!({"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":capabilities}}),
+                )],
+            );
+            assert_eq!(writes[1]["method"], json!(expected));
+            if expected == "session/new" {
+                assert!(events.iter().any(
+                    |e| matches!(e, Event::Note { text } if text.contains("context was not kept"))
+                ));
+            }
+        }
     }
 }

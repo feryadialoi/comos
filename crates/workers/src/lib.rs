@@ -41,6 +41,8 @@ pub struct Spec {
     pub cwd: PathBuf,
     pub model: Option<String>,
     pub effort: Option<String>,
+    /// Existing agent session to continue after a daemon restart.
+    pub resume: Option<String>,
     pub mcp: Option<Mcp>,
 }
 
@@ -326,6 +328,7 @@ mod tests {
             cwd: "/w".into(),
             model: Some("m1".into()),
             effort: None,
+            resume: None,
             mcp: None,
         }
     }

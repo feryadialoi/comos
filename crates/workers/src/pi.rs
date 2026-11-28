@@ -17,6 +17,8 @@ pub struct Pi {
     turn: Turn,
     next: u64,
     error: Option<String>,
+    resume: Option<String>,
+    session: Option<String>,
 }
 
 impl Pi {
@@ -28,6 +30,8 @@ impl Pi {
             turn: Turn::default(),
             next: 0,
             error: None,
+            resume: spec.resume.clone(),
+            session: None,
         }
     }
 
@@ -47,6 +51,9 @@ impl Pi {
 impl Protocol for Pi {
     fn args(&self) -> Vec<String> {
         let mut a = vec!["--mode".to_owned(), "rpc".to_owned()];
+        if let Some(s) = &self.resume {
+            a.extend(["--session-id".into(), s.clone()]);
+        }
         if let Some(m) = &self.model {
             let m = match &self.effort {
                 Some(e) if !m.contains(':') => format!("{m}:{e}"),
@@ -62,11 +69,17 @@ impl Protocol for Pi {
     }
 
     fn on_start(&mut self, out: &mut Out) {
-        out.event(Event::Ready { session: None });
+        self.send(json!({"type":"get_state"}), out);
     }
 
     fn on_line(&mut self, msg: Value, out: &mut Out) {
         match str_at(&msg, "/type") {
+            Some("response") if str_at(&msg, "/command") == Some("get_state") => {
+                self.session = str_at(&msg, "/data/sessionId").map(str::to_owned);
+                out.event(Event::Ready {
+                    session: self.session.clone(),
+                });
+            }
             Some("response") => {
                 if msg.get("success") == Some(&json!(false))
                     && str_at(&msg, "/command") == Some("prompt")
@@ -179,7 +192,7 @@ mod tests {
             .iter()
             .map(|w| w["type"].as_str().unwrap_or("").to_owned())
             .collect();
-        assert_eq!(types, ["prompt", "prompt", "steer", "abort"]);
+        assert_eq!(types, ["get_state", "prompt", "prompt", "steer", "abort"]);
         let ends: Vec<_> = events
             .iter()
             .filter_map(|e| match e {

@@ -5,6 +5,8 @@
 //!
 //!     COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test control -- --ignored --nocapture
 
+mod common;
+
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,6 +16,55 @@ use comos_adapters::{McpAttach, WakeRequest, build};
 use comos_daemon::{Client, Paths};
 use comos_proto::AgentKind;
 use serde_json::{Value, json};
+
+#[test]
+#[ignore = "starts a real Claude worker and spends tokens"]
+fn claude_worker_resumes_after_daemon_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
+    let cwd = dir.path().join("project");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let paths = Paths::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    rt.block_on(comos_daemon::ensure_running(&paths, exe)).expect("start daemon");
+    let client = Client::new(paths.clone());
+    let spawned = rt.block_on(client.call("spawn", json!({"as":"human","kind":"claude","cwd":cwd,"model":"claude-haiku-5-5"}))).expect("spawn worker");
+    let name = spawned["name"].as_str().expect("worker name").to_owned();
+
+    // Claude creates its session on the first prompt, so establish context before restarting.
+    let first = rt.block_on(client.call("dispatch", json!({"as":"human","worker":name,"prompt":"Remember the word plum. Reply only OK."}))).expect("dispatch fact");
+    let first_task = first["task"].clone();
+    let mut watched = rt.block_on(client.call("watch", json!({"task":first_task,"since":0,"timeout_s":50}))).expect("watch fact");
+    while !matches!(watched["task"]["state"].as_str(), Some("done" | "failed" | "cancelled")) {
+        watched = rt.block_on(client.call("watch", json!({"task":first_task,"since":watched["cursor"],"timeout_s":50}))).expect("watch fact completion");
+    }
+    assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let status = rt.block_on(client.call("status", json!({"worker":name}))).expect("worker status");
+        if status[0]["session"].as_str().is_some() { break; }
+        assert!(Instant::now() < deadline, "worker did not report a session: {status}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+
+    common::stop_daemon(&home);
+    rt.block_on(comos_daemon::ensure_running(&paths, exe)).expect("restart daemon");
+    let status = rt.block_on(client.call("status", json!({"worker":name}))).expect("restored worker status");
+    assert_eq!(status[0]["name"], json!(name));
+    assert!(status[0]["session"].as_str().is_some(), "{status}");
+    let dispatched = rt.block_on(client.call("dispatch", json!({"as":"human","worker":name,"prompt":"What word did I ask you to remember? Reply with only that word."}))).expect("dispatch recall");
+    let task = dispatched["task"].clone();
+    let mut watched = rt.block_on(client.call("watch", json!({"task":task,"since":0,"timeout_s":50}))).expect("watch recall");
+    while !matches!(watched["task"]["state"].as_str(), Some("done" | "failed" | "cancelled")) {
+        watched = rt.block_on(client.call("watch", json!({"task":task,"since":watched["cursor"],"timeout_s":50}))).expect("watch recall completion");
+    }
+    assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
+    assert!(watched["task"]["result"].as_str().unwrap_or("").to_lowercase().contains("plum"), "{watched}");
+    common::stop_daemon(&home);
+}
 
 const PROMPT: &str = r#"You are testing ComOS as a supervisor. Use only the comos tools; do not run shell commands yourself.
 
