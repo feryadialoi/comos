@@ -73,10 +73,7 @@ fn run_supervisor(home: &Path, cwd: &Path, cfg: &toml::Table) -> (String, String
         std::thread::sleep(Duration::from_millis(500));
     }
     let _ = child.wait();
-    (
-        out.join().unwrap_or_default(),
-        err.join().unwrap_or_default(),
-    )
+    (out.join().unwrap_or_default(), err.join().unwrap_or_default())
 }
 
 #[test]
@@ -113,13 +110,10 @@ fn opus_supervises_a_worker_of_every_kind() {
         .cloned()
         .unwrap_or_default();
     let events = |task: &Value| -> Vec<Value> {
-        rt.block_on(client.call(
-            "watch",
-            json!({ "task": task["id"], "since": 0, "timeout_s": 0 }),
-        ))
-        .ok()
-        .and_then(|r| r["events"].as_array().cloned())
-        .unwrap_or_default()
+        rt.block_on(client.call("watch", json!({ "task": task["id"], "since": 0, "timeout_s": 0 })))
+            .ok()
+            .and_then(|r| r["events"].as_array().cloned())
+            .unwrap_or_default()
     };
     for t in &tasks {
         eprintln!(
@@ -127,50 +121,33 @@ fn opus_supervises_a_worker_of_every_kind() {
             t["id"].as_str().unwrap_or(""),
             t["worker"].as_str().unwrap_or(""),
             t["state"].as_str().unwrap_or(""),
-            t["result"]
-                .as_str()
-                .unwrap_or("")
-                .chars()
-                .take(80)
-                .collect::<String>()
+            t["result"].as_str().unwrap_or("").chars().take(80).collect::<String>()
         );
     }
 
     let mut failures = Vec::new();
-    let supervisor = tasks
-        .first()
-        .and_then(|t| t["supervisor"].as_str())
-        .unwrap_or("")
-        .to_owned();
+    let supervisor = tasks.first().and_then(|t| t["supervisor"].as_str()).unwrap_or("").to_owned();
     if !supervisor.starts_with("claude.sup.") {
         failures.push(format!("supervisor endpoint {supervisor:?}"));
     }
     for kind in AgentKind::ALL {
         let ok = tasks.iter().any(|t| {
-            t["worker"]
-                .as_str()
-                .is_some_and(|w| w.starts_with(&format!("{kind}.sup.w")))
+            t["worker"].as_str().is_some_and(|w| w.starts_with(&format!("{kind}.sup.w")))
                 && t["state"] == "done"
-                && t["result"]
-                    .as_str()
-                    .is_some_and(|r| r.contains(&format!("{kind}-ok")))
+                && t["result"].as_str().is_some_and(|r| r.contains(&format!("{kind}-ok")))
         });
         if !ok {
             failures.push(format!("no done task with {kind}-ok from a {kind} worker"));
         }
     }
     let approved = tasks.iter().any(|t| {
-        t["worker"]
-            .as_str()
-            .is_some_and(|w| w.starts_with("codex.sup.w"))
+        t["worker"].as_str().is_some_and(|w| w.starts_with("codex.sup.w"))
             && t["state"] == "done"
             && {
                 let ev = events(t);
                 ev.iter().any(|e| e["kind"] == "approval_needed")
                     && ev.iter().any(|e| {
-                        e["kind"] == "approval_answered"
-                            && e["data"]["allow"] == json!(true)
-                            && e["data"]["by"] == json!(supervisor)
+                        e["kind"] == "approval_answered" && e["data"]["allow"] == json!(true) && e["data"]["by"] == json!(supervisor)
                     })
             }
     });
@@ -181,18 +158,14 @@ fn opus_supervises_a_worker_of_every_kind() {
         ));
     }
     let cancelled = tasks.iter().any(|t| {
-        t["worker"]
-            .as_str()
-            .is_some_and(|w| w.starts_with("claude.sup.w"))
+        t["worker"].as_str().is_some_and(|w| w.starts_with("claude.sup.w"))
             && t["state"] == "cancelled"
             && events(t).iter().any(|e| e["kind"] == "cancel_requested")
     });
     if !cancelled {
         failures.push("no cancelled claude task".into());
     }
-    let status = rt
-        .block_on(client.call("status", json!({})))
-        .expect("status");
+    let status = rt.block_on(client.call("status", json!({}))).expect("status");
     let alive: Vec<_> = status
         .as_array()
         .into_iter()

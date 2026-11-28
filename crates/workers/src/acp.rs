@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use comos_proto::AgentKind;
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -34,6 +34,10 @@ pub struct Acp {
     turn: Turn,
     /// Permission request id (as text) -> (JSON-RPC id, options offered).
     perms: HashMap<String, (Value, Vec<Value>)>,
+    /// Session cost in USD from `usage_update` (cumulative in ACP), and how much of it
+    /// earlier turns already took.
+    session_cost: Option<f64>,
+    billed: f64,
 }
 
 impl Acp {
@@ -50,6 +54,8 @@ impl Acp {
             backlog: VecDeque::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            session_cost: None,
+            billed: 0.0,
         }
     }
 
@@ -80,6 +86,22 @@ impl Acp {
             Pending::Prompt,
             out,
         );
+    }
+
+    /// The usage in a `session/prompt` response: per turn, thoughts counted apart from output.
+    fn turn_usage(&mut self, response: &Value) -> Option<Usage> {
+        let u = response.pointer("/result/usage")?;
+        let cost_usd = self.session_cost.map(|total| {
+            let turn = (total - self.billed).max(0.0);
+            self.billed = self.billed.max(total);
+            turn
+        });
+        Some(Usage {
+            input_tokens: count(u, "inputTokens"),
+            output_tokens: count(u, "outputTokens") + count(u, "thoughtTokens"),
+            cached_tokens: count(u, "cachedReadTokens") + count(u, "cachedWriteTokens"),
+            cost_usd,
+        })
     }
 
     fn cancel(&mut self, out: &mut Out) {
@@ -169,18 +191,7 @@ impl Acp {
                     Some(e) if text.is_empty() => e,
                     _ => text,
                 };
-                let usage = msg.pointer("/result/usage").map(|u| Usage {
-                    input_tokens: u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
-                    output_tokens: u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0),
-                    cached_tokens: u
-                        .get("cachedReadTokens")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0)
-                        + u.get("cachedWriteTokens")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0),
-                    cost_usd: None,
-                });
+                let usage = self.turn_usage(msg);
                 if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.prompt(next, out);
                 }
@@ -260,6 +271,11 @@ impl Protocol for Acp {
                             self.turn.text.push_str(t);
                         }
                     }
+                    Some("usage_update") => {
+                        if str_at(&u, "/cost/currency") == Some("USD") {
+                            self.session_cost = u.pointer("/cost/amount").and_then(Value::as_f64);
+                        }
+                    }
                     Some("tool_call") => out.event(Event::Tool {
                         name: str_at(&u, "/title")
                             .or_else(|| str_at(&u, "/name"))
@@ -322,7 +338,7 @@ impl Protocol for Acp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
 
     fn handshake(kind: AgentKind) -> Vec<Step> {
         vec![
@@ -367,11 +383,10 @@ mod tests {
             Step::Cmd(Command::Answer { request: "acp-7".into(), allow: true, note: None }),
             Step::Line(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "S1",
                 "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } } } })),
-            // Captured ACP prompt response from a real agy run.
-            Step::Line(json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "usage": {"cachedReadTokens": 0, "cachedWriteTokens": 0, "inputTokens": 11859, "outputTokens": 5, "thoughtTokens": 0, "totalTokens": 11864} } })),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } })),
             Step::Cmd(Command::Prompt("count".into())),
             Step::Cmd(Command::Cancel),
-            Step::Line(json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "cancelled", "usage": {"cachedReadTokens": 15775, "cachedWriteTokens": 430, "inputTokens": 2, "outputTokens": 11, "thoughtTokens": 0, "totalTokens": 16218} } })),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "cancelled" } })),
         ]);
         let (writes, events) = run(&mut p, steps);
         assert!(writes.contains(&json!({ "jsonrpc": "2.0", "id": 7, "result": { "outcome": { "outcome": "selected", "optionId": "allow" } } })));
@@ -391,22 +406,12 @@ mod tests {
                 &Event::TurnEnded {
                     outcome: Outcome::Done,
                     text: "done".into(),
-                    usage: Some(Usage {
-                        input_tokens: 11859,
-                        output_tokens: 5,
-                        cached_tokens: 0,
-                        cost_usd: None
-                    }),
+                    usage: None,
                 },
                 &Event::TurnEnded {
                     outcome: Outcome::Cancelled,
                     text: String::new(),
-                    usage: Some(Usage {
-                        input_tokens: 2,
-                        output_tokens: 11,
-                        cached_tokens: 16205,
-                        cost_usd: None
-                    }),
+                    usage: None,
                 },
             ]
         );
@@ -444,6 +449,50 @@ mod tests {
         assert_eq!(
             servers["env"],
             json!([{ "name": "COMOS_HOME", "value": "/h" }])
+        );
+    }
+
+    fn two_captured_turns(kind: AgentKind, jsonl: &str) -> Vec<Option<Usage>> {
+        let mut p = Acp::new(&spec(kind));
+        let mut steps = handshake(kind);
+        for line in captured(jsonl) {
+            // The captured responses answer requests 4 and 5, the first two prompts.
+            if line.get("id").is_some() {
+                steps.push(Step::Line(line));
+                steps.push(Step::Cmd(Command::Prompt("next".into())));
+            } else {
+                steps.push(Step::Line(line));
+            }
+        }
+        steps.insert(3, Step::Cmd(Command::Prompt("first".into())));
+        usages(&run(&mut p, steps).1)
+    }
+
+    #[test]
+    fn usage_from_captured_agy_responses() {
+        assert_eq!(
+            two_captured_turns(
+                AgentKind::Agy,
+                include_str!("../tests/fixtures/agy-usage.jsonl")
+            ),
+            [
+                Some(usage(14_015, 37, 9_814, None)),
+                Some(usage(2_107, 1, 9_931, None)),
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_from_captured_opencode_responses_with_thoughts_and_cost() {
+        assert_eq!(
+            two_captured_turns(
+                AgentKind::Opencode,
+                include_str!("../tests/fixtures/opencode-usage.jsonl")
+            ),
+            [
+                Some(usage(4, 61 + 109, 36_633, Some(0.0))),
+                Some(usage(4, 5, 20_367, Some(0.0))),
+            ]
         );
     }
 }

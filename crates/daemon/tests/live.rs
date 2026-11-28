@@ -442,6 +442,41 @@ async fn workers_belong_to_their_supervisor_and_an_exited_worker_takes_no_tasks(
     assert_eq!(reason(e), "unknown_request");
 }
 
+/// Poll until the task is in one of `states`, and return its row.
+async fn task_in(env: &Env, id: &str, states: &[&str]) -> Value {
+    let mut row = Value::Null;
+    for _ in 0..240 {
+        let tasks = env.client.call("tasks", json!({})).await.expect("tasks");
+        row = tasks
+            .as_array()
+            .and_then(|ts| ts.iter().find(|t| t["id"] == id))
+            .cloned()
+            .expect("task row");
+        if states.iter().any(|s| row["state"] == *s) {
+            return row;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    panic!("task never became {states:?}: {row}");
+}
+
+async fn events_of(env: &Env, id: &str) -> Vec<Value> {
+    let r = env
+        .client
+        .call("watch", json!({ "task": id, "since": 0, "timeout_s": 0 }))
+        .await
+        .expect("watch");
+    r["events"].as_array().cloned().expect("events")
+}
+
+fn check_event(events: &[Value]) -> Value {
+    events
+        .iter()
+        .find(|e| e["kind"] == "check")
+        .map(|e| e["data"].clone())
+        .expect("a check event")
+}
+
 #[tokio::test]
 #[ignore = "runs a real Claude CLI and spends tokens"]
 async fn claude_done_check_passes_and_fails_with_usage() {
@@ -451,122 +486,107 @@ async fn claude_done_check_passes_and_fails_with_usage() {
         .client
         .call(
             "spawn",
-            json!({"as":"human","kind":"claude","cwd":cwd,"tier":"fast"}),
+            json!({ "as": "human", "kind": "claude", "cwd": cwd, "tier": "fast" }),
         )
         .await
         .expect("spawn");
-    let name = worker["name"].as_str().expect("worker name");
-    let pass = env
-        .client
-        .call(
-            "dispatch",
-            json!({"as":"human","worker":name,"prompt":"Reply with exactly OK.","check":"true"}),
-        )
-        .await
-        .expect("dispatch pass");
-    let pass_id = pass["task"].as_str().expect("pass id");
-    let mut pass_state = String::new();
-    for attempt in 0..120 {
-        let tasks = env
+    let name = worker["name"].as_str().expect("worker name").to_owned();
+    assert_eq!(worker["usage"], Value::Null);
+    let dispatch = async |check: &str, wall_s: Option<u64>| -> String {
+        let r = env
             .client
-            .call("tasks", json!({"limit":20}))
+            .call(
+                "dispatch",
+                json!({ "as": "human", "worker": name, "prompt": "Reply with exactly: OK",
+                        "check": check, "wall_s": wall_s }),
+            )
             .await
-            .expect("tasks");
-        pass_state = tasks
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["id"] == pass_id)
-            .unwrap()["state"]
-            .as_str()
-            .unwrap_or("")
-            .to_owned();
-        if attempt % 20 == 0 {
-            eprintln!("done-check pass state: {pass_state}");
-        }
-        if pass_state == "done" || pass_state == "failed" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
-    assert_eq!(pass_state, "done");
-    let passed_events = env
-        .client
-        .call(
-            "watch",
-            json!({"as":"human","task":pass_id,"since":0,"timeout_s":0}),
-        )
-        .await
-        .expect("pass events");
-    assert!(
-        passed_events["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["kind"] == "check" && e["data"]["passed"] == true)
-    );
-    let status = env
-        .client
-        .call("status", json!({"worker":name}))
-        .await
-        .expect("status");
-    assert!(
-        status[0]["usage"]["input_tokens"].as_u64().unwrap_or(0) > 0,
-        "usage: {}",
-        status[0]["usage"]
-    );
-    let fail = env.client.call("dispatch", json!({"as":"human","worker":name,"prompt":"Reply with exactly OK.","check":"printf check-output; exit 7"})).await.expect("dispatch fail");
-    let fail_id = fail["task"].as_str().expect("fail id");
-    let mut failed = Value::Null;
-    for attempt in 0..120 {
-        let tasks = env
+            .expect("dispatch");
+        r["task"].as_str().expect("task id").to_owned()
+    };
+    let status = async || -> Value {
+        let r = env
             .client
-            .call("tasks", json!({"limit":20}))
+            .call("status", json!({ "worker": name }))
             .await
-            .expect("tasks");
-        failed = tasks
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["id"] == fail_id)
-            .cloned()
-            .unwrap_or(Value::Null);
-        if attempt % 20 == 0 {
-            eprintln!("done-check fail task: {failed}");
-        }
-        if failed["state"] == "failed" || failed["state"] == "done" {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
-    }
+            .expect("status");
+        r[0].clone()
+    };
+
+    // A check that passes: it runs in the worker's directory.
+    let pass = dispatch("test -f config.toml && echo found", None).await;
+    let passed = task_in(&env, &pass, &["done", "failed"]).await;
+    eprintln!("passed task: {passed}");
+    assert_eq!(passed["state"], "done");
+    assert!(passed["result"].as_str().expect("result").contains("OK"));
+    assert!(passed["usage"]["output_tokens"].as_u64() > Some(0));
+    assert!(passed["usage"]["cost_usd"].as_f64() > Some(0.0));
+    let check = check_event(&events_of(&env, &pass).await);
+    assert_eq!(
+        check,
+        json!({ "passed": true, "code": 0, "output": "found\n" })
+    );
+
+    // A check that fails.
+    let fail = dispatch("printf check-output; exit 7", None).await;
+    let failed = task_in(&env, &fail, &["done", "failed"]).await;
+    eprintln!("failed task: {failed}");
     assert_eq!(failed["state"], "failed");
-    assert!(
-        failed["result"]
-            .as_str()
-            .unwrap_or("")
-            .contains("check failed")
+    assert_eq!(failed["result"], "check failed: check-output");
+    let events = events_of(&env, &fail).await;
+    assert_eq!(
+        check_event(&events),
+        json!({ "passed": false, "code": 7, "output": "check-output" })
     );
-    assert!(
-        failed["result"]
-            .as_str()
-            .unwrap_or("")
-            .contains("check-output")
+    let end = events.last().expect("last event");
+    assert_eq!(end["kind"], "turn_ended");
+    assert_eq!(end["data"]["outcome"], "failed");
+
+    // The worker's usage is the sum of its tasks'.
+    let total = status().await["usage"].clone();
+    eprintln!("worker usage: {total}");
+    for key in ["input_tokens", "output_tokens", "cached_tokens"] {
+        let sum = passed["usage"][key].as_u64().expect("count")
+            + failed["usage"][key].as_u64().expect("count");
+        assert_eq!(total[key].as_u64(), Some(sum), "{key}");
+    }
+
+    // While a check runs the next task waits; wall_s limits the check.
+    let slow = dispatch("sleep 120", Some(20)).await;
+    let next = dispatch("true", None).await;
+    task_in(&env, &slow, &["checking"]).await;
+    assert_eq!(status().await["state"], "checking");
+    assert_eq!(task_in(&env, &next, &["queued"]).await["state"], "queued");
+    let timed_out = task_in(&env, &slow, &["done", "failed"]).await;
+    assert_eq!(timed_out["state"], "failed");
+    assert_eq!(
+        timed_out["result"],
+        "check failed: \ncheck timed out after 20s"
     );
-    let failed_events = env
-        .client
-        .call(
-            "watch",
-            json!({"as":"human","task":fail_id,"since":0,"timeout_s":0}),
-        )
+    assert_eq!(
+        task_in(&env, &next, &["done", "failed"]).await["state"],
+        "done"
+    );
+
+    // Cancel stops a running check, and the worker takes the next task.
+    let cancelled = dispatch("sleep 120", None).await;
+    task_in(&env, &cancelled, &["checking"]).await;
+    env.client
+        .call("cancel", json!({ "as": "human", "task": cancelled }))
         .await
-        .expect("fail events");
-    assert!(
-        failed_events["events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|e| e["kind"] == "check"
-                && e["data"]["passed"] == false
-                && e["data"]["code"] == 7)
-    );
+        .expect("cancel");
+    task_in(&env, &cancelled, &["cancelled"]).await;
+
+    // Killing the worker during a check fails the task, and the worker stays exited.
+    let killed = dispatch("sleep 120", None).await;
+    task_in(&env, &killed, &["checking"]).await;
+    env.client
+        .call("kill", json!({ "as": "human", "worker": name }))
+        .await
+        .expect("kill");
+    let row = task_in(&env, &killed, &["failed", "done"]).await;
+    assert_eq!(row["state"], "failed");
+    assert!(row["result"].as_str().expect("why").contains("exited"));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(status().await["state"], "exited");
 }

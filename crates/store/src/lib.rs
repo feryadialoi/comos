@@ -254,7 +254,6 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
-        migrate_tasks(&conn)?;
         Ok(Store { conn })
     }
 
@@ -399,10 +398,10 @@ impl Store {
         Ok(n == 1)
     }
 
-    pub fn set_task_usage(&self, id: Uuid, usage: Option<&serde_json::Value>) -> Result<()> {
+    pub fn set_task_usage(&self, id: Uuid, usage: &serde_json::Value) -> Result<()> {
         self.conn.execute(
             "UPDATE tasks SET usage = ?2 WHERE id = ?1",
-            params![id.to_string(), usage.map(serde_json::Value::to_string)],
+            params![id.to_string(), usage.to_string()],
         )?;
         Ok(())
     }
@@ -428,40 +427,6 @@ impl Store {
             .query_map(params![limit], task_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
-    }
-
-    pub fn worker_usage(&self, worker: &str) -> Result<serde_json::Value> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT usage FROM tasks WHERE worker = ?1 AND usage IS NOT NULL")?;
-        let rows = stmt.query_map(params![worker], |r| r.get::<_, String>(0))?;
-        let mut input = 0u64;
-        let mut output = 0u64;
-        let mut cached = 0u64;
-        let mut cost = 0.0f64;
-        let mut has_cost = false;
-        for row in rows {
-            let v: serde_json::Value = serde_json::from_str(&row?)?;
-            input += v
-                .get("input_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            output += v
-                .get("output_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            cached += v
-                .get("cached_tokens")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            if let Some(c) = v.get("cost_usd").and_then(serde_json::Value::as_f64) {
-                cost += c;
-                has_cost = true;
-            }
-        }
-        Ok(
-            serde_json::json!({"input_tokens": input, "output_tokens": output, "cached_tokens": cached, "cost_usd": has_cost.then_some(cost)}),
-        )
     }
 
     /// Workers die with the daemon, so on start every unfinished task has failed.
@@ -755,6 +720,7 @@ impl Store {
     }
 }
 
+/// Add the task columns that a database made by an older comosd does not have.
 fn migrate_tasks(conn: &Connection) -> Result<()> {
     let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
     let cols: Vec<String> = stmt
@@ -979,6 +945,46 @@ mod tests {
         let after = s.events(t.id, a, 10).expect("events");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].kind, "turn_ended");
+    }
+
+    #[test]
+    fn an_old_database_gains_the_task_columns_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let id = Uuid::now_v7();
+        {
+            // The tasks table as comosd made it before usage and the done check.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 state TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO tasks VALUES (?1, 'w', 's', 'p', 'human', 'done', 'r', ?2, ?2)",
+                params![id.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        for _ in 0..2 {
+            let s = Store::open(&path).expect("migrate");
+            let t = s.task(id).expect("task").expect("row");
+            assert_eq!((t.result.as_deref(), t.check), (Some("r"), None));
+        }
+        let s = Store::open(&path).expect("open");
+        let usage = serde_json::json!({ "input_tokens": 1 });
+        s.set_task_usage(id, &usage).expect("usage");
+        assert_eq!(s.task(id).expect("task").expect("row").usage, Some(usage));
+        let mut t = s.task(id).expect("task").expect("row");
+        t.id = Uuid::now_v7();
+        t.check = Some("true".into());
+        s.insert_task(&t).expect("insert");
+        assert_eq!(
+            s.task(t.id).expect("task").expect("row").check.as_deref(),
+            Some("true")
+        );
     }
 
     #[test]

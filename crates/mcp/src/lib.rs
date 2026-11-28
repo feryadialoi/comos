@@ -376,14 +376,14 @@ fn tools() -> Value {
                     "prompt": { "type": "string" },
                     "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers the worker's permission requests. Default supervisor: you, with comos_approve." },
                     "wall_s": { "type": "integer", "description": "Cancel the task after this many seconds." },
-                    "check": { "type": "string", "description": "Shell command to run in the worker directory after a successful turn." },
+                    "check": { "type": "string", "description": "Shell command (sh -c) run in the worker's directory after a turn that ends done. A non-zero exit, or running past wall_s (600 s without it), makes the task failed, with the end of the output as the result." },
                 },
                 "required": ["worker", "prompt"],
             },
         },
         {
             "name": "comos_status",
-            "description": "Workers and their state: starting, idle, busy, awaiting_approval, exited.",
+            "description": "Workers, their state (starting, idle, busy, checking, awaiting_approval, exited) and token usage summed over their turns.",
             "inputSchema": { "type": "object", "properties": { "worker": { "type": "string" } } },
         },
         {

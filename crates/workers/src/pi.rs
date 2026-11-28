@@ -8,7 +8,17 @@
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+
+/// Pi puts the usage of one model call on each assistant `message_end`.
+fn call_usage(u: &Value) -> Usage {
+    Usage {
+        input_tokens: count(u, "input"),
+        output_tokens: count(u, "output"),
+        cached_tokens: count(u, "cacheRead") + count(u, "cacheWrite"),
+        cost_usd: u.pointer("/cost/total").and_then(Value::as_f64),
+    }
+}
 
 pub struct Pi {
     model: Option<String>,
@@ -81,6 +91,9 @@ impl Protocol for Pi {
             }
             Some("message_end") if str_at(&msg, "/message/role") == Some("assistant") => {
                 let m = msg.get("message").cloned().unwrap_or(Value::Null);
+                if self.turn.busy {
+                    Usage::merge(&mut self.turn.usage, m.get("usage").map(call_usage));
+                }
                 if str_at(&m, "/stopReason") == Some("error") {
                     self.error = Some(str_at(&m, "/errorMessage").unwrap_or("error").to_owned());
                 }
@@ -152,7 +165,7 @@ impl Protocol for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
     use comos_proto::AgentKind;
 
     #[test]
@@ -168,7 +181,6 @@ mod tests {
                 Step::Line(
                     json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "stop", "content": [{ "type": "text", "text": "pong" }] } }),
                 ),
-                // Captured from a real pi --mode rpc run; pi reports no token usage here.
                 Step::Line(json!({ "type": "agent_settled", "aborted": false })),
                 Step::Cmd(Command::Prompt("count".into())),
                 Step::Cmd(Command::Steer("stop".into())),
@@ -195,14 +207,9 @@ mod tests {
                 (Outcome::Cancelled, String::new())
             ]
         );
-        assert!(
-            events
-                .iter()
-                .any(|e| matches!(e, Event::TurnEnded { usage: None, .. }))
-        );
         assert!(events.contains(&Event::Tool {
             name: "bash".into(),
-            detail: r#"{"command":"ls"}"#.into(),
+            detail: r#"{"command":"ls"}"#.into()
         }));
     }
 
@@ -224,5 +231,35 @@ mod tests {
             text: "Refresh token expired".into(),
             usage: None,
         }));
+    }
+
+    #[test]
+    fn usage_from_captured_message_end_lines_is_summed_per_turn() {
+        let mut p = Pi::new(&spec(AgentKind::Pi));
+        let lines = captured(include_str!("../tests/fixtures/pi-usage.jsonl"));
+        let settled = || Step::Line(json!({ "type": "agent_settled", "aborted": false }));
+        // The first turn made two model calls: the tool call, then the answer.
+        let got = usages(
+            &run(
+                &mut p,
+                vec![
+                    Step::Cmd(Command::Prompt("one".into())),
+                    Step::Line(lines[0].clone()),
+                    Step::Line(lines[1].clone()),
+                    settled(),
+                    Step::Cmd(Command::Prompt("two".into())),
+                    Step::Line(lines[2].clone()),
+                    settled(),
+                ],
+            )
+            .1,
+        );
+        assert_eq!(
+            got,
+            [
+                Some(usage(6, 53, 26_201, Some(0.0))),
+                Some(usage(4, 5, 13_147, Some(0.0))),
+            ]
+        );
     }
 }
