@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -35,6 +35,8 @@ pub struct Codex {
     backlog: Vec<Command>,
     turn: Turn,
     perms: HashMap<String, Value>,
+    /// The thread's token total at the last `thread/tokenUsage/updated`.
+    thread_tokens: Option<Usage>,
 }
 
 impl Codex {
@@ -53,6 +55,7 @@ impl Codex {
             backlog: Vec::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            thread_tokens: None,
         }
     }
 
@@ -75,6 +78,26 @@ impl Codex {
         self.request("turn/start", params, Pending::TurnStart, out);
     }
 
+    /// `thread/tokenUsage/updated` comes once per model call: `last` is that call and `total`
+    /// the whole thread. The turn gets what `total` grew by, so a repeated line adds nothing.
+    fn count_tokens(&mut self, msg: &Value) {
+        let at = |ptr| msg.pointer(ptr).map(tokens);
+        let (Some(total), Some(last)) = (
+            at("/params/tokenUsage/total"),
+            at("/params/tokenUsage/last"),
+        ) else {
+            return;
+        };
+        let before = self
+            .thread_tokens
+            .take()
+            .unwrap_or_else(|| minus(&total, &last));
+        if self.turn.busy {
+            Usage::merge(&mut self.turn.usage, Some(minus(&total, &before)));
+        }
+        self.thread_tokens = Some(total);
+    }
+
     fn interrupt(&mut self, out: &mut Out) {
         if !self.turn.busy {
             return;
@@ -95,6 +118,26 @@ impl Codex {
         for (_, id) in self.perms.drain() {
             out.write(json!({ "id": id, "result": { "decision": "cancel" } }));
         }
+    }
+}
+
+/// Codex counts cached tokens inside `inputTokens`, and sends no cost.
+fn tokens(v: &Value) -> Usage {
+    let cached = count(v, "cachedInputTokens") + count(v, "cacheWriteInputTokens");
+    Usage {
+        input_tokens: count(v, "inputTokens").saturating_sub(cached),
+        output_tokens: count(v, "outputTokens"),
+        cached_tokens: cached,
+        cost_usd: None,
+    }
+}
+
+fn minus(a: &Usage, b: &Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens.saturating_sub(b.input_tokens),
+        output_tokens: a.output_tokens.saturating_sub(b.output_tokens),
+        cached_tokens: a.cached_tokens.saturating_sub(b.cached_tokens),
+        cost_usd: None,
     }
 }
 
@@ -180,7 +223,7 @@ impl Protocol for Codex {
                     }
                     Pending::TurnStart => {
                         if let Some(e) = error {
-                            if let Some(next) = self.turn.end(Outcome::Failed, e, out) {
+                            if let Some(next) = self.turn.end(Outcome::Failed, e, None, out) {
                                 self.start_turn(next, out);
                             }
                             return;
@@ -220,6 +263,7 @@ impl Protocol for Codex {
             (Some(_), Some(id)) => {
                 out.write(json!({ "id": id, "error": { "code": -32601, "message": "not supported by comos" } }));
             }
+            (Some("thread/tokenUsage/updated"), None) => self.count_tokens(&msg),
             (Some("item/started"), None) => {
                 let item = msg.pointer("/params/item").cloned().unwrap_or(Value::Null);
                 match str_at(&item, "/type") {
@@ -264,7 +308,7 @@ impl Protocol for Codex {
                         .unwrap_or_default();
                 }
                 self.active_turn = None;
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, None, out) {
                     self.start_turn(next, out);
                 }
             }
@@ -315,7 +359,7 @@ impl Protocol for Codex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
     use comos_proto::AgentKind;
 
     fn ready() -> Vec<Step> {
@@ -361,7 +405,7 @@ mod tests {
         let ends: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                Event::TurnEnded { outcome, text } => Some((*outcome, text.clone())),
+                Event::TurnEnded { outcome, text, .. } => Some((*outcome, text.clone())),
                 _ => None,
             })
             .collect();
@@ -389,5 +433,35 @@ mod tests {
             .find(|w| w["method"] == "turn/interrupt")
             .expect("interrupt");
         assert_eq!(int["params"]["turnId"], json!("U9"));
+    }
+
+    #[test]
+    fn usage_from_captured_token_lines_is_summed_per_turn() {
+        let mut p = Codex::new(&spec(AgentKind::Codex));
+        let lines = captured(include_str!("../tests/fixtures/codex-usage.jsonl"));
+        let done = |id: &str| {
+            Step::Line(
+                json!({ "method": "turn/completed", "params": { "turn": { "id": id, "status": "completed" } } }),
+            )
+        };
+        let mut steps = ready();
+        // The first turn made two model calls; the second line is repeated on purpose.
+        steps.extend([
+            Step::Cmd(Command::Prompt("one".into())),
+            Step::Line(lines[0].clone()),
+            Step::Line(lines[1].clone()),
+            Step::Line(lines[1].clone()),
+            done("U1"),
+            Step::Cmd(Command::Prompt("two".into())),
+            Step::Line(lines[2].clone()),
+            done("U2"),
+        ]);
+        assert_eq!(
+            usages(&run(&mut p, steps).1),
+            [
+                Some(usage(11_574, 38, 25_856, None)),
+                Some(usage(200, 6, 18_560, None)),
+            ]
+        );
     }
 }

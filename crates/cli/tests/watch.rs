@@ -82,12 +82,14 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
         fields,
         [
             "approvals",
+            "check",
             "created_at",
             "id",
             "result",
             "state",
             "supervisor",
             "updated_at",
+            "usage",
             "worker"
         ]
     );

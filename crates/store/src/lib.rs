@@ -62,6 +62,8 @@ pub struct Task {
     /// queued, running, awaiting_approval, done, cancelled, failed
     pub state: String,
     pub result: Option<String>,
+    pub usage: Option<serde_json::Value>,
+    pub check: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -98,6 +100,10 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         approvals: row.get("approvals")?,
         state: row.get("state")?,
         result: row.get("result")?,
+        usage: row
+            .get::<_, Option<String>>("usage")?
+            .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)),
+        check: row.get("check")?,
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -163,6 +169,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     approvals  TEXT NOT NULL,
     state      TEXT NOT NULL,
     result     TEXT,
+    usage      TEXT,
+    \"check\"    TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -261,6 +269,7 @@ impl Store {
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
         migrate(&conn)?;
+        migrate_tasks(&conn)?;
         Ok(Store { conn })
     }
 
@@ -376,8 +385,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, usage, \"check\", created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -386,6 +395,8 @@ impl Store {
                 t.approvals,
                 t.state,
                 t.result,
+                t.usage.as_ref().map(serde_json::Value::to_string),
+                t.check,
                 ts(t.created_at)?,
                 ts(t.updated_at)?
             ],
@@ -407,6 +418,14 @@ impl Store {
             params![id.to_string(), state, result, ts(now)?],
         )?;
         Ok(n == 1)
+    }
+
+    pub fn set_task_usage(&self, id: Uuid, usage: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET usage = ?2 WHERE id = ?1",
+            params![id.to_string(), usage.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
@@ -728,6 +747,21 @@ impl Store {
     }
 }
 
+/// Add the task columns that a database made by an older comosd does not have.
+fn migrate_tasks(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "usage") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN usage TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "check") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN \"check\" TEXT", [])?;
+    }
+    Ok(())
+}
+
 fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<String> {
     (1u32..)
         .map(|n| format!("{kind}.{project}.{n}"))
@@ -893,6 +927,8 @@ mod tests {
             approvals: "supervisor".into(),
             state: "queued".into(),
             result: None,
+            usage: None,
+            check: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -939,6 +975,46 @@ mod tests {
     }
 
     #[test]
+    fn an_old_database_gains_the_task_columns_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let id = Uuid::now_v7();
+        {
+            // The tasks table as comosd made it before usage and the done check.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 state TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO tasks VALUES (?1, 'w', 's', 'p', 'human', 'done', 'r', ?2, ?2)",
+                params![id.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        for _ in 0..2 {
+            let s = Store::open(&path).expect("migrate");
+            let t = s.task(id).expect("task").expect("row");
+            assert_eq!((t.result.as_deref(), t.check), (Some("r"), None));
+        }
+        let s = Store::open(&path).expect("open");
+        let usage = serde_json::json!({ "input_tokens": 1 });
+        s.set_task_usage(id, &usage).expect("usage");
+        assert_eq!(s.task(id).expect("task").expect("row").usage, Some(usage));
+        let mut t = s.task(id).expect("task").expect("row");
+        t.id = Uuid::now_v7();
+        t.check = Some("true".into());
+        s.insert_task(&t).expect("insert");
+        assert_eq!(
+            s.task(t.id).expect("task").expect("row").check.as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
     fn unfinished_tasks_fail_on_restart() {
         let s = Store::open_in_memory().expect("open");
         let mut t = Task {
@@ -949,6 +1025,8 @@ mod tests {
             approvals: "supervisor".into(),
             state: "running".into(),
             result: None,
+            usage: None,
+            check: None,
             created_at: now(),
             updated_at: now(),
         };

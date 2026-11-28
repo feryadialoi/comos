@@ -69,7 +69,43 @@ pub enum Outcome {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Tokens and cost of one turn, as the CLI reported them.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Usage {
+    /// Input tokens that did not come through the prompt cache.
+    pub input_tokens: u64,
+    /// Output tokens, reasoning included.
+    pub output_tokens: u64,
+    /// Input tokens read from or written to the prompt cache.
+    pub cached_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    /// Add `more` to a running sum that stays `None` until something was reported.
+    pub fn merge(sum: &mut Option<Usage>, more: Option<Usage>) {
+        let Some(more) = more else { return };
+        match sum {
+            None => *sum = Some(more),
+            Some(s) => {
+                s.input_tokens += more.input_tokens;
+                s.output_tokens += more.output_tokens;
+                s.cached_tokens += more.cached_tokens;
+                s.cost_usd = match (s.cost_usd, more.cost_usd) {
+                    (Some(a), Some(b)) => Some(a + b),
+                    (a, b) => a.or(b),
+                };
+            }
+        }
+    }
+}
+
+/// A token count at `key`, 0 when absent.
+fn count(v: &Value, key: &str) -> u64 {
+    v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// The worker accepted its setup and can take a prompt.
@@ -83,7 +119,11 @@ pub enum Event {
         detail: String,
     },
     /// A turn ended. `text` is the agent's final message of the turn.
-    TurnEnded { outcome: Outcome, text: String },
+    TurnEnded {
+        outcome: Outcome,
+        text: String,
+        usage: Option<Usage>,
+    },
     /// Something worth showing that is not a state change (protocol error, steer, model not set).
     Note { text: String },
     /// The process ended.
@@ -126,6 +166,8 @@ struct Turn {
     cancelling: bool,
     /// Steer by interrupt: the prompt to start once the interrupted turn has ended.
     after: Option<String>,
+    /// Usage so far; a steer by interrupt carries it into the follow-up turn.
+    usage: Option<Usage>,
 }
 
 impl Turn {
@@ -137,8 +179,15 @@ impl Turn {
 
     /// End the turn. Returns the follow-up prompt when this end was a steer, in which case the
     /// task continues and no `TurnEnded` is emitted.
-    fn end(&mut self, outcome: Outcome, text: String, out: &mut Out) -> Option<String> {
+    fn end(
+        &mut self,
+        outcome: Outcome,
+        text: String,
+        usage: Option<Usage>,
+        out: &mut Out,
+    ) -> Option<String> {
         self.busy = false;
+        Usage::merge(&mut self.usage, usage);
         if let Some(next) = self.after.take() {
             out.event(Event::Note {
                 text: "steered: interrupted the turn, continuing with the new instruction".into(),
@@ -151,7 +200,11 @@ impl Turn {
             outcome
         };
         self.cancelling = false;
-        out.event(Event::TurnEnded { outcome, text });
+        out.event(Event::TurnEnded {
+            outcome,
+            text,
+            usage: self.usage.take(),
+        });
         None
     }
 }
@@ -314,6 +367,55 @@ mod tests {
         (out.writes, out.events)
     }
 
+    /// Real stdout lines of one CLI, captured on 2026-11-28 (tests/fixtures).
+    pub(crate) fn captured(jsonl: &str) -> Vec<Value> {
+        jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).expect("captured line"))
+            .collect()
+    }
+
+    pub(crate) fn usages(events: &[Event]) -> Vec<Option<Usage>> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TurnEnded { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(crate) fn usage(input: u64, output: u64, cached: u64, cost_usd: Option<f64>) -> Usage {
+        Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            cost_usd,
+        }
+    }
+
+    #[test]
+    fn a_steered_turn_keeps_the_usage_of_the_interrupted_one() {
+        let mut t = Turn::default();
+        let mut out = Out::default();
+        t.start();
+        t.after = Some("new".into());
+        t.end(
+            Outcome::Cancelled,
+            String::new(),
+            Some(usage(1, 2, 3, Some(0.5))),
+            &mut out,
+        );
+        t.start();
+        t.end(
+            Outcome::Done,
+            String::new(),
+            Some(usage(10, 20, 30, Some(0.25))),
+            &mut out,
+        );
+        assert_eq!(usages(&out.events), [Some(usage(11, 22, 33, Some(0.75)))]);
+    }
+
     pub(crate) enum Step {
         Line(Value),
         Cmd(Command),
@@ -338,7 +440,7 @@ mod tests {
         t.after = Some("new".into());
         t.cancelling = true;
         assert_eq!(
-            t.end(Outcome::Cancelled, "x".into(), &mut out),
+            t.end(Outcome::Cancelled, "x".into(), None, &mut out),
             Some("new".into())
         );
         assert!(
@@ -347,12 +449,13 @@ mod tests {
                 .any(|e| matches!(e, Event::TurnEnded { .. }))
         );
         t.start();
-        assert_eq!(t.end(Outcome::Done, "y".into(), &mut out), None);
+        assert_eq!(t.end(Outcome::Done, "y".into(), None, &mut out), None);
         assert_eq!(
             out.events.last(),
             Some(&Event::TurnEnded {
                 outcome: Outcome::Done,
-                text: "y".into()
+                text: "y".into(),
+                usage: None,
             })
         );
     }
@@ -363,12 +466,13 @@ mod tests {
         let mut out = Out::default();
         t.start();
         t.cancelling = true;
-        t.end(Outcome::Done, String::new(), &mut out);
+        t.end(Outcome::Done, String::new(), None, &mut out);
         assert_eq!(
             out.events.last(),
             Some(&Event::TurnEnded {
                 outcome: Outcome::Cancelled,
-                text: String::new()
+                text: String::new(),
+                usage: None,
             })
         );
     }

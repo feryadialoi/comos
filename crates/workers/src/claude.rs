@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
 
 pub struct Claude {
     model: Option<String>,
@@ -23,6 +23,8 @@ pub struct Claude {
     next: u64,
     /// can_use_tool request id -> the tool input, echoed back on allow.
     perms: HashMap<String, Value>,
+    /// `total_cost_usd` of the last `result`: it sums the whole session.
+    session_cost: f64,
 }
 
 impl Claude {
@@ -36,6 +38,7 @@ impl Claude {
             turn: Turn::default(),
             next: 0,
             perms: HashMap::new(),
+            session_cost: 0.0,
         }
     }
 
@@ -47,6 +50,26 @@ impl Claude {
             "parent_tool_use_id": null,
             "session_id": "",
         }));
+    }
+
+    /// The usage of the turn that this `result` ends. Its token counts are per turn.
+    fn turn_usage(&mut self, result: &Value) -> Option<Usage> {
+        let u = result.get("usage")?;
+        let cost_usd = result
+            .get("total_cost_usd")
+            .and_then(Value::as_f64)
+            .map(|total| {
+                let turn = (total - self.session_cost).max(0.0);
+                self.session_cost = self.session_cost.max(total);
+                turn
+            });
+        Some(Usage {
+            input_tokens: count(u, "input_tokens"),
+            output_tokens: count(u, "output_tokens"),
+            cached_tokens: count(u, "cache_read_input_tokens")
+                + count(u, "cache_creation_input_tokens"),
+            cost_usd,
+        })
     }
 
     fn interrupt(&mut self, out: &mut Out) {
@@ -171,13 +194,14 @@ impl Protocol for Claude {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let text = str_at(&msg, "/result").unwrap_or("").to_owned();
+                let usage = self.turn_usage(&msg);
                 // An interrupted turn ends with is_error: true; it was cancelled, not failed.
                 let outcome = match (self.turn.cancelling, failed) {
                     (true, _) => Outcome::Cancelled,
                     (false, true) => Outcome::Failed,
                     (false, false) => Outcome::Done,
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.user(next, out);
                 }
             }
@@ -223,7 +247,7 @@ impl Protocol for Claude {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
     use comos_proto::AgentKind;
 
     #[test]
@@ -287,5 +311,26 @@ mod tests {
             })
             .collect();
         assert_eq!(ends, vec![Outcome::Done, Outcome::Cancelled]);
+    }
+
+    #[test]
+    fn usage_from_captured_result_lines_with_the_cost_of_each_turn() {
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let mut steps = vec![Step::Line(
+            json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+        )];
+        for line in captured(include_str!("../tests/fixtures/claude-usage.jsonl")) {
+            steps.extend([Step::Cmd(Command::Prompt("p".into())), Step::Line(line)]);
+        }
+        let got = usages(&run(&mut p, steps).1);
+        // The second line reports total_cost_usd 0.01144701 for the session.
+        let second = 0.01144701 - 0.01016265;
+        assert_eq!(
+            got,
+            [
+                Some(usage(4, 116, 115_054, Some(0.01016265))),
+                Some(usage(2, 5, 63_262, Some(second))),
+            ]
+        );
     }
 }

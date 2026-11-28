@@ -6,12 +6,15 @@
 
 use std::collections::VecDeque;
 
-use comos_workers::{Command, Event, Mcp, Outcome, Spec};
+use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
+
+/// The time limit of a done check on a task without `wall_s`.
+const CHECK_TIMEOUT_S: u64 = 600;
 
 pub(super) struct WorkerSlot {
     info: WorkerInfo,
@@ -21,6 +24,10 @@ pub(super) struct WorkerSlot {
     queue: VecDeque<Uuid>,
     /// Wall-clock budget per queued or running task.
     walls: HashMap<Uuid, u64>,
+    /// `wall_s` of the current task.
+    current_wall: Option<u64>,
+    /// Set while the current task's check runs: send to cancel it, drop to abandon it.
+    check: Option<oneshot::Sender<()>>,
     /// Public approval id -> the open request.
     approvals: HashMap<String, Approval>,
 }
@@ -41,11 +48,13 @@ pub(super) struct WorkerInfo {
     cwd: String,
     model: Option<String>,
     supervisor: String,
-    /// starting, idle, busy, awaiting_approval, exited
+    /// starting, idle, busy, checking, awaiting_approval, exited
     state: &'static str,
     current_task: Option<Uuid>,
     queued: usize,
     session: Option<String>,
+    /// Summed over the turns of this worker; null until its CLI reports any.
+    usage: Option<Usage>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
 }
@@ -74,6 +83,7 @@ pub(super) struct DispatchParams {
     prompt: String,
     approvals: Option<String>,
     wall_s: Option<u64>,
+    check: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -380,6 +390,7 @@ impl Daemon {
             current_task: None,
             queued: 0,
             session: None,
+            usage: None,
             started_at: OffsetDateTime::now_utc(),
         };
         self.workers().insert(
@@ -391,6 +402,8 @@ impl Daemon {
                 ready: false,
                 queue: VecDeque::new(),
                 walls: HashMap::new(),
+                current_wall: None,
+                check: None,
                 approvals: HashMap::new(),
             },
         );
@@ -471,27 +484,41 @@ impl Daemon {
                     json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor }),
                 );
             }
-            Event::TurnEnded { outcome, text } => {
+            Event::TurnEnded {
+                outcome,
+                text,
+                usage,
+            } => {
+                let mut checking = false;
                 if let Some(w) = self.workers().get_mut(name) {
-                    w.info.current_task = None;
-                    w.info.state = "idle";
-                    w.approvals.clear();
+                    Usage::merge(&mut w.info.usage, usage.clone());
+                    checking = w.check.is_some();
+                    if current.is_none() {
+                        w.info.state = "idle";
+                        w.approvals.clear();
+                    }
                 }
-                if let Some(task) = current {
-                    let _ = self.store().set_task_state(
-                        task,
-                        outcome_state(outcome),
-                        Some(&text),
-                        OffsetDateTime::now_utc(),
-                    );
-                    self.event(
-                        Some(task),
-                        name,
-                        "turn_ended",
-                        json!({ "outcome": outcome, "text": text }),
-                    );
+                let Some(task) = current else {
+                    self.start_next(name);
+                    return;
+                };
+                // A turn the CLI ends on its own while the check runs changes nothing.
+                if checking {
+                    return;
                 }
-                self.start_next(name);
+                if let Some(u) = &usage
+                    && let Err(e) = self.store().set_task_usage(task, &json!(u))
+                {
+                    eprintln!("comosd: could not store the usage of {task}: {e}");
+                }
+                // A statement of its own, so the store is unlocked before the next step.
+                let row = self.store().task(task).ok().flatten();
+                match row.and_then(|t| t.check) {
+                    Some(command) if outcome == Outcome::Done => {
+                        self.start_check(name, task, command, text, usage)
+                    }
+                    _ => self.finish_task(name, task, outcome_state(outcome), text, usage),
+                }
             }
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
             Event::Exited { code, stderr } => {
@@ -501,6 +528,8 @@ impl Daemon {
                         w.ready = false;
                         w.approvals.clear();
                         w.walls.clear();
+                        // Stops a running check; its task fails below with the others.
+                        w.check = None;
                         w.info.queued = 0;
                         w.info
                             .current_task
@@ -571,6 +600,94 @@ impl Daemon {
         self.notify.notify_waiters();
     }
 
+    /// Run the task's done check. The worker takes no other task until it has ended.
+    fn start_check(
+        self: &Arc<Self>,
+        name: &str,
+        task: Uuid,
+        command: String,
+        text: String,
+        usage: Option<Usage>,
+    ) {
+        let (cancel, cancelled) = oneshot::channel();
+        let (cwd, limit) = {
+            let mut workers = self.workers();
+            let Some(w) = workers.get_mut(name) else {
+                return;
+            };
+            w.info.state = "checking";
+            w.approvals.clear();
+            w.check = Some(cancel);
+            let limit = w.current_wall.unwrap_or(CHECK_TIMEOUT_S);
+            (w.info.cwd.clone(), Duration::from_secs(limit))
+        };
+        let _ = self
+            .store()
+            .set_task_state(task, "checking", None, OffsetDateTime::now_utc());
+        self.event(Some(task), name, "checking", json!({ "command": command }));
+        let d = self.clone();
+        let worker = name.to_owned();
+        let log = self.home.join(format!("check-{task}.log"));
+        tokio::spawn(async move {
+            let report = tokio::select! {
+                report = check::run(&command, &cwd, limit, &log) => Some(report),
+                signal = cancelled => match signal {
+                    Ok(()) => None,
+                    // The worker exited, which has already failed the task.
+                    Err(_) => return,
+                },
+            };
+            let (state, result, data) = match report {
+                Some(r) => {
+                    let data = json!({ "passed": r.passed, "code": r.code, "output": r.output });
+                    if r.passed {
+                        ("done", text, data)
+                    } else {
+                        ("failed", format!("check failed: {}", r.output), data)
+                    }
+                }
+                None => (
+                    "cancelled",
+                    text,
+                    json!({ "passed": false, "code": null, "output": "cancelled" }),
+                ),
+            };
+            d.event(Some(task), &worker, "check", data);
+            d.finish_task(&worker, task, state, result, usage);
+        });
+    }
+
+    /// End the worker's current task and start its next one. Does nothing when the task is no
+    /// longer current, because the worker exited in the meantime.
+    fn finish_task(
+        self: &Arc<Self>,
+        name: &str,
+        task: Uuid,
+        state: &str,
+        text: String,
+        usage: Option<Usage>,
+    ) {
+        match self.workers().get_mut(name) {
+            Some(w) if w.info.current_task == Some(task) => {
+                w.info.current_task = None;
+                w.info.state = "idle";
+                w.approvals.clear();
+                w.check = None;
+            }
+            _ => return,
+        }
+        let _ = self
+            .store()
+            .set_task_state(task, state, Some(&text), OffsetDateTime::now_utc());
+        self.event(
+            Some(task),
+            name,
+            "turn_ended",
+            json!({ "outcome": state, "text": text, "usage": usage }),
+        );
+        self.start_next(name);
+    }
+
     /// Start the next queued task if the worker is ready and idle.
     fn start_next(self: &Arc<Self>, name: &str) {
         let (task, wall, commands) = {
@@ -587,7 +704,8 @@ impl Daemon {
             w.info.current_task = Some(task);
             w.info.state = "busy";
             w.info.queued = w.queue.len();
-            (task, w.walls.remove(&task), w.commands.clone())
+            w.current_wall = w.walls.remove(&task);
+            (task, w.current_wall, w.commands.clone())
         };
         let prompt = match self.store().task(task) {
             Ok(Some(t)) => t.prompt,
@@ -603,10 +721,11 @@ impl Daemon {
             let worker = name.to_owned();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(secs)).await;
+                // A check has its own time limit, so only the turn is cancelled here.
                 let running = d
                     .workers()
                     .get(&worker)
-                    .is_some_and(|w| w.info.current_task == Some(task));
+                    .is_some_and(|w| w.info.current_task == Some(task) && w.check.is_none());
                 if running {
                     d.event(
                         Some(task),
@@ -650,6 +769,8 @@ impl Daemon {
             approvals,
             state: "queued".into(),
             result: None,
+            usage: None,
+            check: p.check.clone(),
             created_at: now,
             updated_at: now,
         };
@@ -871,7 +992,19 @@ impl Daemon {
             );
             return Ok(json!({ "ok": true, "state": "cancelled" }));
         }
-        let _ = commands.send(Command::Cancel);
+        let check = self
+            .workers()
+            .get_mut(&task.worker)
+            .filter(|w| w.info.current_task == Some(task.id))
+            .and_then(|w| w.check.take());
+        match check {
+            Some(check) => {
+                let _ = check.send(());
+            }
+            None => {
+                let _ = commands.send(Command::Cancel);
+            }
+        }
         self.event(
             Some(task.id),
             &task.worker,

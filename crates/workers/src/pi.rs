@@ -8,7 +8,17 @@
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+
+/// Pi puts the usage of one model call on each assistant `message_end`.
+fn call_usage(u: &Value) -> Usage {
+    Usage {
+        input_tokens: count(u, "input"),
+        output_tokens: count(u, "output"),
+        cached_tokens: count(u, "cacheRead") + count(u, "cacheWrite"),
+        cost_usd: u.pointer("/cost/total").and_then(Value::as_f64),
+    }
+}
 
 pub struct Pi {
     model: Option<String>,
@@ -74,13 +84,16 @@ impl Protocol for Pi {
                     let e = str_at(&msg, "/error")
                         .unwrap_or("prompt rejected")
                         .to_owned();
-                    if let Some(next) = self.turn.end(Outcome::Failed, e, out) {
+                    if let Some(next) = self.turn.end(Outcome::Failed, e, None, out) {
                         self.prompt(next, out);
                     }
                 }
             }
             Some("message_end") if str_at(&msg, "/message/role") == Some("assistant") => {
                 let m = msg.get("message").cloned().unwrap_or(Value::Null);
+                if self.turn.busy {
+                    Usage::merge(&mut self.turn.usage, m.get("usage").map(call_usage));
+                }
                 if str_at(&m, "/stopReason") == Some("error") {
                     self.error = Some(str_at(&m, "/errorMessage").unwrap_or("error").to_owned());
                 }
@@ -110,7 +123,7 @@ impl Protocol for Pi {
                     (false, Some(e)) => (Outcome::Failed, e),
                     (false, None) => (Outcome::Done, std::mem::take(&mut self.turn.text)),
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, None, out) {
                     self.prompt(next, out);
                 }
             }
@@ -152,7 +165,7 @@ impl Protocol for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
     use comos_proto::AgentKind;
 
     #[test]
@@ -183,7 +196,7 @@ mod tests {
         let ends: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                Event::TurnEnded { outcome, text } => Some((*outcome, text.clone())),
+                Event::TurnEnded { outcome, text, .. } => Some((*outcome, text.clone())),
                 _ => None,
             })
             .collect();
@@ -215,7 +228,38 @@ mod tests {
         );
         assert!(events.contains(&Event::TurnEnded {
             outcome: Outcome::Failed,
-            text: "Refresh token expired".into()
+            text: "Refresh token expired".into(),
+            usage: None,
         }));
+    }
+
+    #[test]
+    fn usage_from_captured_message_end_lines_is_summed_per_turn() {
+        let mut p = Pi::new(&spec(AgentKind::Pi));
+        let lines = captured(include_str!("../tests/fixtures/pi-usage.jsonl"));
+        let settled = || Step::Line(json!({ "type": "agent_settled", "aborted": false }));
+        // The first turn made two model calls: the tool call, then the answer.
+        let got = usages(
+            &run(
+                &mut p,
+                vec![
+                    Step::Cmd(Command::Prompt("one".into())),
+                    Step::Line(lines[0].clone()),
+                    Step::Line(lines[1].clone()),
+                    settled(),
+                    Step::Cmd(Command::Prompt("two".into())),
+                    Step::Line(lines[2].clone()),
+                    settled(),
+                ],
+            )
+            .1,
+        );
+        assert_eq!(
+            got,
+            [
+                Some(usage(6, 53, 26_201, Some(0.0))),
+                Some(usage(4, 5, 13_147, Some(0.0))),
+            ]
+        );
     }
 }

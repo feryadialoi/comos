@@ -37,7 +37,14 @@ async fn next_end(
             .ok()??;
         log.push(format!("{ev:?}"));
         match ev {
-            Event::TurnEnded { outcome, text } => return Some((outcome, text)),
+            Event::TurnEnded {
+                outcome,
+                text,
+                usage,
+            } => {
+                eprintln!("captured real turn end: outcome={outcome:?} usage={usage:?}");
+                return Some((outcome, text));
+            }
             Event::ApprovalNeeded { request, .. } if approve => {
                 let _ = h.commands.send(Command::Answer {
                     request,

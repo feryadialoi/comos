@@ -102,6 +102,9 @@ enum Cmd {
         approvals: Option<String>,
         #[arg(long)]
         wall_s: Option<u64>,
+        /// Shell command to verify the task after a successful turn.
+        #[arg(long)]
+        check: Option<String>,
     },
     /// Workers and their state.
     Status {
@@ -303,8 +306,9 @@ async fn run(cmd: Cmd) -> ExitCode {
             prompt,
             approvals,
             wall_s,
+            check,
         } => {
-            let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "wall_s": wall_s });
+            let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "wall_s": wall_s, "check": check });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(
