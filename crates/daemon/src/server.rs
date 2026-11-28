@@ -23,6 +23,8 @@ mod mesh;
 mod nudge;
 mod policy;
 
+pub use policy::{Subject, subject};
+
 use crate::config::Config;
 use crate::paths::Paths;
 use crate::rpc::{Request, Response, RpcError};
@@ -325,6 +327,7 @@ impl Daemon {
             "nudge" => self.nudge(params(req.params)?).await,
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
+            "events" => self.events(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }

@@ -39,15 +39,64 @@ fn decide_with_home(
     hold: &[Regex],
     home: Option<&Path>,
 ) -> Decision {
-    // agy names a call after what it does ("File calc.py", "git status && ..."), so a tool
-    // the names below miss is classified by the fields of its detail.
-    if is_edit_tool(tool) || (!is_shell_tool(tool) && detail_has(detail, PATH_KEYS) && !detail_has(detail, COMMAND_KEYS)) {
+    if is_file_call(tool, detail) {
         return decide_edit(cwd, detail, home);
     }
-    if is_shell_tool(tool) || detail_has(detail, COMMAND_KEYS) {
+    if is_shell_call(tool, detail) {
         return decide_shell(cwd, detail, hold, home);
     }
     Decision::Ask(format!("tool {tool} is not covered by worktree policy"))
+}
+
+/// What a tool call acts on, for a human to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subject {
+    /// The command of a shell call.
+    Command(String),
+    /// The files of a file edit, or of another call that names paths.
+    Paths(Vec<String>),
+    /// Neither could be read from the detail.
+    Other,
+}
+
+/// Read the [`Subject`] of a tool call, classifying it as [`decide`] does. Unlike there, a
+/// command cut short is still returned, ending in `...`, as it is only shown.
+pub fn subject(tool: &str, detail: &str) -> Subject {
+    if is_file_call(tool, detail) {
+        let paths = extract_edit_paths(detail);
+        if !paths.is_empty() {
+            return Subject::Paths(paths);
+        }
+    } else if is_shell_call(tool, detail) {
+        if let Ok(command) = extract_command(detail) {
+            return Subject::Command(command);
+        }
+        if let Some(command) = COMMAND_KEYS
+            .iter()
+            .find_map(|k| cut_json_string_field(detail, k))
+        {
+            return Subject::Command(command);
+        }
+    }
+    Subject::Other
+}
+
+/// The string value of `"key"` in a JSON text that was cut off inside that value.
+fn cut_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = raw.find(&needle)? + needle.len();
+    let value = raw[start..].trim_start().strip_prefix(':')?.trim_start();
+    let mut cut = value.strip_prefix('"')?.strip_suffix("...")?;
+    // The cut may fall inside an escape (at most `\uXXXX`), so drop up to that much.
+    for _ in 0..6 {
+        if let Ok(s) = serde_json::from_str::<String>(&format!("\"{cut}\"")) {
+            return Some(format!("{s}..."));
+        }
+        let mut chars = cut.chars();
+        chars.next_back()?;
+        cut = chars.as_str();
+    }
+    None
 }
 
 /// Fields that hold the path of a file edit, across claude, codex, ACP agents and agy.
@@ -70,6 +119,20 @@ const COMMAND_KEYS: &[&str] = &["command", "CommandLine", "cmd"];
 fn detail_has(detail: &str, keys: &[&str]) -> bool {
     let d = detail.trim();
     d.starts_with('{') && keys.iter().any(|k| d.contains(&format!("\"{k}\"")))
+}
+
+// agy names a call after what it does ("File calc.py", "git status && ..."), so a tool the
+// names below miss is classified by the fields of its detail.
+fn is_file_call(tool: &str, detail: &str) -> bool {
+    is_edit_tool(tool)
+        || (!is_shell_tool(tool)
+            && detail_has(detail, PATH_KEYS)
+            && !detail_has(detail, COMMAND_KEYS))
+}
+
+/// Meant for a call [`is_file_call`] has turned down.
+fn is_shell_call(tool: &str, detail: &str) -> bool {
+    is_shell_tool(tool) || detail_has(detail, COMMAND_KEYS)
 }
 
 fn is_edit_tool(tool: &str) -> bool {
