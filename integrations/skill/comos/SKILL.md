@@ -72,6 +72,12 @@ A worker is a persistent agent you drive across several tasks.
 5. `comos_steer` to redirect a running task, `comos_cancel` to stop it (the worker stays up),
    `comos_kill` to stop the worker, `comos_status` to see all of them.
 
+- **Hand over** an unfinished task with `comos_handover` (`task`, `to` an agent kind or a worker
+  name, `kill_old`): the old worker is told to commit its work and write a handoff note, then the
+  new one gets the prompt, that note and the HEAD commit. It returns the new `worker` and `task`
+  at once; approve the old task's commit if asked. `comos_cancel` with `wrap_up` does the first
+  half only and keeps the note as the task's `handoff`.
+
 On a paired host that allows it, `comos_spawn` takes `host` and a `cwd` on that machine. Name its
 workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_steer`, `comos_approve`,
 `comos_cancel` and `comos_status`. `control_not_allowed` means that machine has not opted in:

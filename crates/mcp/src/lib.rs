@@ -247,7 +247,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         "comos_inbox" => state.call_as("inbox", json!({})).await.map(summarize),
         // Control plane (DESIGN.md 9.4): each maps to the daemon method of the same name.
         "comos_spawn" | "comos_dispatch" | "comos_steer" | "comos_approve" | "comos_cancel"
-        | "comos_kill" | "comos_status" | "comos_watch" => {
+        | "comos_kill" | "comos_status" | "comos_watch" | "comos_handover" => {
             let method = name.trim_start_matches("comos_");
             let mut p = if args.is_object() { args } else { json!({}) };
             if method == "watch" && p.get("timeout_s").is_none() {
@@ -430,7 +430,29 @@ fn tools() -> Value {
         {
             "name": "comos_cancel",
             "description": "Cancel a queued or running task. The worker stays up for the next task.",
-            "inputSchema": { "type": "object", "properties": { "task": { "type": "string" }, "host": task_host }, "required": ["task"] },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string" },
+                    "wrap_up": { "type": "boolean", "description": "On a running task, first have the worker commit its work in progress and write a handoff note (up to 120 s, then it is interrupted). The note is the task's `handoff`. Returns at once; the task's mail says when it has ended, and it may ask approval for the commit first." },
+                    "host": task_host,
+                },
+                "required": ["task"],
+            },
+        },
+        {
+            "name": "comos_handover",
+            "description": "Move an unfinished task to another worker: cancel it with wrap-up, then give the new worker the original prompt, the handoff note and the HEAD commit. Returns the new worker and task at once; the task starts when the old one has ended, so keep answering the old task's approvals.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "string" },
+                    "to": { "type": "string", "description": "An agent kind (claude, codex, agy, opencode, pi), which spawns a worker in the old worker's directory, or the name of an existing worker." },
+                    "kill_old": { "type": "boolean", "description": "Kill the old worker afterwards." },
+                    "host": task_host,
+                },
+                "required": ["task", "to"],
+            },
         },
         {
             "name": "comos_kill",
