@@ -309,6 +309,7 @@ impl Daemon {
             "log" => self.log(params(req.params)?),
             "nudge" => self.nudge(params(req.params)?).await,
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
+            "approvals" => self.approvals(),
             other => Err(RpcError::method_not_found(other)),
         }
     }

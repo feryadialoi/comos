@@ -22,6 +22,13 @@
 //! [mesh]                # DESIGN.md section 12.1
 //! listen = "0.0.0.0:7443"   # accept paired hosts here; no listener until a host is paired
 //! workdir = "/home/me/work" # cwd for a bare kind woken by a remote ask (default $COMOS_HOME/work)
+//!
+//! [notify]              # DESIGN.md section 9.6: reach the human
+//! # Run for each event of a `human` approvals task or a human-supervised (CLI) worker: a task
+//! # ends, needs approval, or such a worker exits. The event is one JSON object on stdin:
+//! # worker, task, kind (approval_needed, turn_ended, exited), text, and request_id or outcome
+//! # when there is one. Killed after 30 s.
+//! command = ["/home/me/bin/comos-notify"]
 //! ```
 
 use std::collections::HashMap;
@@ -77,9 +84,17 @@ pub struct MeshConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// Program and arguments; empty means no notification.
+    pub command: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub mesh: MeshConfig,
+    pub notify: NotifyConfig,
     pub wake: WakeConfig,
     pub limits: Limits,
     pub programs: HashMap<AgentKind, String>,

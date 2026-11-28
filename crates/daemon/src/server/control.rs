@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use comos_workers::{Command, Event, Mcp, Outcome, Spec};
 use serde::Serialize;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
@@ -20,8 +21,16 @@ pub(super) struct WorkerSlot {
     queue: VecDeque<Uuid>,
     /// Wall-clock budget per queued or running task.
     walls: HashMap<Uuid, u64>,
-    /// Public approval id -> (the driver's request id, task).
-    approvals: HashMap<String, (String, Uuid)>,
+    /// Public approval id -> the open request.
+    approvals: HashMap<String, Approval>,
+}
+
+struct Approval {
+    /// The driver's own request id.
+    request: String,
+    task: Uuid,
+    tool: String,
+    detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +52,9 @@ pub(super) struct WorkerInfo {
 
 /// The caller acting through the CLI, outside any agent session.
 pub(super) const HUMAN: &str = "human";
+
+/// Longest the `[notify]` command may run.
+const NOTIFY_WALL: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 pub(super) struct SpawnParams {
@@ -114,6 +126,52 @@ pub(super) struct KillParams {
     worker: String,
 }
 
+/// The body of the supervisor mail for a worker event (DESIGN.md section 9.6): one line of
+/// state, then the detail. `None` for an event the supervisor is not mailed about.
+fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Option<String> {
+    let field = |key: &str| data[key].as_str().unwrap_or("");
+    let subject = match task {
+        Some(id) => format!("task {id} on {worker}"),
+        None => format!("worker {worker}"),
+    };
+    let (state, detail) = match kind {
+        "turn_ended" => (field("outcome"), field("text").to_owned()),
+        "approval_needed" => {
+            let id = field("request_id");
+            let answer = if field("approvals") == HUMAN || field("supervisor") == HUMAN {
+                "Only the human can answer it, with `comos approve` on the CLI.".to_owned()
+            } else {
+                format!("Answer with comos_approve: request_id {id}, allow true or false.")
+            };
+            (
+                "needs approval",
+                format!(
+                    "tool: {}\ndetail: {}\nrequest_id: {id}\n{answer}",
+                    field("tool"),
+                    field("detail"),
+                ),
+            )
+        }
+        "exited" => (
+            "exited",
+            format!("exit code {}: {}", data["code"], field("stderr")),
+        ),
+        _ => return None,
+    };
+    Some(format!("{subject}: {state}\n{detail}"))
+}
+
+/// Replace the prompt in a `dispatched` event's data with its length, `prompt_chars`.
+fn shorten_prompt(event: &mut comos_store::TaskEvent) {
+    if event.kind != "dispatched" {
+        return;
+    }
+    let prompt = event.data.as_object_mut().and_then(|d| d.remove("prompt"));
+    if let Some(prompt) = prompt.as_ref().and_then(Value::as_str) {
+        event.data["prompt_chars"] = json!(prompt.chars().count());
+    }
+}
+
 fn outcome_state(o: Outcome) -> &'static str {
     match o {
         Outcome::Done => "done",
@@ -127,14 +185,101 @@ impl Daemon {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn event(&self, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
+    fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
         if let Err(e) = self
             .store()
             .add_event(task, worker, kind, &data, OffsetDateTime::now_utc())
         {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
+        self.report(task, worker, kind, &data);
         self.notify.notify_waiters();
+    }
+
+    /// Tell whoever must know about an event that needs the supervisor: an agent supervisor
+    /// gets a `tell` from the worker in its inbox, on thread = the task id; the human gets the
+    /// `[notify]` command, for a task with `human` approvals or a human supervisor. The caller
+    /// wakes the waiters.
+    fn report(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: &Value) {
+        let Some(text) = mail_text(task, worker, kind, data) else {
+            return;
+        };
+        // A task's mail goes to whoever dispatched it, the rest to the worker's supervisor.
+        let found = match task {
+            Some(id) => self
+                .store()
+                .task(id)
+                .ok()
+                .flatten()
+                .map(|t| (t.supervisor, t.approvals == HUMAN)),
+            None => self
+                .workers()
+                .get(worker)
+                .map(|w| (w.info.supervisor.clone(), false)),
+        };
+        let Some((supervisor, human_approvals)) = found else {
+            return;
+        };
+        if human_approvals || supervisor == HUMAN {
+            let mut event = json!({ "worker": worker, "task": task, "kind": kind, "text": text });
+            for key in ["request_id", "outcome"] {
+                if let Some(v) = data.get(key) {
+                    event[key] = v.clone();
+                }
+            }
+            self.notify_human(event);
+        }
+        let mut env = Envelope::new(
+            Address::Endpoint {
+                name: worker.to_owned(),
+                host: None,
+            },
+            Address::Endpoint {
+                name: supervisor.clone(),
+                host: None,
+            },
+            MessageKind::Tell,
+            text,
+        );
+        if let Some(id) = task {
+            env.thread = id;
+        }
+        self.mail_supervisor(&supervisor, env);
+    }
+
+    /// Run the `[notify]` command, if any, with `event` as JSON on its stdin. It runs on its
+    /// own task, so it never blocks the daemon; a failure is only logged.
+    fn notify_human(&self, event: Value) {
+        let Some((program, args)) = self.cfg.notify.command.split_first() else {
+            return;
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        let program = program.clone();
+        tokio::spawn(async move {
+            let run = async {
+                let mut child = command.spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    // A command may exit without reading it all; its exit status decides.
+                    let _ = stdin.write_all(event.to_string().as_bytes()).await;
+                }
+                child.wait().await
+            };
+            // Timing out drops `run`, which kills the child (kill_on_drop).
+            match tokio::time::timeout(NOTIFY_WALL, run).await {
+                Ok(Ok(status)) if status.success() => {}
+                Ok(Ok(status)) => eprintln!("comosd: notify command {program}: {status}"),
+                Ok(Err(e)) => eprintln!("comosd: notify command {program}: {e}"),
+                Err(_) => eprintln!(
+                    "comosd: notify command {program}: killed after {}s",
+                    NOTIFY_WALL.as_secs()
+                ),
+            }
+        });
     }
 
     /// The live local endpoint making the call, or `None` for the human at the CLI and for a
@@ -295,15 +440,23 @@ impl Daemon {
                 };
                 let public = Uuid::now_v7().to_string();
                 if let Some(w) = self.workers().get_mut(name) {
-                    w.approvals.insert(public.clone(), (request, task));
+                    w.approvals.insert(
+                        public.clone(),
+                        Approval {
+                            request,
+                            task,
+                            tool: tool.clone(),
+                            detail: detail.clone(),
+                        },
+                    );
                     w.info.state = "awaiting_approval";
                 }
-                let approvals = self
+                let (approvals, supervisor) = self
                     .store()
                     .task(task)
                     .ok()
                     .flatten()
-                    .map(|t| t.approvals)
+                    .map(|t| (t.approvals, t.supervisor))
                     .unwrap_or_default();
                 let _ = self.store().set_task_state(
                     task,
@@ -315,7 +468,7 @@ impl Daemon {
                     Some(task),
                     name,
                     "approval_needed",
-                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals }),
+                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor }),
                 );
             }
             Event::TurnEnded { outcome, text } => {
@@ -396,7 +549,6 @@ impl Daemon {
     /// Put `env` in the inbox of `supervisor`: stored here, or for `<endpoint>@<host>` sent
     /// over the mesh like any other tell. phase6/mail calls this for the `tell` a worker sends
     /// its supervisor on thread = task id. A human supervisor, local or remote, gets no mail.
-    #[allow(dead_code)] // until phase6/mail calls it
     pub(super) fn mail_supervisor(self: &Arc<Self>, supervisor: &str, mut env: Envelope) {
         let (name, host) = match supervisor.split_once('@') {
             Some((name, host)) => (name, Some(host)),
@@ -530,6 +682,35 @@ impl Daemon {
         to_value(list)
     }
 
+    /// Open approval requests across all workers, oldest first.
+    pub(super) fn approvals(&self) -> RpcResult {
+        let mut open: Vec<(String, String, Uuid, String, String)> = self
+            .workers()
+            .iter()
+            .flat_map(|(name, w)| {
+                w.approvals.iter().map(move |(id, a)| {
+                    (
+                        id.clone(),
+                        name.clone(),
+                        a.task,
+                        a.tool.clone(),
+                        a.detail.clone(),
+                    )
+                })
+            })
+            .collect();
+        open.sort(); // request ids are UUIDv7, so this is by age
+        let mut out = Vec::with_capacity(open.len());
+        for (request_id, worker, task, tool, detail) in open {
+            let approvals = self.task_row(task)?.approvals;
+            out.push(json!({
+                "request_id": request_id, "worker": worker, "task": task,
+                "tool": tool, "detail": detail, "approvals": approvals,
+            }));
+        }
+        Ok(Value::Array(out))
+    }
+
     pub(super) fn tasks(&self, p: TasksParams) -> RpcResult {
         to_value(
             self.store()
@@ -545,12 +726,20 @@ impl Daemon {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let task = self.task_row(p.task)?;
-            let events = self
+            let mut events = self
                 .store()
                 .events(p.task, p.since, 200)
                 .map_err(store_err)?;
             if !events.is_empty() || task.is_finished() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).unwrap_or(p.since);
+                // A supervisor polls this, so the prompt is not sent again and again.
+                if p.since != 0 {
+                    events.iter_mut().for_each(shorten_prompt);
+                }
+                let mut task = to_value(task)?;
+                if let Some(fields) = task.as_object_mut() {
+                    fields.remove("prompt");
+                }
                 return Ok(json!({ "task": task, "events": events, "cursor": cursor }));
             }
             tokio::select! {
@@ -574,7 +763,7 @@ impl Daemon {
         Ok(w.commands.clone())
     }
 
-    pub(super) fn steer(&self, p: SteerParams) -> RpcResult {
+    pub(super) fn steer(self: &Arc<Self>, p: SteerParams) -> RpcResult {
         self.actor(&p.caller)?;
         let task = self.task_row(p.task)?;
         if !matches!(task.state.as_str(), "running" | "awaiting_approval") {
@@ -600,14 +789,14 @@ impl Daemon {
         Ok(json!({ "ok": true, "how": how }))
     }
 
-    pub(super) fn approve(&self, p: ApproveParams) -> RpcResult {
+    pub(super) fn approve(self: &Arc<Self>, p: ApproveParams) -> RpcResult {
         self.actor(&p.caller)?;
         let found = self.workers().iter().find_map(|(name, w)| {
-            w.approvals.get(&p.request_id).map(|(req, task)| {
+            w.approvals.get(&p.request_id).map(|a| {
                 (
                     name.clone(),
-                    req.clone(),
-                    *task,
+                    a.request.clone(),
+                    a.task,
                     w.info.supervisor.clone(),
                     w.commands.clone(),
                 )
@@ -650,7 +839,7 @@ impl Daemon {
         Ok(json!({ "ok": true }))
     }
 
-    pub(super) fn cancel(&self, p: TaskParams) -> RpcResult {
+    pub(super) fn cancel(self: &Arc<Self>, p: TaskParams) -> RpcResult {
         self.actor(&p.caller)?;
         let task = self.task_row(p.task)?;
         let commands = self.controlled(&task.worker, &p.caller)?;
@@ -692,7 +881,7 @@ impl Daemon {
         Ok(json!({ "ok": true, "state": "cancelling" }))
     }
 
-    pub(super) fn kill_worker(&self, p: KillParams) -> RpcResult {
+    pub(super) fn kill_worker(self: &Arc<Self>, p: KillParams) -> RpcResult {
         self.actor(&p.caller)?;
         self.controlled(&p.worker, &p.caller)?;
         let kill = self
