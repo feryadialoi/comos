@@ -508,6 +508,9 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
 - The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
   go to `/dev/null` and the standard streams, and a held request's mail says why it was held.
+- `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
+  `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
+  `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
 
 ## 10. Loop and cost safety
 
