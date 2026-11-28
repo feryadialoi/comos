@@ -392,6 +392,48 @@ Rules:
 Whether the daemon should also pick the tier itself from the prompt (for example by asking Jev
 to classify it) is decision 6 below. v1 takes the tier from the caller.
 
+### 9.6 Phase 6: event-driven supervision
+
+Phase 3 left the supervisor polling: worker events went only to the event log, so it looped on
+`comos_watch`. Phase 6 makes supervision event-driven and closes the task fields 9.3 promised.
+
+**Supervisor mail.** When a task ends (`turn_ended`, any outcome), a worker asks for approval
+(`approval_needed`) or a worker exits, the daemon puts a `tell` in the supervisor's inbox, from
+the worker's name, on thread = the task id. So the phase 5 nudges wake an idle supervisor, and
+`comos_wait` with `thread` set to the task id blocks until that task needs the supervisor. The
+body is one line of state plus the detail (final text, the tool and `request_id`, or the exit
+reason). A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
+
+**Worktree per worker.** `comos_spawn` takes `worktree: true`. The daemon runs
+`git worktree add <repo>/.comos/worktrees/<worker> -b comos/<worker>` from the git repo that holds
+`cwd` and starts the worker there, so parallel workers never share a dirty tree. Per worker, not
+per task as 9.3 sketched: a worker is one long-lived process with one working directory, and its
+session context belongs to that tree. `comos_status` shows the path and branch. `comos_kill`
+leaves the worktree and branch in place so no work is lost; the supervisor merges or removes it.
+
+**Usage and done check.** Every `turn_ended` carries `usage` when the CLI reports it (input,
+output and cached tokens, cost in USD when given), stored on the task and summed per worker in
+`comos_status`. `comos_dispatch` takes `check`, a shell command run in the worker's directory
+after a turn that ends `done`; a non-zero exit makes the task `failed` with the command's output
+tail as the result, so done means the check passed, not only that the worker said so. The
+`turns` budget from 9.3 is dropped: a task is one turn (plus steers), and `wall_s` bounds it.
+
+**Workers survive a daemon restart.** Workers are rows in the store (kind, cwd, model, effort,
+supervisor, session, worktree). On start the daemon spawns each one again, resuming its session
+(claude `--resume`, codex `thread/resume`, ACP `session/load`, pi its session file), and the
+supervisor gets a `tell` that it came back. A task that was running is `failed` ("daemon
+restarted"); queued tasks run again. `comos_kill` removes the row.
+
+**Human approvals reach the human.** `[notify] command = ["..."]` in `config.toml` runs on every
+event for a `human` approval or a human-supervised task, with the event as JSON on stdin (a
+macOS notification, a Discord bridge such as AgentOS). `comos approvals` lists open requests.
+
+**Control across machines, opt-in per host.** A paired host may use the control plane only if
+`comos pair <label> ... --control` (or `comos pair --control <label>` later) marks it. Then
+`comos_spawn` takes `host`, and worker names `<worker>@<host>` work in every control tool; the
+calls travel over the mesh and supervisor mail comes back as ordinary tells. Without the flag
+the host is refused with `control_not_allowed`, as before.
+
 ## 10. Loop and cost safety
 
 Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
