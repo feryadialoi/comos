@@ -211,7 +211,7 @@ fn events_shows_and_follows_what_workers_do() {
     let readable = stdout_of(comos(&home).args(["events", "--worker", &worker]));
     assert!(!readable.contains('\x1b'), "no color in a pipe: {readable}");
 
-    // Each line is time, badge, worker, detail.
+    // Each line is time, badge, the agent kind's mark, worker, detail.
     let india = UtcOffset::from_hms(5, 30, 0).expect("offset");
     for (line, event) in readable.lines().zip(&only) {
         let at = OffsetDateTime::parse(event["at"].as_str().expect("at"), &Rfc3339)
@@ -225,6 +225,7 @@ fn events_shows_and_follows_what_workers_do() {
         .map(|line| {
             let (badge, rest) = line[10..].split_at(12);
             let rest = rest.trim_start();
+            let rest = rest.strip_prefix("✻ ").expect("claude's mark");
             let detail = rest.strip_prefix(&worker).expect("worker name");
             (badge.trim_end(), detail.trim_start())
         })
