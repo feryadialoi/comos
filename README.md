@@ -17,7 +17,7 @@ and supervise each other's work, in every direction, on one machine or across ma
 - **Mesh.** Daemons on two machines pair over QUIC with pinned certificates, so `pi@@vps` reaches
   a Pi on another machine.
 
-Status: phases 0 to 5 of [docs/DESIGN.md](docs/DESIGN.md) are built and checked against the real
+Status: phases 0 to 6 of [docs/DESIGN.md](docs/DESIGN.md) are built and checked against the real
 CLIs.
 
 ## Install

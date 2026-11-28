@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Phases 0 to 5 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, and live nudges through each agent's hooks.
+Status: draft, 2026-11-28. Phases 0 to 6 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, live nudges through each agent's hooks, and event-driven supervision (supervisor mail, worktrees, done checks, usage, restart survival, handover, an approval policy).
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -478,6 +478,16 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
 event travels over the mesh and that host runs its own `[notify]` command.
 
+### 9.8 Open drafts
+
+Found while building and checking phase 6, not built yet:
+
+- `comos events --follow`: one live feed across workers (approvals, automatic answers, task
+  ends, exits), so a human can watch a supervisor's work without a script of their own.
+- A daemon started by `comos mcp` stops after a while with no connections and no workers, so a
+  daemon left on a temporary `COMOS_HOME` (a test, a CLI run with an inherited home) ends.
+- Test daemons stop through a drop guard, so a panicking test cannot leave one running.
+
 ## 10. Loop and cost safety
 
 Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
@@ -559,6 +569,7 @@ clap, tracing, thiserror. quinn, rustls (ring) and rcgen for the mesh.
 | 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the comos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
 | 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply. Done 2026-11-27: `claude -p` (Haiku) on the Mac, using only the comos tools, asked `pi@@vps`; the VPS woke pi on its fast tier (`opencode-go/claude-haiku-5-5`) and the reply `391` came back from `pi.work.2@vps` on the same thread. The reverse also passed: claude on the VPS asked `claude@@mac`, which has no listener (NAT), over the connection the Mac dialed |
 | 5 | hooks for live nudges per agent | a live session answers an ask without the user typing. Done 2026-11-27: `claude -p` (Haiku), using only the comos tools, asked `claude@live`, an idle interactive Claude Code session started beside a live pi session in the same terminal; its `asyncRewake` hook woke it and the reply `210` came back from `claude.live.1` with no typing. Live pi and opencode sessions also answered asks while idle, and Codex and agy answered asks that arrived mid-turn through their Stop hooks |
+| 6 | event-driven supervision (9.6) and lifecycle, handover, approval policy (9.7) | a supervisor runs real workers using only phase 6 features. Done 2026-11-28 on the installed build: opencode and pi workers, each in its own git worktree, ran tasks with done checks under `policy: worktree`; every result reached the supervisor as mail on the task's thread (`comos_wait`, no `comos_watch` polling); pi's task was handed over to agy with a handoff note and agy's check passed; usage was recorded for opencode, pi and agy; after a daemon restart both workers resumed their sessions (opencode recalled its earlier change), the killed pi stayed down, no worker process was orphaned, and agy's shell call was answered by the policy (`approval_auto`). Built by ComOS workers (claude, codex, agy) supervised through ComOS |
 
 ## 15. Decisions
 
