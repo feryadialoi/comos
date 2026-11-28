@@ -161,6 +161,17 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
     Some(format!("{subject}: {state}\n{detail}"))
 }
 
+/// Replace the prompt in a `dispatched` event's data with its length, `prompt_chars`.
+fn shorten_prompt(event: &mut comos_store::TaskEvent) {
+    if event.kind != "dispatched" {
+        return;
+    }
+    let prompt = event.data.as_object_mut().and_then(|d| d.remove("prompt"));
+    if let Some(prompt) = prompt.as_ref().and_then(Value::as_str) {
+        event.data["prompt_chars"] = json!(prompt.chars().count());
+    }
+}
+
 fn outcome_state(o: Outcome) -> &'static str {
     match o {
         Outcome::Done => "done",
@@ -691,12 +702,20 @@ impl Daemon {
             tokio::pin!(notified);
             notified.as_mut().enable();
             let task = self.task_row(p.task)?;
-            let events = self
+            let mut events = self
                 .store()
                 .events(p.task, p.since, 200)
                 .map_err(store_err)?;
             if !events.is_empty() || task.is_finished() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).unwrap_or(p.since);
+                // A supervisor polls this, so the prompt is not sent again and again.
+                if p.since != 0 {
+                    events.iter_mut().for_each(shorten_prompt);
+                }
+                let mut task = to_value(task)?;
+                if let Some(fields) = task.as_object_mut() {
+                    fields.remove("prompt");
+                }
                 return Ok(json!({ "task": task, "events": events, "cursor": cursor }));
             }
             tokio::select! {
