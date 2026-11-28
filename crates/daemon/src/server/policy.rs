@@ -381,9 +381,10 @@ fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
         .collect()
 }
 
-/// The command with the words that are programs or patterns rather than paths taken out: a sed
-/// or awk script, a grep or rg pattern, a jq filter, perl, ruby, node or python code after
-/// `-e`/`-c`. `sed -n '/^## 9/,$p' x` names no file `/^## 9`.
+/// The command with the words that are patterns rather than paths taken out: a sed or awk
+/// script, a grep or rg pattern, a jq filter. `sed -n '/^## 9/,$p' x` names no file `/^## 9`.
+/// Interpreter code (`python -c`, `perl -e`) stays: it can open any path it names. So does a sed
+/// script with a `w` command, which writes the file it names.
 fn without_scripts(cmd: &str) -> String {
     let mut kept: Vec<String> = Vec::new();
     // The command word of the current simple command, and whether its script was taken.
@@ -411,7 +412,9 @@ fn without_scripts(cmd: &str) -> String {
         if drop_next {
             drop_next = false;
             script_taken = true;
-            continue;
+            if !writes_a_file(&prog, &w) {
+                continue;
+            }
         }
         if keep_next {
             keep_next = false;
@@ -421,8 +424,6 @@ fn without_scripts(cmd: &str) -> String {
         let script_flag = match prog.as_str() {
             "sed" | "gsed" => matches!(w.as_str(), "-e" | "--expression"),
             "grep" | "egrep" | "fgrep" | "rg" => matches!(w.as_str(), "-e" | "--regexp"),
-            "perl" | "ruby" | "node" => w == "-e",
-            "python" | "python3" => w == "-c",
             _ => false,
         };
         if script_flag {
@@ -448,11 +449,22 @@ fn without_scripts(cmd: &str) -> String {
         );
         if first_operand_is_script && !script_taken && !w.starts_with('-') {
             script_taken = true;
-            continue;
+            if !writes_a_file(&prog, &w) {
+                continue;
+            }
         }
         kept.push(w);
     }
     kept.join(" ")
+}
+
+/// Whether a sed script writes a file (`w file`, `s/a/b/w file`), whose path must be checked.
+fn writes_a_file(program: &str, script: &str) -> bool {
+    static SED_WRITE: OnceLock<Regex> = OnceLock::new();
+    matches!(program, "sed" | "gsed")
+        && SED_WRITE
+            .get_or_init(|| Regex::new(r"(^|[;{}\s/0-9$])[wW]\s+\S").expect("valid regex"))
+            .is_match(script)
 }
 
 enum Word {
@@ -689,7 +701,11 @@ mod tests {
         assert_allow(eval_bash("grep -rn \"/usr/local\" crates/ | head"));
         assert_allow(eval_bash("awk -F: '/^root/ {print $1}' notes.txt"));
         assert_allow(eval_bash("jq '.a | select(.b == \"/x\")' data.json"));
-        assert_allow(eval_bash("python3 -c 'print(\"/etc/hosts\")'"));
+        // Interpreter code can open what it names, so its paths still count.
+        assert_ask(eval_bash("python3 -c 'open(\"/etc/hosts\", \"w\")'"));
+        // So does a sed script that writes a file.
+        assert_ask(eval_bash("sed -n '/^x/w /etc/out' notes.txt"));
+        assert_ask(eval_bash("sed 's/a/b/w /tmp/changed' notes.txt"));
         // A real path in the same command is still seen.
         assert_ask(eval_bash("sed -n '/^x/p' /etc/passwd"));
         assert_ask(eval_bash("grep -e foo /Users/tester/Project/comos/src/lib.rs"));
