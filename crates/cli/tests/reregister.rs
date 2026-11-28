@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp, stop_daemon};
 use serde_json::{Value, json};
 
 fn live(home: &Path, name: &str) -> bool {
@@ -36,6 +36,7 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
 
     let mut a = Mcp::start(&home, "claude", "p", dir.path());
     let name = a.tool("comos_whoami", json!({}))["name"].clone();
@@ -43,6 +44,13 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     let first = daemon_pid(&home);
 
     stop_daemon(&home);
+    // The session started that daemon, so it must reap it: a zombie keeps the pid taken until
+    // the session ends, and a restart that waits for the pid to go would wait as long.
+    let end = Instant::now() + Duration::from_secs(10);
+    while Command::new("ps").args(["-p", &first]).output().expect("ps").status.success() {
+        assert!(Instant::now() < end, "daemon {first} still has a process entry (zombie?)");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // No tool call from here on: the session must come back by itself.
     let end = Instant::now() + Duration::from_secs(20);
     while !(daemon_pid(&home) != first && live(&home, "claude.p.1")) {
@@ -56,5 +64,5 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     while live(&home, "claude.p.1") && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(100));
     }
-    stop_daemon(&home);
+    // The mid-test stop was the restart; the guard stops the daemon this test started last.
 }

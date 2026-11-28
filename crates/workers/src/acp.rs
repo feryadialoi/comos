@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use comos_proto::AgentKind;
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -303,11 +303,9 @@ impl Protocol for Acp {
                     .or_else(|| str_at(&call, "/kind"))
                     .unwrap_or("tool")
                     .to_owned();
-                let detail = call
-                    .get("rawInput")
-                    .or_else(|| call.get("args"))
-                    .map(compact)
-                    .unwrap_or_default();
+                let asked = call.get("rawInput").or_else(|| call.get("args"));
+                let detail = asked.map(compact).unwrap_or_default();
+                let full = asked.map(text_of).unwrap_or_default();
                 let options = msg
                     .pointer("/params/options")
                     .and_then(Value::as_array)
@@ -319,6 +317,7 @@ impl Protocol for Acp {
                     request,
                     tool,
                     detail,
+                    full,
                 });
             }
             (Some(_), Some(id)) => {
@@ -463,6 +462,7 @@ mod tests {
             request: "acp-7".into(),
             tool: "run_command".into(),
             detail: r#"{"CommandLine":"touch x"}"#.into(),
+            full: r#"{"CommandLine":"touch x"}"#.into(),
         }));
         let ends: Vec<_> = events
             .iter()

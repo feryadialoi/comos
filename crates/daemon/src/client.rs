@@ -8,6 +8,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+use crate::config::{Config, DaemonConfig};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 
@@ -152,21 +153,32 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
         return Ok(());
     }
     paths.ensure_home()?;
+    let idle_exit_s = Config::load(&paths.config())
+        .map(|c| c.daemon.idle_exit_s)
+        .unwrap_or_else(|_| DaemonConfig::default().idle_exit_s);
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(paths.log())?;
     {
         use std::os::unix::process::CommandExt;
-        Command::new(exe)
-            .arg("daemon")
-            .env("COMOS_HOME", &paths.home)
+        let mut cmd = Command::new(exe);
+        cmd.arg("daemon");
+        if idle_exit_s > 0 {
+            cmd.arg("--idle-exit").arg(idle_exit_s.to_string());
+        }
+        cmd.env("COMOS_HOME", &paths.home)
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)
             // Own process group, so the agent's Ctrl-C does not take the daemon down with it.
-            .process_group(0)
-            .spawn()?;
+            .process_group(0);
+        let mut daemon = cmd.spawn()?;
+        // Reap it when it exits, or it stays a zombie for as long as this process runs, and
+        // anything waiting for its pid to go (a restart) waits until then.
+        std::thread::spawn(move || {
+            let _ = daemon.wait();
+        });
     }
     let mut last = None;
     for _ in 0..50 {

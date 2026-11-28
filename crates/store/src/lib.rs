@@ -114,6 +114,19 @@ pub struct TaskEvent {
     pub at: OffsetDateTime,
 }
 
+fn event_from_row(r: &Row<'_>) -> rusqlite::Result<TaskEvent> {
+    let task: Option<String> = r.get(1)?;
+    let data: String = r.get(4)?;
+    Ok(TaskEvent {
+        seq: r.get(0)?,
+        task: task.and_then(|t| t.parse().ok()),
+        worker: r.get(2)?,
+        kind: r.get(3)?,
+        data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+        at: parse_ts(&r.get::<_, String>(5)?)?,
+    })
+}
+
 fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     let id: String = row.get("id")?;
     Ok(Task {
@@ -626,19 +639,38 @@ impl Store {
              WHERE task = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
         let rows = stmt
-            .query_map(params![task.to_string(), since, limit], |r| {
-                let task: Option<String> = r.get(1)?;
-                let data: String = r.get(4)?;
-                Ok(TaskEvent {
-                    seq: r.get(0)?,
-                    task: task.and_then(|t| t.parse().ok()),
-                    worker: r.get(2)?,
-                    kind: r.get(3)?,
-                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
-                    at: parse_ts(&r.get::<_, String>(5)?)?,
-                })
-            })?
+            .query_map(params![task.to_string(), since, limit], event_from_row)?
             .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Events of all workers and tasks whose kind is in `kinds` (and of `worker` only, if
+    /// given), oldest first: the first `limit` after cursor `since`, or with no cursor the
+    /// latest `limit`.
+    pub fn all_events(
+        &self,
+        since: Option<i64>,
+        worker: Option<&str>,
+        kinds: &[String],
+        limit: u32,
+    ) -> Result<Vec<TaskEvent>> {
+        let order = if since.is_some() { "ASC" } else { "DESC" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT seq, task, worker, kind, data, at FROM events
+             WHERE seq > ?1 AND (?2 IS NULL OR worker = ?2)
+               AND kind IN (SELECT value FROM json_each(?3))
+             ORDER BY seq {order} LIMIT ?4"
+        ))?;
+        let kinds = serde_json::Value::from(kinds.to_vec()).to_string();
+        let mut rows: Vec<TaskEvent> = stmt
+            .query_map(
+                params![since.unwrap_or(0), worker, kinds, limit],
+                event_from_row,
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        if since.is_none() {
+            rows.reverse();
+        }
         Ok(rows)
     }
 
@@ -1221,6 +1253,19 @@ mod tests {
         let after = s.events(t.id, a, 10).expect("events");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].kind, "turn_ended");
+
+        s.add_event(None, "pi.x.w2", "ready", &serde_json::json!({}), now())
+            .expect("ev");
+        let kinds = ["tool".to_owned(), "ready".to_owned()];
+        let seqs = |since, worker, limit| -> Vec<i64> {
+            let found = s.all_events(since, worker, &kinds, limit).expect("events");
+            found.iter().map(|e| e.seq - a).collect()
+        };
+        // No cursor: the latest ones, still oldest first. With one: the next ones.
+        assert_eq!(seqs(None, None, 2), [2, 3]);
+        assert_eq!(seqs(Some(0), None, 2), [0, 2]);
+        assert_eq!(seqs(Some(a), None, 10), [2, 3]);
+        assert_eq!(seqs(None, Some("pi.x.w1"), 10), [0, 2]);
     }
 
     #[test]

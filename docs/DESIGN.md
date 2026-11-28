@@ -478,15 +478,16 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
 event travels over the mesh and that host runs its own `[notify]` command.
 
-### 9.8 Open drafts
+### 9.8 Found while checking phase 6 (built 2026-11-28)
 
-Found while building and checking phase 6, not built yet:
-
-- `comos events --follow`: one live feed across workers (approvals, automatic answers, task
-  ends, exits), so a human can watch a supervisor's work without a script of their own.
-- A daemon started by `comos mcp` stops after a while with no connections and no workers, so a
-  daemon left on a temporary `COMOS_HOME` (a test, a CLI run with an inherited home) ends.
-- Test daemons stop through a drop guard, so a panicking test cannot leave one running.
+- `comos events [--follow] [--worker W] [--json]`: one feed of every worker's events (approvals
+  asked, answered and automatic, task ends, checks, exits), readable and cut to the terminal.
+- A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
+  never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
+  by a service has no flag and never exits by itself.
+- Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
+- The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
+  go to `/dev/null` and the standard streams, and a held request's mail says why it was held.
 
 ## 10. Loop and cost safety
 

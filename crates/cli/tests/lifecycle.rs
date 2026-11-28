@@ -4,22 +4,14 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use comos_daemon::{Client, Paths};
 use serde_json::json;
 
-struct DaemonGuard(PathBuf);
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock")) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
-        }
-    }
-}
+use common::DaemonGuard;
 
 fn write_script(path: &Path, body: &str) {
     std::fs::write(path, body).expect("write script");
@@ -51,7 +43,7 @@ fn kill_reaches_worker_process_group() {
     let cwd = dir.path().join("proj");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::create_dir_all(&cwd).expect("create cwd");
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(&home);
 
     let pidfile = dir.path().join("sleep.pid");
     let script = dir.path().join("worker.sh");
@@ -109,8 +101,6 @@ fn kill_reaches_worker_process_group() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-
-    stop_and_wait(&home, &rt, &client);
 }
 
 #[test]
@@ -120,7 +110,7 @@ fn crashed_worker_is_not_restored_after_restart() {
     let cwd = dir.path().join("proj");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::create_dir_all(&cwd).expect("create cwd");
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(&home);
 
     let starts = dir.path().join("starts.log");
     let script = dir.path().join("crash.sh");
@@ -215,5 +205,5 @@ fn crashed_worker_is_not_restored_after_restart() {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
-    stop_and_wait(&home, &rt, &client);
+    // The earlier stops were the restarts; the guard stops the daemon this test started last.
 }

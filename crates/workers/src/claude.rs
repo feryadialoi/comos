@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
 
 pub struct Claude {
     model: Option<String>,
@@ -190,6 +190,7 @@ impl Protocol for Claude {
                         request: id.clone(),
                         tool: str_at(&req, "/tool_name").unwrap_or("tool").to_owned(),
                         detail: approval_detail(&input),
+                        full: text_of(&input),
                     });
                     self.perms.insert(id, input);
                 } else {
@@ -299,6 +300,36 @@ mod tests {
             "{a:?}"
         );
         assert!(a.windows(2).any(|w| w == ["--model", "m1"]));
+    }
+
+    /// The policy needs all of a long request; only the display copy is cut.
+    #[test]
+    fn a_long_request_is_cut_for_display_but_kept_whole() {
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let script = format!("cat > notes.txt <<'EOF'\n{}\nEOF", "x".repeat(3000));
+        let (_, events) = run(
+            &mut p,
+            vec![
+                Step::Cmd(Command::Prompt("write".into())),
+                Step::Line(
+                    json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+                ),
+                Step::Line(
+                    json!({ "type": "control_request", "request_id": "r1", "request": { "subtype": "can_use_tool",
+                "tool_name": "Bash", "input": { "command": script }, "tool_use_id": "t1" } }),
+                ),
+            ],
+        );
+        let (detail, full) = events
+            .iter()
+            .find_map(|e| match e {
+                Event::ApprovalNeeded { detail, full, .. } => Some((detail, full)),
+                _ => None,
+            })
+            .expect("approval");
+        assert!(detail.chars().count() < 400, "{}", detail.len());
+        let v: Value = serde_json::from_str(full).expect("whole json");
+        assert_eq!(v["command"], json!(script));
     }
 
     #[test]

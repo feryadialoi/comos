@@ -1,0 +1,381 @@
+//! `comos events`: one live feed of what the workers do, one line per event (DESIGN.md 9.8).
+
+use std::io::{ErrorKind, IsTerminal, Write};
+use std::path::Path;
+use std::process::ExitCode;
+
+use comos_daemon::{Client, Subject, subject};
+use serde_json::{Value, json};
+use time::format_description::well_known::Rfc3339;
+use time::{OffsetDateTime, UtcOffset};
+use unicode_width::UnicodeWidthChar;
+
+/// The event kinds the feed shows; the rest (tool calls, notes) belong to `comos watch`.
+const KINDS: [&str; 8] = [
+    "approval_needed",
+    "approval_auto",
+    "approval_answered",
+    "turn_ended",
+    "check",
+    "exited",
+    "spawned",
+    "cancel_requested",
+];
+
+/// The longest badge, `check failed`.
+const BADGE_WIDTH: usize = 12;
+
+#[derive(Debug, Clone, Copy)]
+enum Color {
+    Plain,
+    Green,
+    Amber,
+    Red,
+    Dim,
+}
+
+impl Color {
+    fn paint(self, text: &str, on: bool) -> String {
+        let code = match self {
+            Color::Plain => return text.to_owned(),
+            Color::Green => "32",
+            Color::Amber => "33",
+            Color::Red => "31",
+            Color::Dim => "2",
+        };
+        if on && !text.is_empty() {
+            format!("\x1b[{code}m{text}\x1b[0m")
+        } else {
+            text.to_owned()
+        }
+    }
+}
+
+struct Style {
+    color: bool,
+    /// Columns to cut each line to; `None` leaves lines whole.
+    width: Option<usize>,
+}
+
+impl Style {
+    /// A terminal gets color and its own width. Anything else gets no color, and is cut only
+    /// when `COLUMNS` asks for it.
+    fn detect() -> Style {
+        let terminal = std::io::stdout().is_terminal();
+        let width = if terminal {
+            terminal_size::terminal_size().map(|(w, _)| usize::from(w.0))
+        } else {
+            std::env::var("COLUMNS").ok().and_then(|c| c.parse().ok())
+        };
+        Style {
+            color: terminal,
+            width: width.filter(|w| *w > 0),
+        }
+    }
+}
+
+/// Print the recent events, and with `follow` every new one until interrupted.
+pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool) -> ExitCode {
+    let mut since: Option<i64> = None;
+    loop {
+        let timeout_s = if since.is_some() { 50 } else { 0 };
+        let params =
+            json!({ "since": since, "worker": worker, "kinds": KINDS, "timeout_s": timeout_s });
+        let answer = match client.call("events", params).await {
+            Ok(a) => a,
+            Err(e) => return crate::fail(e),
+        };
+        // Read each time: the terminal may have been resized.
+        let style = Style::detect();
+        let mut out = std::io::stdout().lock();
+        for event in answer["events"].as_array().into_iter().flatten() {
+            let line = if raw {
+                event.to_string()
+            } else {
+                render(event, &local_time(event), &style)
+            };
+            match writeln!(out, "{line}") {
+                Ok(()) => {}
+                // The reader has seen enough, as with `| head`.
+                Err(e) if e.kind() == ErrorKind::BrokenPipe => return ExitCode::SUCCESS,
+                Err(e) => return crate::fail(e),
+            }
+        }
+        if !follow {
+            return ExitCode::SUCCESS;
+        }
+        since = answer["cursor"].as_i64().or(since);
+    }
+}
+
+/// When the event happened, as local `HH:MM:SS`; marked `Z` if the offset cannot be read.
+fn local_time(event: &Value) -> String {
+    let Some(at) = event["at"]
+        .as_str()
+        .and_then(|a| OffsetDateTime::parse(a, &Rfc3339).ok())
+    else {
+        return "--:--:--".into();
+    };
+    let (at, zone) = match UtcOffset::local_offset_at(at) {
+        Ok(offset) => (at.to_offset(offset), ""),
+        Err(_) => (at.to_offset(UtcOffset::UTC), "Z"),
+    };
+    format!(
+        "{:02}:{:02}:{:02}{zone}",
+        at.hour(),
+        at.minute(),
+        at.second()
+    )
+}
+
+fn render(event: &Value, time: &str, style: &Style) -> String {
+    let kind = event["kind"].as_str().unwrap_or("");
+    let (badge, color, detail) = describe(kind, &event["data"]);
+    let worker = event["worker"].as_str().unwrap_or("");
+    let mut left = style.width.unwrap_or(usize::MAX);
+    // The cut is made on the plain text, piece by piece, so no color code is ever split.
+    let mut line = String::new();
+    for (text, color) in [
+        (time.to_owned(), Color::Dim),
+        (format!("  {badge:<BADGE_WIDTH$}"), color),
+        (format!("  {}", one_line(worker)), Color::Plain),
+        (format!("  {}", one_line(&detail)), Color::Plain),
+    ] {
+        let (text, used, whole) = fit(&text, left);
+        line.push_str(&color.paint(&text, style.color));
+        if !whole {
+            break;
+        }
+        left -= used;
+    }
+    line.trim_end().to_owned()
+}
+
+/// `text` cut to `columns`, ending in `…` when something was left out: the text, the columns
+/// it takes, and whether it is whole.
+fn fit(text: &str, columns: usize) -> (String, usize, bool) {
+    let width = |c: char| c.width().unwrap_or(0);
+    let full: usize = text.chars().map(width).sum();
+    if full <= columns {
+        return (text.to_owned(), full, true);
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    if columns > 0 {
+        for c in text.chars() {
+            if used + width(c) > columns - 1 {
+                break;
+            }
+            used += width(c);
+            out.push(c);
+        }
+        out.push('…');
+        used += 1;
+    }
+    (out, used, false)
+}
+
+/// Text from a worker on one line, without the control characters that could drive the
+/// terminal. Only line breaks and tabs become spaces, so a command keeps its spacing.
+fn one_line(text: &str) -> String {
+    text.trim()
+        .chars()
+        .filter_map(|c| match c {
+            '\n' | '\t' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+/// The badge, its color and the detail of an event.
+fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
+    let field = |key: &str| data[key].as_str().unwrap_or("");
+    match kind {
+        "approval_needed" => ("ask", Color::Amber, call_text(data)),
+        "approval_auto" => ("auto", Color::Green, call_text(data)),
+        "approval_answered" => {
+            let (badge, color) = if data["allow"] == json!(true) {
+                ("allow", Color::Green)
+            } else {
+                ("deny", Color::Amber)
+            };
+            let note = match field("note") {
+                "" => String::new(),
+                note => format!(": {note}"),
+            };
+            let detail = format!("{} (by {}{note})", call_text(data), field("by"));
+            (badge, color, detail)
+        }
+        "turn_ended" => {
+            let (badge, color) = match field("outcome") {
+                "done" => ("done", Color::Green),
+                "cancelled" => ("cancelled", Color::Amber),
+                _ => ("failed", Color::Red),
+            };
+            let first = field("text").trim().lines().next().unwrap_or("");
+            (badge, color, first.to_owned())
+        }
+        "check" => {
+            let (badge, color) = if data["passed"] == json!(true) {
+                ("check ok", Color::Green)
+            } else {
+                ("check failed", Color::Red)
+            };
+            // A command's last line is the one that says how it went.
+            let last = field("output").trim().lines().last().unwrap_or("");
+            (badge, color, last.to_owned())
+        }
+        "exited" => {
+            let code = match data["code"].as_i64() {
+                Some(code) => format!("code {code}"),
+                None => "no exit code".into(),
+            };
+            let detail = match field("stderr").trim().lines().last() {
+                Some(last) => format!("{code}: {last}"),
+                None => code,
+            };
+            ("exited", Color::Red, detail)
+        }
+        "spawned" => {
+            let model = match field("model") {
+                "" => String::new(),
+                model => format!("{model} "),
+            };
+            let detail = format!("{model}in {}", field("cwd"));
+            ("spawned", Color::Plain, detail)
+        }
+        "cancel_requested" => {
+            let wrap_up = if data["wrap_up"] == json!(true) {
+                ", wrap up first"
+            } else {
+                ""
+            };
+            let detail = format!("by {}{wrap_up}", field("by"));
+            ("cancel", Color::Amber, detail)
+        }
+        _ => ("event", Color::Plain, kind.to_owned()),
+    }
+}
+
+/// A tool call as a person would say it: the command, the files, or the tool and its detail.
+fn call_text(data: &Value) -> String {
+    let tool = data["tool"].as_str().unwrap_or("");
+    let detail = data["detail"].as_str().unwrap_or("");
+    match subject(tool, detail) {
+        Subject::Command(command) => command,
+        Subject::Paths(paths) => {
+            let cwd = data["cwd"].as_str();
+            let shown: Vec<&str> = paths.iter().map(|p| relative(p, cwd)).collect();
+            shown.join(", ")
+        }
+        Subject::Other => format!("{tool} {detail}"),
+    }
+}
+
+/// `path` relative to the worker's `cwd`, or as it is when it is not inside.
+fn relative<'a>(path: &'a str, cwd: Option<&str>) -> &'a str {
+    let Some(cwd) = cwd else {
+        return path;
+    };
+    // A CLI may report the resolved form of a cwd behind a symlink (macOS `/tmp`).
+    let resolved = std::fs::canonicalize(cwd).ok();
+    [Some(Path::new(cwd)), resolved.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|base| Path::new(path).strip_prefix(base).ok())
+        .and_then(Path::to_str)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(kind: &str, data: Value) -> Value {
+        json!({ "kind": kind, "worker": "pi.proj.w1", "data": data })
+    }
+
+    #[test]
+    fn color_marks_time_and_badge_only() {
+        let style = Style {
+            color: true,
+            width: None,
+        };
+        let line = render(
+            &event(
+                "turn_ended",
+                json!({ "outcome": "done", "text": "ok\nmore" }),
+            ),
+            "10:11:12",
+            &style,
+        );
+        assert_eq!(
+            line,
+            "\x1b[2m10:11:12\x1b[0m\x1b[32m  done        \x1b[0m  pi.proj.w1  ok"
+        );
+    }
+
+    #[test]
+    fn each_badge_has_its_color() {
+        let color = |kind: &str, data: Value| {
+            let (badge, color, _) = describe(kind, &data);
+            (badge, color.paint("x", true))
+        };
+        let green = "\x1b[32mx\x1b[0m".to_owned();
+        let amber = "\x1b[33mx\x1b[0m".to_owned();
+        let red = "\x1b[31mx\x1b[0m".to_owned();
+        assert_eq!(color("approval_auto", json!({})), ("auto", green.clone()));
+        assert_eq!(
+            color("approval_answered", json!({ "allow": true })),
+            ("allow", green.clone())
+        );
+        assert_eq!(
+            color("approval_answered", json!({ "allow": false })),
+            ("deny", amber.clone())
+        );
+        assert_eq!(color("approval_needed", json!({})), ("ask", amber.clone()));
+        assert_eq!(
+            color("turn_ended", json!({ "outcome": "failed" })),
+            ("failed", red.clone())
+        );
+        assert_eq!(
+            color("check", json!({ "passed": false })),
+            ("check failed", red.clone())
+        );
+        assert_eq!(
+            color("check", json!({ "passed": true })),
+            ("check ok", green)
+        );
+        assert_eq!(color("exited", json!({})), ("exited", red));
+    }
+
+    #[test]
+    fn a_colored_line_is_cut_by_its_visible_columns() {
+        let style = Style {
+            color: true,
+            width: Some(12),
+        };
+        let line = render(&event("exited", json!({})), "10:11:12", &style);
+        assert_eq!(line, "\x1b[2m10:11:12\x1b[0m\x1b[31m  e…\x1b[0m");
+    }
+
+    #[test]
+    fn wide_characters_take_two_columns() {
+        assert_eq!(fit("休息好休息好", 7), ("休息好…".into(), 7, false));
+        assert_eq!(fit("休息好", 6), ("休息好".into(), 6, true));
+    }
+
+    #[test]
+    fn a_command_cut_short_is_still_shown_as_text() {
+        let detail = format!(r#"{{"command":"echo \"{}\..."#, "a".repeat(300));
+        let shown = call_text(&json!({ "tool": "Bash", "detail": detail }));
+        assert_eq!(shown, format!("echo \"{}...", "a".repeat(300)));
+    }
+
+    #[test]
+    fn worker_text_cannot_drive_the_terminal() {
+        assert_eq!(one_line("a\x1b[2J\r\n\tb"), "a[2J  b");
+    }
+}

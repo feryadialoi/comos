@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -22,6 +23,8 @@ mod control;
 mod mesh;
 mod nudge;
 mod policy;
+
+pub use policy::{Subject, subject};
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -62,6 +65,38 @@ struct Daemon {
     nudges: nudge::NudgeState,
     /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
     policy_hold: Vec<regex::Regex>,
+    /// Open client connections on the unix socket.
+    connections: AtomicUsize,
+    /// Incremented whenever new activity starts so short bursts still reset the idle timer.
+    activity_seq: AtomicU64,
+    /// Wakes the accept loop when idle state may have changed.
+    idle_notify: Notify,
+}
+
+struct ConnectionGuard(Arc<Daemon>);
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::SeqCst);
+        self.0.activity_ended();
+    }
+}
+
+struct WakeGuard {
+    daemon: Arc<Daemon>,
+    ask_id: Uuid,
+}
+
+impl Drop for WakeGuard {
+    fn drop(&mut self) {
+        self.daemon
+            .waking
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.ask_id);
+        self.daemon.notify.notify_waiters();
+        self.daemon.activity_ended();
+    }
 }
 
 /// What a wake needs, decided while the store lock is held.
@@ -76,7 +111,9 @@ struct WakeJob {
 type RpcResult = Result<Value, RpcError>;
 
 /// Run comosd until the process ends. Holds an exclusive lock so only one daemon serves a home.
-pub async fn serve(paths: Paths) -> Result<(), ServeError> {
+/// When `idle_exit` is `Some` and non-zero, exits cleanly after that duration with no client
+/// connections, no live workers, and no running wakes.
+pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
     paths.ensure_home()?;
     let lock = File::options()
         .create(true)
@@ -142,23 +179,69 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         mesh,
         nudges: nudge::NudgeState::default(),
         policy_hold,
+        connections: AtomicUsize::new(0),
+        activity_seq: AtomicU64::new(0),
+        idle_notify: Notify::new(),
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
     daemon.restore_queued(queued_tasks);
 
+    let idle_exit = idle_exit.filter(|d| !d.is_zero());
+    let mut idle_deadline: Option<Instant> = None;
+    let mut last_seq = daemon.activity_seq.load(Ordering::SeqCst);
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
+        // Register before checking `is_idle` so an end-of-activity transition is not missed.
+        let idle_changed = daemon.idle_notify.notified();
+        tokio::pin!(idle_changed);
+        idle_changed.as_mut().enable();
+
+        let seq = daemon.activity_seq.load(Ordering::SeqCst);
+        if seq != last_seq {
+            idle_deadline = None;
+            last_seq = seq;
+        }
+        if let Some(period) = idle_exit {
+            if daemon.is_idle() {
+                idle_deadline.get_or_insert_with(|| Instant::now() + period);
+            } else {
+                idle_deadline = None;
+            }
+        }
+
+        let idle_sleep = async {
+            match idle_deadline {
+                Some(deadline) => tokio::time::sleep_until(deadline).await,
+                None => std::future::pending().await,
+            }
+        };
+
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
+                idle_deadline = None;
+                daemon.connections.fetch_add(1, Ordering::SeqCst);
+                last_seq = daemon.activity_seq.fetch_add(1, Ordering::SeqCst) + 1;
                 let d = daemon.clone();
+                let guard = ConnectionGuard(d.clone());
                 tokio::spawn(async move {
+                    let _guard = guard;
                     if let Err(e) = d.connection(stream).await {
                         eprintln!("comosd: connection error: {e}");
                     }
                 });
+            }
+            _ = &mut idle_changed, if idle_exit.is_some() => {}
+            _ = idle_sleep, if idle_deadline.is_some() => {
+                if daemon.is_idle() && daemon.activity_seq.load(Ordering::SeqCst) == last_seq {
+                    if let Some(period) = idle_exit {
+                        eprintln!("comosd: idle for {}s, stopping", period.as_secs());
+                    }
+                    break;
+                }
+                idle_deadline = None;
             }
             _ = term.recv() => break,
             _ = tokio::signal::ctrl_c() => break,
@@ -243,6 +326,33 @@ fn store_err(e: comos_store::StoreError) -> RpcError {
 }
 
 impl Daemon {
+    /// Whether the daemon has no client connections, no live workers, and no running wakes.
+    fn is_idle(&self) -> bool {
+        if self.connections.load(Ordering::SeqCst) > 0 {
+            return false;
+        }
+        if !self
+            .waking
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+        {
+            return false;
+        }
+        !self.has_live_workers()
+    }
+
+    /// Record new activity (connection, worker, or wake), resetting any running idle timer.
+    pub(super) fn note_activity(&self) {
+        self.activity_seq.fetch_add(1, Ordering::SeqCst);
+        self.idle_notify.notify_one();
+    }
+
+    /// Wake the accept loop after activity ends so the idle timer can start.
+    pub(super) fn activity_ended(&self) {
+        self.idle_notify.notify_one();
+    }
+
     /// Where a bare kind woken by a remote ask runs.
     fn mesh_workdir(&self) -> std::io::Result<PathBuf> {
         let dir = self
@@ -325,6 +435,7 @@ impl Daemon {
             "nudge" => self.nudge(params(req.params)?).await,
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
+            "events" => self.events(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }
@@ -493,9 +604,17 @@ impl Daemon {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(env.id);
+            self.note_activity();
             let d = self.clone();
             let ask = env.clone();
-            tokio::spawn(async move { d.run_wake(job, ask).await });
+            let guard = WakeGuard {
+                daemon: d.clone(),
+                ask_id: ask.id,
+            };
+            tokio::spawn(async move {
+                let _guard = guard;
+                d.run_wake(job, ask).await;
+            });
         }
         self.notify.notify_waiters();
         Ok((to_endpoint, woken))
@@ -656,11 +775,6 @@ impl Daemon {
                 }
             }
         }
-        self.waking
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(&ask.id);
-        self.notify.notify_waiters();
     }
 
     async fn wake_turn(&self, job: &WakeJob, ask: &Envelope) -> Result<adapters::Outcome, String> {

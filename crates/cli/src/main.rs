@@ -1,5 +1,6 @@
 //! The `comos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod events;
 mod hook;
 
 use std::process::ExitCode;
@@ -23,7 +24,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run comosd in the foreground. `comos mcp` starts it on demand.
-    Daemon,
+    Daemon {
+        /// Exit cleanly after this many seconds with no connections, live workers, or running
+        /// wakes (0 disables). Omit when running by hand or under a service manager.
+        #[arg(long, value_name = "SECONDS")]
+        idle_exit: Option<u64>,
+    },
     /// Stdio MCP server for one agent session. Register it in each agent's MCP config.
     Mcp {
         /// Which agent runs this server.
@@ -132,6 +138,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What the workers did, across all tasks: approvals, task ends, checks and exits.
+    Events {
+        /// Keep printing new events as they come.
+        #[arg(long)]
+        follow: bool,
+        /// Only this worker's events.
+        #[arg(long)]
+        worker: Option<String>,
+        /// Print each event as one line of JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Follow a task's events until it finishes.
     Watch {
         task: String,
@@ -199,10 +217,20 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
-        cmd => match tokio::runtime::Runtime::new() {
+        cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd)),
             Err(e) => fail(e),
         },
+    }
+}
+
+fn runtime(cmd: &Cmd) -> std::io::Result<tokio::runtime::Runtime> {
+    match cmd {
+        // The local time offset can only be read safely while the process has one thread.
+        Cmd::Events { .. } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        _ => tokio::runtime::Runtime::new(),
     }
 }
 
@@ -217,10 +245,13 @@ async fn run(cmd: Cmd) -> ExitCode {
         Err(e) => return fail(e),
     };
     match cmd {
-        Cmd::Daemon => match comos_daemon::serve(paths).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(e),
-        },
+        Cmd::Daemon { idle_exit } => {
+            let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
+            match comos_daemon::serve(paths, idle_exit).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            }
+        }
         Cmd::Mcp { kind, project } => {
             let cwd = std::env::current_dir().ok();
             let project = project
@@ -345,6 +376,11 @@ async fn run(cmd: Cmd) -> ExitCode {
                 .call("tasks", json!({ "limit": limit, "host": host }))
                 .await,
         ),
+        Cmd::Events {
+            follow,
+            worker,
+            json,
+        } => events::run(Client::new(paths), follow, worker, json).await,
         Cmd::Watch { task, host } => watch(Client::new(paths), task, host).await,
         Cmd::Approvals { json: as_json } => {
             let r = Client::new(paths).call("approvals", json!({})).await;

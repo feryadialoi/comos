@@ -25,6 +25,8 @@ toml = "0.9"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "io-util", "sync", "time", "macros"] }
 time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
 uuid = { version = "1", features = ["v7", "serde"] }
+terminal_size = "0.4"
+unicode-width = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

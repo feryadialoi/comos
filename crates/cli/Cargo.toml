@@ -16,12 +16,16 @@ comos-daemon.workspace = true
 comos-mcp.workspace = true
 comos-proto.workspace = true
 serde_json.workspace = true
+terminal_size.workspace = true
+time = { workspace = true, features = ["local-offset"] }
 tokio = { workspace = true }
+unicode-width.workspace = true
 
 [dev-dependencies]
 comos-adapters.workspace = true
 serde_json.workspace = true
 tempfile = "3"
+time.workspace = true
 toml.workspace = true
 
 [lints]
