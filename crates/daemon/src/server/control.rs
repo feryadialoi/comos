@@ -366,6 +366,11 @@ impl Daemon {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Whether any worker is still live (not `exited`).
+    pub(super) fn has_live_workers(&self) -> bool {
+        self.workers().values().any(|w| w.info.state != "exited")
+    }
+
     fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
         if let Err(e) = self
             .store()
@@ -677,6 +682,7 @@ impl Daemon {
                 wrapping: None,
             },
         );
+        self.note_activity();
         eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
         self.event(None, &row.name, "spawned", to_value(&info)?);
         let d = self.clone();
@@ -686,6 +692,7 @@ impl Daemon {
             while let Some(ev) = events.recv().await {
                 d.clone().on_worker_event(&worker, ev);
             }
+            d.activity_ended();
         });
         Ok(info)
     }
@@ -893,6 +900,7 @@ impl Daemon {
                     "exited",
                     json!({ "code": code, "stderr": tail }),
                 );
+                self.activity_ended();
             }
         }
     }
