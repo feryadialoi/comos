@@ -443,6 +443,41 @@ its own workers, and cannot answer `human` approvals. `status`, `tasks` and `wat
 remote host only what its own callers supervise. A control call is not queued: if the host is
 not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
 
+### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
+
+Found while supervising the phase 6 workers with ComOS itself.
+
+**Kill the whole tree, gracefully.** A worker runs in its own process group (`process_group(0)`),
+so a kill reaches what it started (test daemons, `cargo test`, their own workers), not only the
+CLI. `comos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
+the group, and SIGKILL after 5 s more.
+
+**A cancel the CLI ignores escalates.** If a cancelled turn has not ended 30 s after the
+interrupt, the task fails with "cancel not honored" and the worker is killed as above.
+
+**A crashed worker stays down.** The persisted worker row records `exited`; a restart resumes only
+workers that were up. `comos_kill` still removes the row.
+
+**Cancel with wrap-up, and handover.** `comos_cancel` takes `wrap_up: true`. The worker is first
+steered with "stop now: commit your work in progress as a WIP commit and write a handoff note
+(what is done, what you tried, what is next)", gets up to 120 s, and is then interrupted. Its
+final text is stored on the task as `handoff`. `comos_handover { task, to, kill_old? }` does the
+whole takeover in one call: cancel with wrap-up, then dispatch to `to` (a kind, which spawns a
+worker in the same directory, or an existing worker name) a task with the original prompt, the
+handoff note and the WIP commit, linked by `handed_from`, and kill the old worker when `kill_old`
+is true.
+
+**Approval policy.** `comos_dispatch` takes `policy: "worktree"`. The daemon then answers the
+worker's approvals itself: it allows a file edit inside the worker's directory and a shell command
+that matches no `hold` rule and names no path outside the directory (besides read-only system
+paths); everything else goes to the supervisor as before. `hold` rules are regexes in
+`[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
+`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. Each automatic answer is an
+`approval_auto` event with the rule that decided it, so the supervisor can audit it.
+
+**A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
+event travels over the mesh and that host runs its own `[notify]` command.
+
 ## 10. Loop and cost safety
 
 Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
