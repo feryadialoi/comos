@@ -227,6 +227,7 @@ fn every_sender_wakes_every_target() {
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), &cfg_text).expect("config");
+    let _guard = common::DaemonGuard::new(&home);
     let root = dir.path().join("p");
 
     let registered = kinds("COMOS_MATRIX_REGISTERED", &[]);
@@ -277,9 +278,6 @@ fn every_sender_wakes_every_target() {
     for w in workers {
         w.join().expect("worker");
     }
-    if let Ok(pid) = std::fs::read_to_string(home.join("comosd.lock")) {
-        let _ = Command::new("kill").arg(pid.trim()).status();
-    }
 
     let results = results.lock().expect("results");
     let passed = results.iter().filter(|r| r.ok).count();
@@ -310,6 +308,7 @@ fn named_endpoint_resumes_its_session() {
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), &cfg_text).expect("config");
+    let _guard = common::DaemonGuard::new(&home);
 
     let targets = kinds("COMOS_MATRIX_TARGETS", &AgentKind::ALL);
     let handles: Vec<_> = targets
@@ -357,7 +356,6 @@ fn named_endpoint_resumes_its_session() {
     for (b, ok, detail) in &results {
         eprintln!("[{}] resume {b}: {detail}", if *ok { "ok" } else { "FAIL" });
     }
-    common::stop_daemon(&home);
     let passed = results.iter().filter(|r| r.1).count();
     eprintln!("\nresume: {passed}/{} kinds passed", results.len());
     if passed != results.len() {

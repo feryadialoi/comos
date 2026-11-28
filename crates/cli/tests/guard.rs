@@ -1,0 +1,63 @@
+//! The daemon drop guard (DESIGN.md section 9.8): a test that panics after starting a daemon
+//! must not leave it running. This test runs a panicking scope with the guard and then checks
+//! the daemon's pid is gone.
+
+mod common;
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use common::DaemonGuard;
+
+fn comos(home: &std::path::Path, args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        .args(args)
+        .env("COMOS_HOME", home)
+        .output()
+        .expect("run comos");
+    assert!(
+        out.status.success(),
+        "comos {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn pid_alive(pid: &str) -> bool {
+    // `kill -0` reports whether the pid can still be signalled, like `ps` would.
+    Command::new("kill")
+        .args(["-0", pid])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+#[test]
+fn a_panicking_scope_leaves_no_daemon_behind() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("c");
+    std::fs::create_dir_all(&home).expect("home");
+    // Live delivery only: never wake a real agent from this test.
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+
+    comos(&home, &["hosts"]); // starts the daemon
+    let pid = std::fs::read_to_string(home.join("comosd.lock"))
+        .expect("lock file holds the pid")
+        .trim()
+        .to_owned();
+    assert!(pid_alive(&pid), "daemon pid {pid} should be running");
+
+    // A test's inner panic runs the guard's Drop while unwinding, like it would in a real test.
+    let result = std::panic::catch_unwind(|| {
+        let _guard = DaemonGuard::new(&home);
+        panic!("the test fails here, after the daemon started");
+    });
+    assert!(result.is_err(), "the inner scope should have panicked");
+
+    let end = Instant::now() + Duration::from_secs(10);
+    while pid_alive(&pid) {
+        assert!(
+            Instant::now() < end,
+            "daemon pid {pid} survived the panicking scope"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}

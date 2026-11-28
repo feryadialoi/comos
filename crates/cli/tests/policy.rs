@@ -9,7 +9,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp};
 use serde_json::{Value, json};
 
 fn comos_output(home: &Path, args: &[&str]) -> std::process::Output {
@@ -41,6 +41,7 @@ fn cli_dispatch_validates_policy_flag() {
         ),
     )
     .expect("config");
+    let _guard = DaemonGuard::new(&home);
 
     let hosts = comos_output(&home, &["hosts"]);
     assert!(hosts.status.success(), "{hosts:?}");
@@ -90,7 +91,6 @@ fn cli_dispatch_validates_policy_flag() {
     assert_eq!(row["policy"], json!("worktree"), "{row}");
 
     let _ = comos_output(&home, &["kill", &worker]);
-    stop_daemon(&home);
 }
 
 #[test]
@@ -102,6 +102,7 @@ fn worktree_policy_auto_approves_safe_shell_command_and_records_event() {
     std::fs::create_dir_all(&home).expect("home");
     std::fs::create_dir_all(&work).expect("work");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
 
     let mut sup = Mcp::start(&home, "claude", "policy-test", &work);
     let worker = sup.tool(
@@ -170,5 +171,4 @@ fn worktree_policy_auto_approves_safe_shell_command_and_records_event() {
 
     sup.tool("comos_kill", json!({ "worker": worker }));
     drop(sup);
-    stop_daemon(&home);
 }

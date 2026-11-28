@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp, stop_daemon};
 use serde_json::{Value, json};
 
 fn comos(home: &Path, args: &[&str]) -> Value {
@@ -60,6 +60,8 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
         std::fs::write(h.join("config.toml"), format!("[wake]\nenabled = false\n{extra}"))
             .expect("config");
     }
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
 
     // `comos hosts` starts each daemon, which makes its certificate.
     let a_fp = comos(&a_home, &["hosts"])["fingerprint"].clone();
@@ -165,8 +167,7 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
 
     drop(a);
     drop(b);
-    stop_daemon(&a_home);
-    stop_daemon(&b_home);
+    // The mid-test stop was the restart; the guards stop the daemons this test started last.
 }
 
 /// Two paired, connected daemons: `a` (called `mac` on b) dials `b` (called `vps` on a), which
@@ -228,6 +229,8 @@ fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
     // Workers here are `false`: a real process that exits at once. Who may see and control a
     // worker does not depend on it running, and no agent CLI is started.
     let (a_home, b_home, a_fp) = paired(dir.path(), "[programs]\nclaude = \"false\"\n");
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
     let (own, theirs) = (dir.path().join("own"), dir.path().join("theirs"));
     std::fs::create_dir_all(&own).expect("cwd");
     std::fs::create_dir_all(&theirs).expect("cwd");
@@ -359,8 +362,6 @@ fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
     assert!(said.starts_with("control_not_allowed"), "{said}");
 
     drop((a, b, other));
-    stop_daemon(&a_home);
-    stop_daemon(&b_home);
 }
 
 #[test]
@@ -373,6 +374,8 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
     std::fs::create_dir_all(&b_home).expect("b_home");
     std::fs::create_dir_all(&events).expect("events");
     std::fs::create_dir_all(&work).expect("work");
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
 
     let script = dir.path().join("notify.sh");
     std::fs::write(&script, "cat > \"$1/.$$\" && mv \"$1/.$$\" \"$1/$$.json\"\n").expect("script");
@@ -452,9 +455,6 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
             .is_some_and(|t| t.contains("worker claude.work.w1: exited") && t.contains("exit code 1")),
         "{notified}"
     );
-
-    stop_daemon(&a_home);
-    stop_daemon(&b_home);
 }
 
 #[test]
@@ -462,6 +462,8 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
 fn a_remote_supervisor_spawns_a_real_worker_and_gets_its_task_done() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (a_home, b_home, a_fp) = paired(dir.path(), "");
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
     comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
     let cwd = dir.path().join("work");
     std::fs::create_dir_all(&cwd).expect("cwd");
@@ -514,6 +516,4 @@ fn a_remote_supervisor_spawns_a_real_worker_and_gets_its_task_done() {
     a.tool("comos_kill", json!({ "worker": worker }));
 
     drop(a);
-    stop_daemon(&a_home);
-    stop_daemon(&b_home);
 }

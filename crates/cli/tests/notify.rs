@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon, wait_reply};
+use common::{DaemonGuard, Mcp, wait_reply};
 use serde_json::{Value, json};
 
 /// A home whose `[notify]` command writes each event to its own file in the returned directory.
@@ -82,10 +82,10 @@ fn notified(events: &Path, kind: &str, task: &Value) -> Value {
 fn no_workers_means_no_open_approvals() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (home, _) = home_with_notify(dir.path(), "");
+    let _guard = DaemonGuard::new(&home);
     comos(&home, &["hosts"]); // starts the daemon
     assert_eq!(comos_json(&home, &["approvals", "--json"]), json!([]));
     assert_eq!(comos(&home, &["approvals"]), "no open approvals\n");
-    stop_daemon(&home);
 }
 
 #[test]
@@ -93,6 +93,7 @@ fn a_cli_workers_exit_is_notified() {
     let dir = tempfile::tempdir().expect("tempdir");
     // `false` ignores its arguments and exits 1 at once: a worker that dies on start.
     let (home, events) = home_with_notify(dir.path(), "[programs]\nclaude = \"/usr/bin/false\"\n");
+    let _guard = DaemonGuard::new(&home);
     comos(&home, &["hosts"]); // starts the daemon
     let worker = comos_json(&home, &["spawn", "--kind", "claude"])["name"].clone();
     let name = worker.as_str().expect("worker name");
@@ -105,7 +106,6 @@ fn a_cli_workers_exit_is_notified() {
             "text": format!("worker {name}: exited\nexit code 1: "),
         })
     );
-    stop_daemon(&home);
 }
 
 #[test]
@@ -113,6 +113,7 @@ fn a_cli_workers_exit_is_notified() {
 fn a_human_approval_is_listed_notified_and_answered() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (home, events) = home_with_notify(dir.path(), "");
+    let _guard = DaemonGuard::new(&home);
     // An agent supervisor hands the approvals to the human.
     let mut sup = Mcp::start(&home, "claude", "demo", dir.path());
     let worker =
@@ -163,5 +164,4 @@ fn a_human_approval_is_listed_notified_and_answered() {
     assert!(dir.path().join("human-approval").exists());
     assert_eq!(comos_json(&home, &["approvals", "--json"]), json!([]));
     sup.tool("comos_kill", json!({ "worker": worker }));
-    stop_daemon(&home);
 }

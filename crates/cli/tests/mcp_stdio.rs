@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp};
 use serde_json::json;
 
 #[test]
@@ -12,6 +12,7 @@ fn two_mcp_servers_ask_and_reply() {
     // Live delivery only: never wake a real agent from this test.
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
     let mut a = Mcp::start(&home, "claude", "demo", dir.path());
     let mut b = Mcp::start(&home, "codex", "demo", dir.path());
 
@@ -67,6 +68,5 @@ fn two_mcp_servers_ask_and_reply() {
 
     drop(a);
     drop(b);
-    // The first MCP server started the daemon, which outlives it by design.
-    stop_daemon(&home);
+    // The first MCP server started the daemon, which outlives it; the guard stops it.
 }

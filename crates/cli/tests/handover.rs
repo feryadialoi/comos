@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp};
 use comos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
@@ -82,6 +82,7 @@ fn a_running_task_is_handed_to_another_worker() {
     let home = dir.path().join("c");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
     let mut sup = Mcp::start(&home, "claude", "demo", &repo);
     let rt = tokio::runtime::Runtime::new().expect("runtime");
     let client = Client::new(Paths::new(&home));
@@ -163,5 +164,4 @@ fn a_running_task_is_handed_to_another_worker() {
 
     sup.tool("comos_kill", json!({ "worker": second }));
     std::thread::sleep(Duration::from_secs(2));
-    stop_daemon(&home);
 }
