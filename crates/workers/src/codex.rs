@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -258,11 +258,8 @@ impl Protocol for Codex {
             }
             (Some(m), Some(id)) if m.ends_with("requestApproval") => {
                 let p = msg.get("params").cloned().unwrap_or(Value::Null);
-                let detail = p
-                    .get("command")
-                    .or_else(|| p.get("reason"))
-                    .map(compact)
-                    .unwrap_or_else(|| compact(&p));
+                let asked = p.get("command").or_else(|| p.get("reason")).unwrap_or(&p);
+                let (detail, full) = (compact(asked), text_of(asked));
                 let request = format!("codex-{}", compact(&id));
                 self.perms.insert(request.clone(), id);
                 let tool = m
@@ -273,6 +270,7 @@ impl Protocol for Codex {
                     request,
                     tool,
                     detail,
+                    full,
                 });
             }
             (Some(_), Some(id)) => {

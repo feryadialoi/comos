@@ -709,6 +709,7 @@ impl Daemon {
                 request,
                 tool,
                 detail,
+                full,
             } => {
                 let Some(task) = current else {
                     eprintln!("comosd: {name} asked approval outside a task");
@@ -727,10 +728,11 @@ impl Daemon {
                         .get(name)
                         .map(|w| (w.info.cwd.clone(), w.commands.clone()));
                     if let Some((cwd, commands)) = worker_ctx {
+                        // The policy reads the whole request; `detail` is cut for display.
                         match policy::decide(
                             std::path::Path::new(&cwd),
                             &tool,
-                            &detail,
+                            &full,
                             &self.policy_hold,
                         ) {
                             policy::Decision::Allow(rule) => {

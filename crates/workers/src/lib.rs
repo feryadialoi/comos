@@ -122,7 +122,10 @@ pub enum Event {
     ApprovalNeeded {
         request: String,
         tool: String,
+        /// Shortened for display.
         detail: String,
+        /// The whole request, for a decision that must see all of it (the approval policy).
+        full: String,
     },
     /// A turn ended. `text` is the agent's final message of the turn.
     TurnEnded {
@@ -453,12 +456,17 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
     })
 }
 
-fn compact(v: &Value) -> String {
-    let s = match v {
+/// A value as text, whole: a string as itself, anything else as JSON.
+fn text_of(v: &Value) -> String {
+    match v {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
-    };
+    }
+}
+
+fn compact(v: &Value) -> String {
+    let s = text_of(v);
     if s.chars().count() > 300 {
         let cut: String = s.chars().take(300).collect();
         format!("{cut}...")
