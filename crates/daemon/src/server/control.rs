@@ -51,6 +51,9 @@ pub(super) struct WorkerInfo {
     project: String,
     cwd: String,
     model: Option<String>,
+    effort: Option<String>,
+    worktree: Option<String>,
+    branch: Option<String>,
     supervisor: String,
     /// starting, idle, busy, checking, awaiting_approval, exited
     state: &'static str,
@@ -76,6 +79,9 @@ pub(super) const HUMAN: &str = "human";
 /// Longest the `[notify]` command may run.
 const NOTIFY_WALL: Duration = Duration::from_secs(30);
 
+/// Seconds to wait for a CLI to honor `Command::Cancel` before failing the task and killing the worker.
+const CANCEL_ESCALATE_S: u64 = 30;
+
 #[derive(Deserialize)]
 pub(super) struct SpawnParams {
     #[serde(rename = "as")]
@@ -84,6 +90,8 @@ pub(super) struct SpawnParams {
     cwd: Option<String>,
     tier: Option<Tier>,
     model: Option<String>,
+    #[serde(default)]
+    worktree: bool,
 }
 
 #[derive(Deserialize)]
@@ -259,6 +267,67 @@ fn outcome_state(o: Outcome) -> &'static str {
     }
 }
 
+fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError> {
+    let root = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--show-toplevel"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .map_err(|e| RpcError::app("worktree_failed", format!("cannot run git: {e}")))?;
+    if !root.status.success() {
+        let stderr = String::from_utf8_lossy(&root.stderr).trim().to_owned();
+        let message = if stderr.is_empty() {
+            format!("git rev-parse failed with status {}", root.status)
+        } else {
+            stderr
+        };
+        return Err(RpcError::app(
+            "worktree_failed",
+            format!("cwd {cwd} is not in a git repository: {message}"),
+        ));
+    }
+    let root = String::from_utf8_lossy(&root.stdout).trim().to_owned();
+    let path = std::path::Path::new(&root)
+        .join(".comos")
+        .join("worktrees")
+        .join(worker);
+    let parent = path.parent().ok_or_else(|| {
+        RpcError::app("worktree_failed", "worktree path has no parent directory")
+    })?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        RpcError::app(
+            "worktree_failed",
+            format!("cannot create worktree parent: {e}"),
+        )
+    })?;
+    let branch = format!("comos/{worker}");
+    let output = std::process::Command::new("git")
+        .args(["-C", &root, "worktree", "add"])
+        .arg(&path)
+        .args(["-b", &branch])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .map_err(|e| {
+            RpcError::app(
+                "worktree_failed",
+                format!("cannot run git worktree add: {e}"),
+            )
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let message = if stderr.is_empty() {
+            format!("git worktree add failed with status {}", output.status)
+        } else {
+            stderr
+        };
+        return Err(RpcError::app("worktree_failed", message));
+    }
+    Ok((path.display().to_string(), branch))
+}
+
 impl Daemon {
     fn workers(&self) -> MutexGuard<'_, HashMap<String, WorkerSlot>> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
@@ -407,15 +476,17 @@ impl Daemon {
             tier: p.tier,
             model: p.model,
         };
-        to_value(self.start_worker(p.kind, cwd, choice, p.caller)?)
+        to_value(self.start_worker(p.kind, cwd, choice, p.caller, p.worktree)?)
     }
 
+    /// Start a new worker: name it, give it a worktree when asked, persist it, launch it.
     fn start_worker(
         self: &Arc<Self>,
         kind: AgentKind,
         cwd: String,
         choice: ModelChoice,
         supervisor: String,
+        worktree: bool,
     ) -> Result<WorkerInfo, RpcError> {
         let project = comos_store::clean_project(
             std::path::Path::new(&cwd)
@@ -432,20 +503,102 @@ impl Daemon {
                 .find(|n| workers.get(n).is_none_or(|w| w.info.state == "exited"))
                 .unwrap_or_default()
         };
-        // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
-        let attach = self.cfg.wake.attach_mcp
-            && (kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
-        let spec = Spec {
+        let (worker_cwd, worktree, branch) = if worktree {
+            let (path, branch) = create_worktree(&cwd, &name)?;
+            (path.clone(), Some(path), Some(branch))
+        } else {
+            (cwd, None, None)
+        };
+        let row = comos_store::Worker {
+            name,
             kind,
-            program: self.cfg.program(kind),
-            cwd: cwd.clone().into(),
+            project,
+            cwd: worker_cwd,
             model: model.model.clone(),
             effort: model.effort.clone(),
+            supervisor,
+            session: None,
+            worktree,
+            branch,
+            exited: false,
+            started_at: OffsetDateTime::now_utc(),
+        };
+        self.store().insert_worker(&row).map_err(store_err)?;
+        self.launch_worker(&row, None, choice).inspect_err(|_| {
+            let _ = self.store().delete_worker(&row.name);
+        })
+    }
+
+    pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
+        for row in rows {
+            if row.exited {
+                continue;
+            }
+            // The tier is not stored; the exact model the worker ran with is.
+            let choice = ModelChoice {
+                tier: None,
+                model: row.model.clone(),
+            };
+            match self.launch_worker(&row, row.session.clone(), choice) {
+                Ok(_) => self.resumed_notice(&row),
+                Err(e) => eprintln!("comosd: could not restore worker {}: {e:?}", row.name),
+            }
+        }
+    }
+
+    /// Tell the supervisor its worker came back after a daemon restart, here or over the mesh.
+    fn resumed_notice(self: &Arc<Self>, row: &comos_store::Worker) {
+        let endpoint = |name: &str| Address::Endpoint {
+            name: name.to_owned(),
+            host: None,
+        };
+        let env = Envelope::new(
+            endpoint(&row.name),
+            endpoint(&row.supervisor),
+            MessageKind::Tell,
+            format!("Worker {} resumed after daemon restart", row.name),
+        );
+        self.mail_supervisor(&row.supervisor, env);
+    }
+
+    pub(super) fn restore_queued(self: &Arc<Self>, tasks: Vec<comos_store::Task>) {
+        let mut names = std::collections::HashSet::new();
+        let mut workers = self.workers();
+        for task in tasks {
+            if let Some(w) = workers.get_mut(&task.worker) {
+                names.insert(task.worker.clone());
+                w.queue.push_back(task.id);
+                w.info.queued = w.queue.len();
+            }
+        }
+        drop(workers);
+        for name in names {
+            self.clone().start_next(&name);
+        }
+    }
+
+    /// Run the worker process for a persisted row: a new worker, or one resumed after a restart.
+    fn launch_worker(
+        self: &Arc<Self>,
+        row: &comos_store::Worker,
+        resume: Option<String>,
+        choice: ModelChoice,
+    ) -> Result<WorkerInfo, RpcError> {
+        // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
+        let attach = self.cfg.wake.attach_mcp
+            && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
+        let spec = Spec {
+            kind: row.kind,
+            program: self.cfg.program(row.kind),
+            cwd: row.cwd.clone().into(),
+            model: row.model.clone(),
+            effort: row.effort.clone(),
+            resume,
             mcp: attach.then(|| Mcp {
                 exe: self.exe.clone(),
                 env: vec![
                     ("COMOS_HOME".into(), self.home.display().to_string()),
-                    ("COMOS_ENDPOINT".into(), name.clone()),
+                    ("COMOS_ENDPOINT".into(), row.name.clone()),
                     ("COMOS_HOPS".into(), "1".into()),
                 ],
             }),
@@ -457,21 +610,24 @@ impl Daemon {
             )
         })?;
         let info = WorkerInfo {
-            name: name.clone(),
-            kind,
-            project,
-            cwd,
-            model: model.model,
-            supervisor: supervisor.clone(),
+            name: row.name.clone(),
+            kind: row.kind,
+            project: row.project.clone(),
+            cwd: row.cwd.clone(),
+            model: row.model.clone(),
+            effort: row.effort.clone(),
+            worktree: row.worktree.clone(),
+            branch: row.branch.clone(),
+            supervisor: row.supervisor.clone(),
             state: "starting",
             current_task: None,
             queued: 0,
-            session: None,
+            session: row.session.clone(),
             usage: None,
-            started_at: OffsetDateTime::now_utc(),
+            started_at: row.started_at,
         };
         self.workers().insert(
-            name.clone(),
+            row.name.clone(),
             WorkerSlot {
                 info: info.clone(),
                 commands: handle.commands,
@@ -486,11 +642,11 @@ impl Daemon {
                 wrapping: None,
             },
         );
-        eprintln!("comosd: spawned worker {name} for {supervisor}");
-        self.event(None, &name, "spawned", to_value(&info)?);
+        eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
+        self.event(None, &row.name, "spawned", to_value(&info)?);
         let d = self.clone();
         let mut events = handle.events;
-        let worker = name.clone();
+        let worker = row.name.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
                 d.clone().on_worker_event(&worker, ev);
@@ -505,11 +661,14 @@ impl Daemon {
             Event::Ready { session } => {
                 if let Some(w) = self.workers().get_mut(name) {
                     w.ready = true;
-                    w.info.session = session.clone();
+                    if session.is_some() {
+                        w.info.session = session.clone();
+                    }
                     if w.info.state == "starting" {
                         w.info.state = "idle";
                     }
                 }
+                let _ = self.store().worker_session(name, session.as_deref());
                 self.event(None, name, "ready", json!({ "session": session }));
                 self.start_next(name);
             }
@@ -655,6 +814,7 @@ impl Daemon {
                     );
                 }
                 eprintln!("comosd: {why}");
+                let _ = self.store().set_worker_exited(name, true);
                 self.event(
                     None,
                     name,
@@ -1107,11 +1267,49 @@ impl Daemon {
             "cancel_requested",
             json!({ "by": p.caller }),
         );
+        self.escalate_cancel(&task.worker, task.id);
         Ok(json!({ "ok": true, "state": "cancelling" }))
     }
 
     /// Steer a running task to wrap up, and interrupt it if the turn has not ended after
     /// [`WRAP_UP_WALL`]. A second request while it wraps up changes nothing.
+    /// DESIGN.md 9.7: a task still current `CANCEL_ESCALATE_S` after its interrupt fails with
+    /// "cancel not honored", and its worker is killed.
+    fn escalate_cancel(self: &Arc<Self>, worker: &str, task_id: Uuid) {
+        let d = self.clone();
+        let worker = worker.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(CANCEL_ESCALATE_S)).await;
+            let kill = {
+                let mut workers = d.workers();
+                match workers.get_mut(&worker) {
+                    Some(w) if w.info.current_task == Some(task_id) => {
+                        w.info.current_task = None;
+                        w.approvals.clear();
+                        w.kill.take()
+                    }
+                    _ => return,
+                }
+            };
+            let why = "cancel not honored";
+            let _ = d.store().set_task_state(
+                task_id,
+                "failed",
+                Some(why),
+                OffsetDateTime::now_utc(),
+            );
+            d.event(
+                Some(task_id),
+                &worker,
+                "turn_ended",
+                json!({ "outcome": "failed", "text": why }),
+            );
+            if let Some(k) = kill {
+                let _ = k.send(());
+            }
+        });
+    }
+
     fn wrap_up(
         self: &Arc<Self>,
         task: &comos_store::Task,
@@ -1148,6 +1346,7 @@ impl Daemon {
                     ) }),
                 );
                 let _ = commands.send(Command::Cancel);
+                d.escalate_cancel(&worker, id);
             }
         });
     }
@@ -1194,7 +1393,7 @@ impl Daemon {
                 } else {
                     ModelChoice::default()
                 };
-                let info = self.start_worker(kind, old_cwd.clone(), choice, supervisor)?;
+                let info = self.start_worker(kind, old_cwd.clone(), choice, supervisor, false)?;
                 (info.name, info.supervisor)
             }
             Err(_) => {
@@ -1347,6 +1546,7 @@ impl Daemon {
         if let Some(k) = kill {
             let _ = k.send(());
         }
+        self.store().delete_worker(&p.worker).map_err(store_err)?;
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
         Ok(json!({ "ok": true }))
     }

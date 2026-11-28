@@ -129,6 +129,9 @@ end run' "$(field text)" "$(field worker)"
 """]
 ```
 
+Pass `--worktree` (or `worktree: true` in `comos_spawn`) to start a worker on its own branch.
+Worktrees go under `<repo>/.comos/worktrees`, so add `.comos/` to your repository's `.gitignore`.
+
 ## Across machines
 
 Pair two daemons once, each with the other's fingerprint. The machine that can be reached (a VPS)

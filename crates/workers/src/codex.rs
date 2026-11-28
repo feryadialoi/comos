@@ -23,6 +23,7 @@ enum Pending {
 pub struct Codex {
     cwd: String,
     model: Option<String>,
+    resume: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
     next_id: u64,
@@ -44,6 +45,7 @@ impl Codex {
         Codex {
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
+            resume: spec.resume.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
             next_id: 0,
@@ -146,6 +148,10 @@ fn toml_str(v: &str) -> String {
 }
 
 impl Protocol for Codex {
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn args(&self) -> Vec<String> {
         let mut a = Vec::new();
         if let Some(m) = &self.mcp {
@@ -203,7 +209,16 @@ impl Protocol for Codex {
                         if let Some(m) = &self.model {
                             p["model"] = json!(m);
                         }
-                        self.request("thread/start", p, Pending::ThreadStart, out);
+                        if let Some(thread) = &self.resume {
+                            self.request(
+                                "thread/resume",
+                                json!({"threadId": thread}),
+                                Pending::ThreadStart,
+                                out,
+                            );
+                        } else {
+                            self.request("thread/start", p, Pending::ThreadStart, out);
+                        }
                     }
                     Pending::ThreadStart => {
                         if let Some(e) = error {
@@ -323,7 +338,10 @@ impl Protocol for Codex {
         }
         match cmd {
             Command::Prompt(t) => self.start_turn(t, out),
-            Command::Cancel => self.interrupt(out),
+            Command::Cancel => {
+                self.turn.after = None;
+                self.interrupt(out);
+            }
             Command::Steer(t) => match (self.turn.busy, self.active_turn.clone()) {
                 (true, Some(turn)) => {
                     let tid = self.thread.clone().unwrap_or_default();
@@ -463,5 +481,34 @@ mod tests {
                 Some(usage(200, 6, 18_560, None)),
             ]
         );
+    }
+
+    #[test]
+    fn resumes_existing_thread_instead_of_starting_one() {
+        let mut s = spec(AgentKind::Codex);
+        s.resume = Some("T-old".into());
+        let mut p = Codex::new(&s);
+        let (writes, events) = run(
+            &mut p,
+            vec![
+                Step::Line(json!({"id":1,"result":{"userAgent":"x"}})),
+                Step::Line(json!({"id":2,"result":{"thread":{"id":"T-old"}}})),
+            ],
+        );
+        assert_eq!(
+            writes
+                .iter()
+                .find(|w| w.get("method") == Some(&json!("thread/resume")))
+                .expect("thread resume")["params"]["threadId"],
+            json!("T-old")
+        );
+        assert!(
+            !writes
+                .iter()
+                .any(|w| w.get("method") == Some(&json!("thread/start")))
+        );
+        assert!(events.contains(&Event::Ready {
+            session: Some("T-old".into())
+        }));
     }
 }

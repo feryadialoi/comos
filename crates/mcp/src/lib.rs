@@ -367,6 +367,7 @@ fn tools() -> Value {
                     "model": model,
                     "cwd": { "type": "string", "description": "Working directory; defaults to yours. With host, required: a directory on that machine." },
                     "host": host,
+                    "worktree": { "type": "boolean", "description": "Start in a new git worktree for this worker." },
                 },
                 "required": ["kind"],
             },

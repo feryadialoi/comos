@@ -76,6 +76,23 @@ pub struct Task {
     pub updated_at: OffsetDateTime,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker {
+    pub name: String,
+    pub kind: AgentKind,
+    pub project: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub supervisor: String,
+    pub session: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub exited: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
+}
+
 impl Task {
     pub fn is_finished(&self) -> bool {
         matches!(self.state.as_str(), "done" | "cancelled" | "failed")
@@ -194,6 +211,11 @@ CREATE TABLE IF NOT EXISTS tasks (
     handoff     TEXT,
     handed_from TEXT
 );
+CREATE TABLE IF NOT EXISTS workers (
+ name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
+ model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
+ worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
     task   TEXT,
@@ -221,26 +243,23 @@ CREATE TABLE IF NOT EXISTS outbox (
 /// Add the columns a table gained after it first shipped: `CREATE TABLE IF NOT EXISTS` leaves
 /// an older table as it is.
 fn migrate(conn: &Connection) -> Result<()> {
-    let has_control: bool = conn.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('hosts') WHERE name = 'control'",
-        [],
-        |r| r.get(0),
-    )?;
-    if !has_control {
-        conn.execute(
-            "ALTER TABLE hosts ADD COLUMN control INTEGER NOT NULL DEFAULT 0",
-            [],
-        )?;
-    }
-    for column in ["usage", "check", "handoff", "handed_from"] {
+    let add = |table: &str, column: &str, ty: &str| -> Result<()> {
         let present: bool = conn.query_row(
-            "SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = ?1",
-            params![column],
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
             |r| r.get(0),
         )?;
         if !present {
-            conn.execute(&format!("ALTER TABLE tasks ADD COLUMN \"{column}\" TEXT"), [])?;
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN \"{column}\" {ty}"), [])?;
         }
+        Ok(())
+    };
+    add("hosts", "control", "INTEGER NOT NULL DEFAULT 0")?;
+    add("workers", "worktree", "TEXT")?;
+    add("workers", "branch", "TEXT")?;
+    add("workers", "exited", "INTEGER NOT NULL DEFAULT 0")?;
+    for column in ["usage", "check", "handoff", "handed_from"] {
+        add("tasks", column, "TEXT")?;
     }
     Ok(())
 }
@@ -305,7 +324,61 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
+    }
+
+    pub fn insert_worker(&self, w: &Worker) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64])?;
+        Ok(())
+    }
+    pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET session=COALESCE(?2, session) WHERE name=?1",
+            params![name, session],
+        )?;
+        Ok(())
+    }
+    pub fn set_worker_exited(&self, name: &str, exited: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET exited = ?2 WHERE name = ?1",
+            params![name, exited as i64],
+        )?;
+        Ok(())
+    }
+    pub fn delete_worker(&self, name: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM workers WHERE name=?1", params![name])?;
+        Ok(())
+    }
+    pub fn workers(&self) -> Result<Vec<Worker>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM workers ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let kind: String = r.get("kind")?;
+                Ok(Worker {
+                    name: r.get("name")?,
+                    kind: kind.parse().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?,
+                    project: r.get("project")?,
+                    cwd: r.get("cwd")?,
+                    model: r.get("model")?,
+                    effort: r.get("effort")?,
+                    supervisor: r.get("supervisor")?,
+                    session: r.get("session")?,
+                    started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
+                    worktree: r.get("worktree")?,
+                    branch: r.get("branch")?,
+                    exited: r.get::<_, i64>("exited")? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// On daemon start no connection is open yet, so no endpoint can be live.
@@ -510,11 +583,11 @@ impl Store {
         Ok(rows)
     }
 
-    /// Workers die with the daemon, so on start every unfinished task has failed.
+    /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
-             WHERE state NOT IN ('done', 'cancelled', 'failed')",
+             WHERE state IN ('running', 'awaiting_approval')",
             params![ts(now)?],
         )?)
     }
@@ -806,7 +879,6 @@ impl Store {
     }
 }
 
-/// Add the task columns that a database made by an older comosd does not have.
 fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<String> {
     (1u32..)
         .map(|n| format!("{kind}.{project}.{n}"))
@@ -821,6 +893,125 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<(String, String, Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_rows_persist_session_and_delete_on_kill() {
+        let s = Store::open_in_memory().expect("open");
+        let worker = Worker {
+            name: "claude.project.w1".into(),
+            kind: AgentKind::Claude,
+            project: "project".into(),
+            cwd: "/tmp/project".into(),
+            model: Some("haiku".into()),
+            effort: None,
+            supervisor: "human".into(),
+            session: None,
+            worktree: None,
+            branch: None,
+            exited: false,
+            started_at: now(),
+        };
+        s.insert_worker(&worker).expect("insert worker");
+        s.worker_session(&worker.name, Some("session-1"))
+            .expect("set session");
+        assert_eq!(
+            s.workers().expect("workers")[0].session.as_deref(),
+            Some("session-1")
+        );
+        s.worker_session(&worker.name, None)
+            .expect("retain session");
+        assert_eq!(
+            s.workers().expect("workers")[0].session.as_deref(),
+            Some("session-1")
+        );
+        s.set_worker_exited(&worker.name, true)
+            .expect("mark exited");
+        assert!(s.workers().expect("workers")[0].exited);
+        s.insert_worker(&worker).expect("respawn clears exited");
+        assert!(!s.workers().expect("workers")[0].exited);
+        s.delete_worker(&worker.name).expect("delete worker");
+        assert!(s.workers().expect("workers").is_empty());
+    }
+
+    #[test]
+    fn migrates_worker_table_without_worktree_columns() {
+        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        {
+            let conn = Connection::open(&path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE workers (
+                    name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    supervisor TEXT NOT NULL,
+                    session TEXT,
+                    started_at TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy workers table");
+            conn.execute(
+                "INSERT INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    "claude.project.w1",
+                    "claude",
+                    "project",
+                    "/tmp/project",
+                    "claude-haiku-5-5",
+                    Option::<String>::None,
+                    "human",
+                    Some("sess-old"),
+                    ts(now()).expect("ts"),
+                ],
+            )
+            .expect("insert legacy worker");
+        }
+
+        let store = Store::open(&path).expect("open and migrate");
+        let existing = store.workers().expect("read migrated workers");
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].name, "claude.project.w1");
+        assert_eq!(existing[0].worktree, None);
+        assert_eq!(existing[0].branch, None);
+        assert!(!existing[0].exited);
+
+        let wt_worker = Worker {
+            name: "claude.project.w2".into(),
+            kind: AgentKind::Claude,
+            project: "project".into(),
+            cwd: "/tmp/project/.comos/worktrees/claude.project.w2".into(),
+            model: Some("claude-haiku-5-5".into()),
+            effort: None,
+            supervisor: "human".into(),
+            session: None,
+            worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
+            branch: Some("comos/claude.project.w2".into()),
+            exited: false,
+            started_at: now(),
+        };
+        store.insert_worker(&wt_worker).expect("insert wt worker");
+        store
+            .set_worker_exited(&wt_worker.name, true)
+            .expect("mark wt worker exited");
+        drop(store);
+
+        let reopened = Store::open(&path).expect("reopen migrated store");
+        let all = reopened.workers().expect("read all workers");
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[1].worktree.as_deref(),
+            Some("/tmp/project/.comos/worktrees/claude.project.w2")
+        );
+        assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
+        assert!(all[1].exited);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
     use comos_proto::{Address, MessageKind};
 
     fn now() -> OffsetDateTime {
@@ -1083,7 +1274,14 @@ mod tests {
         t.id = Uuid::now_v7();
         t.state = "done".into();
         s.insert_task(&t).expect("insert");
+        t.id = Uuid::now_v7();
+        t.state = "queued".into();
+        s.insert_task(&t).expect("queued");
         assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        assert_eq!(
+            s.task(t.id).expect("queued row").expect("queued").state,
+            "queued"
+        );
     }
 
     #[test]

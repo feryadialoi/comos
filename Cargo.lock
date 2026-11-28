@@ -299,6 +299,7 @@ name = "comos-workers"
 version = "0.0.1"
 dependencies = [
  "comos-proto",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

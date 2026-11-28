@@ -92,6 +92,9 @@ enum Cmd {
         tier: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Create this worker in a separate git worktree.
+        #[arg(long)]
+        worktree: bool,
     },
     /// Give a worker (<worker>@<host> on a paired host) a task.
     Dispatch {
@@ -306,6 +309,7 @@ async fn run(cmd: Cmd) -> ExitCode {
             host,
             tier,
             model,
+            worktree,
         } => {
             // This machine's current directory means nothing on another host.
             let cwd = cwd.or_else(|| {
@@ -314,7 +318,7 @@ async fn run(cmd: Cmd) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": "human", "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model });
+            let p = json!({ "as": "human", "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree });
             print(Client::new(paths).call("spawn", p).await)
         }
         Cmd::Dispatch {

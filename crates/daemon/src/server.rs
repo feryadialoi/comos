@@ -106,10 +106,16 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
     let exe = std::env::current_exe()?;
     let store = Store::open(&paths.db())?;
     let stale = store.mark_all_idle()?;
+    let persisted_workers = store.workers()?;
+    let queued_tasks = store
+        .tasks(10000)?
+        .into_iter()
+        .filter(|t| t.state == "queued")
+        .collect::<Vec<_>>();
     let lost = store.fail_unfinished_tasks(OffsetDateTime::now_utc())?;
     if lost > 0 {
         eprintln!(
-            "comosd: {lost} unfinished tasks failed: their workers ended with the last daemon"
+            "comosd: {lost} running tasks failed: their workers ended with the last daemon"
         );
     }
     eprintln!(
@@ -132,6 +138,8 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         nudges: nudge::NudgeState::default(),
     });
     daemon.start_mesh()?;
+    daemon.restore_workers(persisted_workers);
+    daemon.restore_queued(queued_tasks);
 
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

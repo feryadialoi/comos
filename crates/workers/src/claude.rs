@@ -17,6 +17,8 @@ pub struct Claude {
     model: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
+    resume: Option<String>,
+    session: Option<String>,
     ready: bool,
     backlog: Vec<Command>,
     turn: Turn,
@@ -33,6 +35,8 @@ impl Claude {
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
+            resume: spec.resume.clone(),
+            session: None,
             ready: false,
             backlog: Vec::new(),
             turn: Turn::default(),
@@ -95,6 +99,10 @@ fn deny(id: &str, why: &str) -> Value {
 }
 
 impl Protocol for Claude {
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn args(&self) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
@@ -111,6 +119,9 @@ impl Protocol for Claude {
         .collect();
         if let Some(m) = &self.model {
             a.extend(["--model".into(), m.clone()]);
+        }
+        if let Some(s) = &self.resume {
+            a.extend(["--resume".into(), s.clone()]);
         }
         if let Some(e) = &self.effort {
             a.extend(["--effort".into(), e.clone()]);
@@ -143,7 +154,9 @@ impl Protocol for Claude {
                 if str_at(&msg, "/response/request_id") == Some("comos-init") =>
             {
                 self.ready = true;
-                out.event(Event::Ready { session: None });
+                out.event(Event::Ready {
+                    session: self.session.clone(),
+                });
                 for c in std::mem::take(&mut self.backlog) {
                     self.on_command(c, out);
                 }
@@ -183,6 +196,10 @@ impl Protocol for Claude {
             }
             Some("system") if str_at(&msg, "/subtype") == Some("init") => {
                 if let Some(sid) = str_at(&msg, "/session_id") {
+                    self.session = Some(sid.to_owned());
+                    out.event(Event::Ready {
+                        session: self.session.clone(),
+                    });
                     out.event(Event::Note {
                         text: format!("session {sid}"),
                     });
@@ -216,7 +233,10 @@ impl Protocol for Claude {
         }
         match cmd {
             Command::Prompt(t) => self.user(t, out),
-            Command::Cancel => self.interrupt(out),
+            Command::Cancel => {
+                self.turn.after = None;
+                self.interrupt(out);
+            }
             Command::Steer(t) if self.turn.busy => {
                 self.turn.after = Some(t);
                 self.interrupt(out);
