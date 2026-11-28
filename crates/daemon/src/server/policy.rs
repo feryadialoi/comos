@@ -373,11 +373,151 @@ fn abs_path_regex() -> &'static Regex {
 
 /// Extract absolute paths (including `~/...`, `$HOME/...`, `${HOME}/...`) from a shell command.
 fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
-    let without_urls = url_regex().replace_all(cmd, " ");
+    let cmd = without_scripts(cmd);
+    let without_urls = url_regex().replace_all(&cmd, " ");
     abs_path_regex()
         .captures_iter(&without_urls)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
         .collect()
+}
+
+/// The command with the words that are programs or patterns rather than paths taken out: a sed
+/// or awk script, a grep or rg pattern, a jq filter, perl, ruby, node or python code after
+/// `-e`/`-c`. `sed -n '/^## 9/,$p' x` names no file `/^## 9`.
+fn without_scripts(cmd: &str) -> String {
+    let mut kept: Vec<String> = Vec::new();
+    // The command word of the current simple command, and whether its script was taken.
+    let mut program: Option<String> = None;
+    let mut script_taken = false;
+    // The next word is a value to drop (after -e and the like) or to keep (an option's value).
+    let mut drop_next = false;
+    let mut keep_next = false;
+    for word in shell_words(cmd) {
+        let Word::Text(w) = word else {
+            program = None;
+            script_taken = false;
+            drop_next = false;
+            keep_next = false;
+            continue;
+        };
+        let Some(prog) = program.clone() else {
+            // Skip `VAR=value` prefixes and wrappers before the command word.
+            if !(w.contains('=') && !w.starts_with('-')) && !matches!(w.as_str(), "env" | "sudo" | "time" | "xargs") {
+                program = Some(w.rsplit('/').next().unwrap_or(&w).to_owned());
+            }
+            kept.push(w);
+            continue;
+        };
+        if drop_next {
+            drop_next = false;
+            script_taken = true;
+            continue;
+        }
+        if keep_next {
+            keep_next = false;
+            kept.push(w);
+            continue;
+        }
+        let script_flag = match prog.as_str() {
+            "sed" | "gsed" => matches!(w.as_str(), "-e" | "--expression"),
+            "grep" | "egrep" | "fgrep" | "rg" => matches!(w.as_str(), "-e" | "--regexp"),
+            "perl" | "ruby" | "node" => w == "-e",
+            "python" | "python3" => w == "-c",
+            _ => false,
+        };
+        if script_flag {
+            drop_next = true;
+            continue;
+        }
+        let takes_value = match prog.as_str() {
+            "awk" | "gawk" => matches!(w.as_str(), "-F" | "-v" | "-f"),
+            "grep" | "egrep" | "fgrep" | "rg" => {
+                matches!(w.as_str(), "-A" | "-B" | "-C" | "-m" | "-f" | "-g" | "-t" | "--glob" | "--type")
+            }
+            "jq" => matches!(w.as_str(), "--arg" | "--argjson"),
+            _ => false,
+        };
+        if takes_value {
+            keep_next = true;
+            kept.push(w);
+            continue;
+        }
+        let first_operand_is_script = matches!(
+            prog.as_str(),
+            "sed" | "gsed" | "awk" | "gawk" | "grep" | "egrep" | "fgrep" | "rg" | "jq"
+        );
+        if first_operand_is_script && !script_taken && !w.starts_with('-') {
+            script_taken = true;
+            continue;
+        }
+        kept.push(w);
+    }
+    kept.join(" ")
+}
+
+enum Word {
+    Text(String),
+    /// `;`, `&&`, `||`, `|`, `&`, `(`, `)` or a newline: the next word starts a new command.
+    Separator,
+}
+
+/// Split a shell command into words, honoring single and double quotes and backslashes, with
+/// command separators as their own items. Enough for the policy; not a full shell parser.
+fn shell_words(cmd: &str) -> Vec<Word> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_word = false;
+    let mut chars = cmd.chars().peekable();
+    let flush = |cur: &mut String, in_word: &mut bool, out: &mut Vec<Word>| {
+        if *in_word {
+            out.push(Word::Text(std::mem::take(cur)));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                cur.push(n);
+                            }
+                        }
+                        _ => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ';' | '&' | '|' | '(' | ')' | '\n' => {
+                flush(&mut cur, &mut in_word, &mut out);
+                out.push(Word::Separator);
+            }
+            c if c.is_whitespace() => flush(&mut cur, &mut in_word, &mut out),
+            c => {
+                in_word = true;
+                cur.push(c);
+            }
+        }
+    }
+    flush(&mut cur, &mut in_word, &mut out);
+    out
 }
 
 /// Expand leading `~`, `$HOME`, or `${HOME}` to a concrete path (or a synthetic `/__home__`
@@ -538,6 +678,22 @@ mod tests {
 
     fn assert_ask(d: Decision) {
         assert!(matches!(d, Decision::Ask(_)), "expected Ask, got {d:?}");
+    }
+
+    /// Held for real by a worker on 2026-11-28: sed and grep patterns are not paths.
+    #[test]
+    fn scripts_and_patterns_are_not_paths() {
+        assert_allow(eval_bash("cat README.md; sed -n '/^## 9\\./,$p' docs/DESIGN.md"));
+        assert_allow(eval_bash("sed -n '/^\\[features\\]/,/^\\[lib\\]/p' Cargo.toml"));
+        assert_allow(eval_bash("sed -n '/struct RegisterParams/,/^}/p' crates/daemon/src/server.rs"));
+        assert_allow(eval_bash("grep -rn \"/usr/local\" crates/ | head"));
+        assert_allow(eval_bash("awk -F: '/^root/ {print $1}' notes.txt"));
+        assert_allow(eval_bash("jq '.a | select(.b == \"/x\")' data.json"));
+        assert_allow(eval_bash("python3 -c 'print(\"/etc/hosts\")'"));
+        // A real path in the same command is still seen.
+        assert_ask(eval_bash("sed -n '/^x/p' /etc/passwd"));
+        assert_ask(eval_bash("grep -e foo /Users/tester/Project/comos/src/lib.rs"));
+        assert_ask(eval_bash("cd docs && sed -i '' 's/a/b/' /etc/hosts"));
     }
 
     #[test]
