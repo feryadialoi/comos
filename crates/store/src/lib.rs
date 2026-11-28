@@ -78,6 +78,8 @@ pub struct Worker {
     pub effort: Option<String>,
     pub supervisor: String,
     pub session: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
 }
@@ -179,7 +181,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 );
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
- model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL
+ model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
+ worktree TEXT, branch TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -257,17 +260,19 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        ensure_worker_columns(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        ensure_worker_columns(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch])?;
         Ok(())
     }
     pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
@@ -303,6 +308,8 @@ impl Store {
                     supervisor: r.get("supervisor")?,
                     session: r.get("session")?,
                     started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
+                    worktree: r.get("worktree")?,
+                    branch: r.get("branch")?,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -762,6 +769,19 @@ impl Store {
     }
 }
 
+fn ensure_worker_columns(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(workers)")?;
+    let columns = stmt.query_map([], |row| row.get::<_, String>("name"))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|c| c == "worktree") {
+        conn.execute("ALTER TABLE workers ADD COLUMN worktree TEXT", [])?;
+    }
+    if !columns.iter().any(|c| c == "branch") {
+        conn.execute("ALTER TABLE workers ADD COLUMN branch TEXT", [])?;
+    }
+    Ok(())
+}
+
 fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<String> {
     (1u32..)
         .map(|n| format!("{kind}.{project}.{n}"))
@@ -789,6 +809,8 @@ mod tests {
             effort: None,
             supervisor: "human".into(),
             session: None,
+            worktree: None,
+            branch: None,
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");

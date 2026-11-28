@@ -362,6 +362,7 @@ fn tools() -> Value {
                     "tier": tier,
                     "model": model,
                     "cwd": { "type": "string", "description": "Working directory; defaults to yours." },
+                    "worktree": { "type": "boolean", "description": "Start in a new git worktree for this worker." },
                 },
                 "required": ["kind"],
             },

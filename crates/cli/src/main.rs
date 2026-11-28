@@ -85,6 +85,9 @@ enum Cmd {
         tier: Option<String>,
         #[arg(long)]
         model: Option<String>,
+        /// Create this worker in a separate git worktree.
+        #[arg(long)]
+        worktree: bool,
     },
     /// Give a worker a task.
     Dispatch {
@@ -252,14 +255,14 @@ async fn run(cmd: Cmd) -> ExitCode {
             cwd,
             tier,
             model,
+            worktree,
         } => {
             let cwd = cwd.or_else(|| {
                 std::env::current_dir()
                     .ok()
                     .map(|c| c.display().to_string())
             });
-            let p =
-                json!({ "as": "human", "kind": kind, "cwd": cwd, "tier": tier, "model": model });
+            let p = json!({ "as": "human", "kind": kind, "cwd": cwd, "tier": tier, "model": model, "worktree": worktree });
             print(Client::new(paths).call("spawn", p).await)
         }
         Cmd::Dispatch {

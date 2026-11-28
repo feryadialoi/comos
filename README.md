@@ -108,6 +108,8 @@ comos status
 comos kill codex.myproject.w1
 ```
 
+Worker worktrees go under `<repo>/.comos/worktrees`; add `.comos/` to your repository's `.gitignore`.
+
 ## Across machines
 
 Pair two daemons once, each with the other's fingerprint. The machine that can be reached (a VPS)

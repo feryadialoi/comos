@@ -32,6 +32,8 @@ pub(super) struct WorkerInfo {
     cwd: String,
     model: Option<String>,
     effort: Option<String>,
+    worktree: Option<String>,
+    branch: Option<String>,
     supervisor: String,
     /// starting, idle, busy, awaiting_approval, exited
     state: &'static str,
@@ -53,6 +55,8 @@ pub(super) struct SpawnParams {
     cwd: Option<String>,
     tier: Option<Tier>,
     model: Option<String>,
+    #[serde(default)]
+    worktree: bool,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +125,42 @@ fn outcome_state(o: Outcome) -> &'static str {
         Outcome::Cancelled => "cancelled",
         Outcome::Failed => "failed",
     }
+}
+
+fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError> {
+    let root = std::process::Command::new("git")
+        .args(["-C", cwd, "rev-parse", "--show-toplevel"])
+        .output()
+        .map_err(|e| RpcError::app("worktree_failed", format!("cannot run git: {e}")))?;
+    if !root.status.success() {
+        let message = String::from_utf8_lossy(&root.stderr).trim().to_owned();
+        return Err(RpcError::app(
+            "worktree_failed",
+            format!("cwd {cwd} is not in a git repository: {message}"),
+        ));
+    }
+    let root = String::from_utf8_lossy(&root.stdout).trim().to_owned();
+    let path = std::path::Path::new(&root)
+        .join(".comos")
+        .join("worktrees")
+        .join(worker);
+    let parent = path.parent().ok_or_else(|| {
+        RpcError::app("worktree_failed", "worktree path has no parent directory")
+    })?;
+    std::fs::create_dir_all(parent)
+        .map_err(|e| RpcError::app("worktree_failed", format!("cannot create worktree parent: {e}")))?;
+    let branch = format!("comos/{worker}");
+    let output = std::process::Command::new("git")
+        .args(["-C", &root, "worktree", "add"])
+        .arg(&path)
+        .args(["-b", &branch])
+        .output()
+        .map_err(|e| RpcError::app("worktree_failed", format!("cannot run git worktree add: {e}")))?;
+    if !output.status.success() {
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(RpcError::app("worktree_failed", message));
+    }
+    Ok((path.display().to_string(), branch))
 }
 
 impl Daemon {
@@ -200,15 +240,23 @@ impl Daemon {
                 .unwrap_or_default()
         };
         let now = OffsetDateTime::now_utc();
+        let (worker_cwd, worktree, branch) = if p.worktree {
+            let (path, branch) = create_worktree(&cwd, &name)?;
+            (path.clone(), Some(path), Some(branch))
+        } else {
+            (cwd, None, None)
+        };
         let row = comos_store::Worker {
             name,
             kind: p.kind,
             project,
-            cwd,
+            cwd: worker_cwd,
             model: model.model.clone(),
             effort: model.effort.clone(),
             supervisor: p.caller,
             session: None,
+            worktree,
+            branch,
             started_at: now,
         };
         self.store().insert_worker(&row).map_err(store_err)?;
@@ -280,6 +328,8 @@ impl Daemon {
             program: self.cfg.program(row.kind),
             cwd: row.cwd.clone().into(),
             model: row.model.clone(),
+            worktree: row.worktree.clone(),
+            branch: row.branch.clone(),
             effort: row.effort.clone(),
             resume,
             mcp: attach.then(|| Mcp {
