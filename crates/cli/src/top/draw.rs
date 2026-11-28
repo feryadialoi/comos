@@ -1,0 +1,1201 @@
+//! Drawing `comos top`: a header card, the tree, graph or timeline card, the approval card, the
+//! detail card and a line of keys.
+
+use ratatui::Frame;
+use ratatui::buffer::Buffer;
+use ratatui::layout::{Alignment, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Widget};
+use serde_json::json;
+use time::OffsetDateTime;
+
+use super::layout::{self, CARD_HEIGHT, Handed};
+use super::state::{App, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis};
+use crate::events::{self, call_text, fit, one_line};
+
+/// Event lines the open detail card asks for.
+const DETAIL_LINES: usize = 8;
+/// The graph's narrowest and widest cards.
+const CARD_MIN: usize = 24;
+const CARD_MAX: usize = 40;
+/// Columns of a tree row's state, `⏸ waiting on you 12m05s`.
+const STATE_WIDTH: usize = 23;
+const TOKENS_WIDTH: usize = 7;
+
+fn dim() -> Style {
+    Style::new().add_modifier(Modifier::DIM)
+}
+
+fn bold() -> Style {
+    Style::new().add_modifier(Modifier::BOLD)
+}
+
+fn amber() -> Style {
+    Style::new().fg(Color::Yellow)
+}
+
+/// The terminal style of one of the event feed's colors.
+fn style(color: events::Color) -> Style {
+    match color {
+        events::Color::Plain => Style::new(),
+        events::Color::Green => Style::new().fg(Color::Green),
+        events::Color::Amber => amber(),
+        events::Color::Red => Style::new().fg(Color::Red),
+        events::Color::Dim => dim(),
+        events::Color::Kind(n) => Style::new().fg(Color::Indexed(n)),
+    }
+}
+
+/// An agent's mark and its style, from the event feed's table.
+fn mark(name: &str) -> (&'static str, Style) {
+    let (mark, color) = events::agent(name);
+    (mark, style(color))
+}
+
+fn state_style(shown: Shown) -> Style {
+    match shown {
+        Shown::Busy | Shown::Done => Style::new().fg(Color::Green),
+        Shown::Checking => Style::new().fg(Color::Cyan),
+        Shown::Waiting => amber(),
+        Shown::Starting | Shown::Idle => Style::new(),
+        Shown::Exited => dim(),
+    }
+}
+
+fn columns(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// `text` cut to `width` columns, with `…` when something was left out.
+fn cut(text: &str, width: usize) -> String {
+    fit(text, width).0
+}
+
+/// `pieces` cut to `width` columns together.
+fn line(pieces: Vec<(String, Style)>, width: usize) -> Line<'static> {
+    let mut left = width;
+    let mut spans = Vec::new();
+    for (text, style) in pieces {
+        let (text, used, whole) = fit(&text, left);
+        spans.push(Span::styled(text, style));
+        if !whole {
+            break;
+        }
+        left -= used;
+    }
+    Line::from(spans)
+}
+
+/// A box with rounded corners; `title` and `right` sit in its top border. Returns the inside,
+/// one column in from the sides.
+fn card(
+    buf: &mut Buffer,
+    area: Rect,
+    title: Vec<(String, Style)>,
+    right: Option<(String, Style)>,
+    border: Style,
+) -> Rect {
+    // `╭─ title ─╮`: the corners and a dash and a space at each end of a title.
+    let room = usize::from(area.width).saturating_sub(6);
+    let wanted: usize = title.iter().map(|(t, _)| columns(t)).sum();
+    let right = right.map(|(text, style)| {
+        // The title keeps its columns first, but the right one gets at least a third.
+        let left = room.saturating_sub(wanted + 4).max(room / 3);
+        (cut(&text, left), style)
+    });
+    let taken = right.as_ref().map_or(0, |(t, _)| columns(t) + 4);
+    let mut spans = line(title, room.saturating_sub(taken)).spans;
+    spans.insert(0, Span::styled("─ ", border));
+    spans.push(Span::raw(" "));
+    let mut block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(border)
+        .title_top(Line::from(spans));
+    if let Some((text, style)) = right.filter(|(t, _)| columns(t) > 1) {
+        block = block.title_top(
+            Line::from(vec![
+                Span::raw(" "),
+                Span::styled(text, style),
+                Span::styled(" ─", border),
+            ])
+            .alignment(Alignment::Right),
+        );
+    }
+    let inside = block.inner(area);
+    block.render(area, buf);
+    Rect {
+        x: inside.x + 1.min(inside.width),
+        width: inside.width.saturating_sub(2),
+        ..inside
+    }
+}
+
+fn put(buf: &mut Buffer, area: Rect, row: u16, text: &Line) {
+    if row < area.height {
+        buf.set_line(area.x, area.y + row, text, area.width);
+    }
+}
+
+/// How tall the whole frame is at `width` columns when nothing has to be cut or scrolled.
+pub fn natural_height(app: &App, width: u16, now: i64) -> u16 {
+    let approval = if app.card_approval().is_some() {
+        layout::APPROVAL_HEIGHT
+    } else {
+        0
+    };
+    (layout::HEADER_HEIGHT + approval + detail_height(app) + 1)
+        .saturating_add(main_height(app, width, now))
+}
+
+/// How tall the main card is when all of the view shows.
+fn main_height(app: &App, width: u16, now: i64) -> u16 {
+    let inner = usize::from(width.saturating_sub(4));
+    let main = match app.view {
+        View::Tree => tree_lines(app, inner, now).0.len(),
+        View::Graph => graph_of(app, now).height,
+        View::Timeline => app.workers.len() + 2,
+    };
+    u16::try_from(main.max(1) + 2).unwrap_or(u16::MAX)
+}
+
+fn detail_height(app: &App) -> u16 {
+    let lines = match app.selected_worker() {
+        Some(w) if app.detail_open => {
+            let task = app.task_of(w);
+            app.detail_events(&w.name, task.as_deref())
+                .len()
+                .clamp(1, DETAIL_LINES)
+        }
+        Some(_) => 1,
+        None => return 0,
+    };
+    lines as u16 + 2
+}
+
+pub fn draw(frame: &mut Frame, app: &App, now: i64) {
+    let area = frame.area();
+    let main = main_height(app, area.width, now);
+    let buf = frame.buffer_mut();
+    let heights = layout::heights(
+        area.height,
+        main,
+        app.card_approval().is_some(),
+        detail_height(app),
+    );
+    let mut y = area.y;
+    let mut next = |height: u16| {
+        let part = Rect { y, height, ..area };
+        y += height;
+        part
+    };
+    header(buf, next(heights.header), app);
+    main_card(buf, next(heights.main), app, now);
+    approval_card(buf, next(heights.approval), app);
+    detail_card(buf, next(heights.detail), app);
+    footer(buf, next(heights.footer), app, now);
+}
+
+fn header(buf: &mut Buffer, area: Rect, app: &App) {
+    if area.height == 0 {
+        return;
+    }
+    let title = vec![(format!("ComOS ─ {}", one_line(&app.host)), bold())];
+    let inside = card(buf, area, title, None, dim());
+    let width = usize::from(inside.width);
+    let (live, waiting, tokens) = app.totals();
+    let status = match &app.link {
+        Link::Online => None,
+        Link::Connecting => Some(("connecting to comosd…".to_owned(), dim())),
+        Link::Offline(why) => Some((
+            format!("no daemon, retrying: {}", one_line(why)),
+            Style::new().fg(Color::Red),
+        )),
+    };
+    let tokens = layout::tokens(tokens);
+    let waiting_style = if waiting > 0 { amber() } else { Style::new() };
+    let totals = |long: bool| {
+        let (live_word, waiting_word, tokens_word) = if long {
+            (" workers live", " waiting on you", " tokens")
+        } else {
+            (" live", " waiting", " tok")
+        };
+        vec![
+            (format!("{live}{live_word}"), Style::new()),
+            (" · ".to_owned(), dim()),
+            (format!("{waiting}{waiting_word}"), waiting_style),
+            (" · ".to_owned(), dim()),
+            (format!("{tokens}{tokens_word}"), Style::new()),
+        ]
+    };
+    let size = |pieces: &[(String, Style)]| pieces.iter().map(|(t, _)| columns(t)).sum::<usize>();
+    // Counts from before the daemon went away would pass for current ones.
+    if let Some((text, style)) = status {
+        put(buf, inside, 0, &line(vec![(text, style)], width));
+        return;
+    }
+    let mut shown = totals(true);
+    if size(&shown) > width {
+        shown = totals(false);
+    }
+    let pad = width.saturating_sub(size(&shown));
+    shown.insert(0, (" ".repeat(pad), Style::new()));
+    put(buf, inside, 0, &line(shown, width));
+}
+
+fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    if area.height == 0 {
+        return;
+    }
+    let title = match app.view {
+        View::Tree => "tree · who supervises whom",
+        View::Graph => "graph · ▼ supervises  ┊ handed over",
+        View::Timeline => "timeline · last 30 minutes",
+    };
+    let inside = card(buf, area, vec![(title.into(), bold())], None, dim());
+    if app.workers.is_empty() {
+        let text = match app.link {
+            Link::Online => "no workers yet: comos spawn --kind <kind>",
+            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+        };
+        let text = line(vec![(text.into(), dim())], inside.width.into());
+        put(buf, inside, 0, &text);
+        return;
+    }
+    match app.view {
+        View::Tree => tree_view(buf, inside, app, now),
+        View::Graph => graph_view(buf, inside, app, now),
+        View::Timeline => timeline_view(buf, inside, app, now),
+    }
+}
+
+/// The state of a worker with the time on its current task.
+fn state_text(app: &App, name: &str, now: i64) -> (String, Style) {
+    let Some(w) = app.worker(name) else {
+        return (String::new(), Style::new());
+    };
+    let shown = app.shown(w);
+    let age = app
+        .task_age(w, now)
+        .map_or_else(String::new, |ms| format!(" {}", layout::age(ms)));
+    (
+        format!("{} {}{age}", shown.glyph(), shown.word()),
+        state_style(shown),
+    )
+}
+
+/// The tree view's lines, and which of them belong to the selection: its first and how many.
+fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize, usize)) {
+    let rows = layout::tree_rows(&app.tree, &app.collapsed);
+    // The marker, the branch, the fold sign and the mark come before the name.
+    let lead = |branch: &str| 2 + columns(branch) + 4;
+    let widest = rows
+        .iter()
+        .map(|r| lead(&r.branch) + columns(app.tree.nodes[r.node].id.name()))
+        .max()
+        .unwrap_or(0);
+    // Names give way first, so the state and the tokens stay on an 80 column screen.
+    let name_width = widest.min(width.saturating_sub(STATE_WIDTH + TOKENS_WIDTH + 3).max(24));
+    let mut lines = Vec::new();
+    let mut selected = (0, 1);
+    for row in rows {
+        let node = &app.tree.nodes[row.node];
+        let name = node.id.name();
+        let is_selected = app.selected.as_ref() == Some(&node.id);
+        let folded = app.collapsed.contains(&node.id);
+        let sign = match (node.children.is_empty(), folded) {
+            (true, _) => " ",
+            (false, true) => "▸",
+            (false, false) => "▾",
+        };
+        let (glyph, glyph_style) = mark(name);
+        let room = name_width.saturating_sub(lead(&row.branch));
+        let shown_name = cut(&one_line(name), room);
+        let pad = room.saturating_sub(columns(&shown_name));
+        let worker = match &node.id {
+            NodeId::Worker(_) => app.worker(name),
+            NodeId::Supervisor(_) => None,
+        };
+        let exited = worker.is_some_and(|w| w.state == "exited");
+        let name_style = match (is_selected, exited) {
+            (true, _) => bold().add_modifier(Modifier::UNDERLINED),
+            (false, true) => dim(),
+            (false, false) => Style::new(),
+        };
+        let (state, state_color) = match worker {
+            Some(_) => state_text(app, name, now),
+            None => ("supervisor".to_owned(), dim()),
+        };
+        let spent = match worker {
+            Some(w) if folded => layout::tokens(app.rollup(row.node).tokens.max(w.tokens())),
+            Some(w) if w.usage.is_some() => layout::tokens(w.tokens()),
+            _ => String::new(),
+        };
+        let mut pieces = vec![
+            (if is_selected { "› " } else { "  " }.to_owned(), bold()),
+            (row.branch.clone(), dim()),
+            (format!("{sign} "), Style::new()),
+            (format!("{glyph} "), glyph_style),
+            (shown_name, name_style),
+            (" ".repeat(pad + 2), Style::new()),
+            (
+                format!(
+                    "{state}{}",
+                    " ".repeat(STATE_WIDTH.saturating_sub(columns(&state)))
+                ),
+                state_color,
+            ),
+            (format!("{spent:>TOKENS_WIDTH$}"), Style::new()),
+        ];
+        let handed = worker
+            .and_then(|w| app.handed_from(w))
+            .map(|from| format!("⇠ handed over from {}", one_line(from)));
+        let used: usize = pieces.iter().map(|(t, _)| columns(t)).sum();
+        let mut under = Vec::new();
+        let indent = format!("  {}{}", row.below, "    ");
+        if let Some(handed) = handed {
+            if used + 2 + columns(&handed) <= width {
+                pieces.push((format!("  {handed}"), dim()));
+            } else {
+                under.push(line(vec![(indent.clone(), dim()), (handed, dim())], width));
+            }
+        }
+        if folded {
+            let sum = app.rollup(row.node);
+            let (glyph, style) = if sum.waiting > 0 {
+                ("⏸ ", amber())
+            } else {
+                ("", dim())
+            };
+            under.push(line(
+                vec![
+                    (indent, dim()),
+                    (format!("{glyph}{}", sum.summary()), style),
+                ],
+                width,
+            ));
+        }
+        if is_selected {
+            selected = (lines.len(), 1 + under.len());
+        }
+        lines.push(line(pieces, width));
+        lines.append(&mut under);
+    }
+    (lines, selected)
+}
+
+fn tree_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    let (lines, (first, count)) = tree_lines(app, area.width.into(), now);
+    let from = layout::pan(first, count, lines.len(), area.height.into());
+    for (row, text) in lines.iter().skip(from).take(area.height.into()).enumerate() {
+        put(buf, area, row as u16, text);
+    }
+}
+
+/// The two lines inside a graph card.
+fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 2] {
+    let id = &app.tree.nodes[node].id;
+    let folded = app.collapsed.contains(id);
+    let sum = app.rollup(node);
+    let summary = (
+        sum.summary(),
+        if sum.waiting > 0 && folded {
+            amber()
+        } else {
+            dim()
+        },
+    );
+    let NodeId::Worker(name) = id else {
+        return [("supervisor".into(), dim()), summary];
+    };
+    let state = state_text(app, name, now);
+    if folded {
+        return [state, summary];
+    }
+    let spent = app
+        .worker(name)
+        .filter(|w| w.usage.is_some())
+        .map_or_else(|| "no usage yet".into(), |w| layout::tokens(w.tokens()));
+    let turns = app.history.get(name).map(|h| h.turns.iter().copied());
+    let spark = turns.map(layout::sparkline).unwrap_or_default();
+    let usage = if spark.is_empty() {
+        spent
+    } else {
+        format!("{spark}  {spent}")
+    };
+    [state, (usage, Style::new())]
+}
+
+fn graph_of(app: &App, now: i64) -> layout::Graph {
+    let handed: Vec<Handed> = (0..app.tree.nodes.len())
+        .filter_map(|to| {
+            let NodeId::Worker(name) = &app.tree.nodes[to].id else {
+                return None;
+            };
+            let from = app.handed_from(app.worker(name)?)?;
+            Some(Handed {
+                to,
+                from: app.tree.find(&NodeId::Worker(from.to_owned())),
+                from_name: one_line(from),
+            })
+        })
+        .collect();
+    let width = |node: usize| {
+        let [a, b] = card_lines(app, node, now);
+        // `╭─ ✻ name ─╮` takes the name and seven more.
+        let title = columns(app.tree.nodes[node].id.name()) + 9;
+        title
+            .max(columns(&a.0) + 4)
+            .max(columns(&b.0) + 4)
+            .clamp(CARD_MIN, CARD_MAX)
+    };
+    layout::graph(&app.tree, &app.collapsed, width, &handed)
+}
+
+fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    let graph = graph_of(app, now);
+    let (width, height) = (usize::from(area.width), usize::from(area.height));
+    let selected = app
+        .selected
+        .as_ref()
+        .and_then(|id| app.tree.find(id))
+        .and_then(|n| graph.place(n));
+    let (from_x, from_y) = selected.map_or((0, 0), |p| {
+        (
+            layout::pan(p.x, p.width, graph.width, width),
+            layout::pan(p.y, CARD_HEIGHT, graph.height, height),
+        )
+    });
+    // A graph narrower than the card sits in its middle.
+    let pad = width.saturating_sub(graph.width) / 2;
+    // Text at a place in the graph, as much of it as the window shows.
+    let mut paint = |x: usize, y: usize, text: &str, style: Style| {
+        let Some(row) = y.checked_sub(from_y).filter(|r| *r < height) else {
+            return;
+        };
+        let mut x = x + pad;
+        for c in text.chars() {
+            let size = columns(c.encode_utf8(&mut [0; 4]));
+            if let Some(col) = x.checked_sub(from_x).filter(|c| c + size <= width) {
+                let at = (area.x + col as u16, area.y + row as u16);
+                buf.set_stringn(at.0, at.1, c.encode_utf8(&mut [0; 4]), size, style);
+            }
+            x += size;
+        }
+    };
+    for &(x, y, c) in &graph.dotted {
+        paint(x, y, c.encode_utf8(&mut [0; 4]), amber());
+    }
+    for &(x, y, c) in &graph.solid {
+        paint(x, y, c.encode_utf8(&mut [0; 4]), dim());
+    }
+    for (x, y, text, room) in &graph.labels {
+        paint(*x, *y, &cut(text, *room), amber());
+    }
+    for p in &graph.places {
+        let node = &app.tree.nodes[p.node];
+        let name = node.id.name();
+        let is_selected = app.selected.as_ref() == Some(&node.id);
+        let waits = matches!(node.id, NodeId::Worker(_)) && app.waits(name)
+            || app.collapsed.contains(&node.id) && app.rollup(p.node).waiting > 0;
+        let border = match (waits, is_selected) {
+            (true, true) => amber().add_modifier(Modifier::BOLD),
+            (true, false) => amber(),
+            (false, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            (false, false) => dim(),
+        };
+        let (glyph, glyph_style) = mark(name);
+        let fold = match app.collapsed.contains(&node.id) {
+            true => "▸ ",
+            false => "",
+        };
+        let lead = if is_selected { "›" } else { "─" };
+        let title = cut(
+            &format!("{fold}{}", one_line(name)),
+            p.width.saturating_sub(7),
+        );
+        let fill = p.width.saturating_sub(columns(&title) + 7);
+        paint(p.x, p.y, &format!("╭{lead} "), border);
+        paint(p.x + 3, p.y, glyph, glyph_style);
+        paint(p.x + 5, p.y, &title, bold());
+        paint(
+            p.x + 5 + columns(&title),
+            p.y,
+            &format!(" {}╮", "─".repeat(fill)),
+            border,
+        );
+        for (i, (text, style)) in card_lines(app, p.node, now).into_iter().enumerate() {
+            let y = p.y + 1 + i;
+            paint(p.x, y, &format!("│{}│", " ".repeat(p.width - 2)), border);
+            paint(p.x + 2, y, &cut(&text, p.width - 4), style);
+        }
+        let bottom = format!("╰{}╯", "─".repeat(p.width - 2));
+        paint(p.x, p.y + CARD_HEIGHT - 1, &bottom, border);
+    }
+}
+
+fn timeline_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    let width = usize::from(area.width);
+    let workers: Vec<&str> = app
+        .tree
+        .all()
+        .into_iter()
+        .filter_map(|n| match &app.tree.nodes[n].id {
+            NodeId::Worker(name) => Some(name.as_str()),
+            NodeId::Supervisor(_) => None,
+        })
+        .collect();
+    let widest = workers.iter().map(|w| columns(w)).max().unwrap_or(0);
+    let name_width = widest.min((width / 3).max(12));
+    let start = name_width + 6;
+    let cells = width.saturating_sub(start);
+    let selected = workers
+        .iter()
+        .position(|w| app.selected.as_ref().is_some_and(|s| s.name() == *w))
+        .unwrap_or(0);
+    // The last two rows hold the time axis and the legend.
+    let rows = usize::from(area.height.saturating_sub(2)).max(1);
+    let from = layout::pan(selected, 1, workers.len(), rows);
+    let mut row = 0;
+    for (i, name) in workers.iter().enumerate().skip(from).take(rows) {
+        let (glyph, glyph_style) = mark(name);
+        let shown_name = cut(&one_line(name), name_width);
+        let pad = name_width.saturating_sub(columns(&shown_name));
+        let name_style = if i == selected {
+            bold().add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::new()
+        };
+        let mut pieces = vec![
+            (if i == selected { "› " } else { "  " }.to_owned(), bold()),
+            (format!("{glyph} "), glyph_style),
+            (shown_name, name_style),
+            (" ".repeat(pad + 2), Style::new()),
+        ];
+        let segments = app.history.get(*name).map(|h| h.segments.as_slice());
+        let phases = layout::timeline(segments.unwrap_or_default(), now - WINDOW_MS, now, cells);
+        pieces.extend(phases.chunk_by(|a, b| a == b).map(|run| {
+            let (glyph, style) = phase_cell(run[0]);
+            (glyph.repeat(run.len()), style)
+        }));
+        put(buf, area, row, &line(pieces, width));
+        row += 1;
+    }
+    if cells >= 16 {
+        let mut axis = format!("{}-30m", " ".repeat(start));
+        let middle = start + cells / 2 - 2;
+        axis.push_str(&" ".repeat(middle.saturating_sub(columns(&axis))));
+        axis.push_str("-15m");
+        axis.push_str(&" ".repeat((start + cells - 3).saturating_sub(columns(&axis))));
+        axis.push_str("now");
+        put(buf, area, row, &line(vec![(axis, dim())], width));
+        row += 1;
+    }
+    let long = width >= 62;
+    let mut legend = Vec::new();
+    for (phase, words, short) in [
+        (Phase::Busy, "busy or checking", "busy"),
+        (Phase::Waiting, "waiting on approval", "waiting"),
+        (Phase::Idle, "idle", "idle"),
+    ] {
+        let (glyph, style) = phase_cell(phase);
+        legend.push((format!("  {glyph} "), style));
+        legend.push((if long { words } else { short }.to_owned(), dim()));
+    }
+    put(buf, area, row, &line(legend, width));
+}
+
+fn phase_cell(phase: Phase) -> (&'static str, Style) {
+    match phase {
+        Phase::Busy => ("█", Style::new().fg(Color::Green)),
+        Phase::Waiting => ("▒", amber()),
+        Phase::Idle => ("░", dim()),
+        Phase::Gone => (" ", Style::new()),
+    }
+}
+
+fn approval_card(buf: &mut Buffer, area: Rect, app: &App) {
+    let Some(request) = app.card_approval() else {
+        return;
+    };
+    if area.height == 0 {
+        return;
+    }
+    let (glyph, glyph_style) = mark(&request.worker);
+    let title = vec![
+        ("⏸ ".to_owned(), amber()),
+        (format!("{glyph} "), glyph_style),
+        (one_line(&request.worker), bold()),
+        (" wants to run".to_owned(), amber()),
+    ];
+    let held = app
+        .held
+        .get(&request.request_id)
+        .map(|why| (format!("held: {}", one_line(why)), amber()));
+    let inside = card(buf, area, title, held, amber());
+    let width = usize::from(inside.width);
+    let cwd = app.worker(&request.worker).map(|w| w.cwd.as_str());
+    let asked = json!({ "tool": request.tool, "detail": request.detail, "cwd": cwd });
+    let command = one_line(&call_text(&asked));
+    let keys = if width >= 56 {
+        "a allow · d deny · n note"
+    } else {
+        "a/d/n"
+    };
+    let room = width.saturating_sub(columns(keys) + 2);
+    let command = cut(&command, room);
+    let pad = width.saturating_sub(columns(&command) + columns(keys));
+    let text = line(
+        vec![
+            (command, bold()),
+            (" ".repeat(pad), Style::new()),
+            (keys.to_owned(), amber()),
+        ],
+        width,
+    );
+    put(buf, inside, 0, &text);
+}
+
+/// An event as the detail card shows it: a badge, its color and the detail.
+fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
+    use events::Color::{Amber, Dim, Plain};
+    let mut data = event.data.clone();
+    if let Some(fields) = data.as_object_mut()
+        && !fields.contains_key("cwd")
+    {
+        fields.insert("cwd".into(), json!(cwd));
+    }
+    let field = |key: &str| data[key].as_str().unwrap_or("").to_owned();
+    let first = |text: String| text.trim().lines().next().unwrap_or("").to_owned();
+    let (badge, color, detail) = match event.kind.as_str() {
+        "tool" => {
+            let tool = field("name");
+            let call =
+                json!({ "tool": tool, "detail": field("detail"), "cwd": data["cwd"].clone() });
+            let said = call_text(&call);
+            // A command or a path says little without the tool that ran it.
+            let detail = if said.starts_with(&tool) {
+                said
+            } else {
+                format!("{tool} {said}")
+            };
+            ("tool", Plain, detail)
+        }
+        "dispatched" => ("dispatched", Dim, format!("by {}", field("by"))),
+        "started" => ("started", Dim, String::new()),
+        "ready" => ("ready", Dim, String::new()),
+        "checking" => ("checking", Plain, field("command")),
+        "steered" => (
+            "steer",
+            Amber,
+            format!("{} (by {})", first(field("text")), field("by")),
+        ),
+        "note" => ("note", Dim, first(field("text"))),
+        "kill_requested" => ("kill", Amber, format!("by {}", field("by"))),
+        kind => {
+            let (badge, color, detail) = events::describe(kind, &data);
+            let badge = if badge == "event" { kind } else { badge };
+            return (badge.to_owned(), color, detail);
+        }
+    };
+    (badge.to_owned(), color, detail)
+}
+
+fn clock(app: &App, at: &str) -> String {
+    let time = millis(at)
+        .and_then(|ms| OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok())
+        .map(|t| t.to_offset(app.zone));
+    match time {
+        Some(t) => format!("{:02}:{:02}:{:02}", t.hour(), t.minute(), t.second()),
+        None => "--:--:--".into(),
+    }
+}
+
+fn detail_card(buf: &mut Buffer, area: Rect, app: &App) {
+    let Some(worker) = app.selected_worker() else {
+        return;
+    };
+    if area.height == 0 {
+        return;
+    }
+    let task = app.task_of(worker);
+    let events = app.detail_events(&worker.name, task.as_deref());
+    let title = match &task {
+        Some(id) => {
+            let prompt = app
+                .tasks
+                .iter()
+                .find(|t| t.id == *id)
+                .and_then(|t| t.prompt.trim().lines().next())
+                .unwrap_or("");
+            vec![
+                (format!("task {id}"), bold()),
+                (format!(" · {}", one_line(prompt)), Style::new()),
+            ]
+        }
+        None => vec![
+            (one_line(&worker.name), bold()),
+            (" · no task yet".to_owned(), dim()),
+        ],
+    };
+    let inside = card(buf, area, title, None, dim());
+    let width = usize::from(inside.width);
+    let rows = |event: &FeedEvent| {
+        let (badge, color, detail) = event_words(event, Some(&worker.cwd));
+        vec![
+            (clock(app, &event.at), dim()),
+            (format!("  {badge:<12}"), style(color)),
+            (format!("  {}", one_line(&detail)), Style::new()),
+        ]
+    };
+    if !app.detail_open {
+        let mut summary = vec![(format!("▸ {} events · enter opens", events.len()), dim())];
+        if let Some(last) = events.last() {
+            summary.push((" · last ".to_owned(), dim()));
+            let (badge, color, detail) = event_words(last, Some(&worker.cwd));
+            summary.push((badge, style(color)));
+            summary.push((format!(" {}", one_line(&detail)), Style::new()));
+        }
+        put(buf, inside, 0, &line(summary, width));
+        return;
+    }
+    if events.is_empty() {
+        let text = line(vec![("nothing has happened yet".into(), dim())], width);
+        put(buf, inside, 0, &text);
+    }
+    let skip = events.len().saturating_sub(inside.height.into());
+    for (row, event) in events.iter().skip(skip).enumerate() {
+        put(buf, inside, row as u16, &line(rows(event), width));
+    }
+}
+
+/// The last line: a prompt while one is open, what an action came to, or the keys.
+fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    if area.height == 0 {
+        return;
+    }
+    let width = usize::from(area.width);
+    // A prompt shows the end of what is typed, which is where the typing happens.
+    let prompt = |ask: String, text: &str| {
+        let room = width.saturating_sub(columns(&ask) + 2);
+        let mut typed = one_line(text);
+        // `one_line` trims, and a space just typed must still move the cursor.
+        typed.push_str(&" ".repeat(text.len() - text.trim_end_matches(' ').len()));
+        while columns(&typed) > room && !typed.is_empty() {
+            typed.remove(0);
+        }
+        vec![
+            (ask, amber()),
+            (format!(" {typed}"), Style::new()),
+            ("▏".to_owned(), bold()),
+        ]
+    };
+    let pieces = match &app.mode {
+        Mode::Note { worker, text, .. } => {
+            prompt(format!("deny {worker}, note (enter sends, esc):"), text)
+        }
+        Mode::Handover { worker, text, .. } => prompt(
+            format!("hand {worker} over to a kind or worker (enter, esc):"),
+            text,
+        ),
+        Mode::ConfirmCancel { worker, task } => {
+            let mut ask = format!("cancel task {task} on {worker}? y/n");
+            // The question and its keys matter more than the id.
+            if columns(&ask) > width {
+                ask = format!("cancel the task on {worker}? y/n");
+            }
+            vec![(ask, amber())]
+        }
+        Mode::Normal => match app.notice(now) {
+            Some((text, failed)) => {
+                let color = if failed { Color::Red } else { Color::Green };
+                vec![(one_line(text), Style::new().fg(color))]
+            }
+            None => vec![(keys(width).to_owned(), dim())],
+        },
+    };
+    put(buf, area, 0, &line(pieces, width));
+}
+
+/// The key hints, shorter on a narrow screen.
+fn keys(width: usize) -> &'static str {
+    [
+        "g graph · w tree · t timeline   ←↑↓→ move · enter detail · c cancel · h handover · q",
+        "g graph · w tree · t timeline  ←↑↓→ move · enter · c cancel · h handover · q",
+        "g/w/t view · ←↑↓→ · enter · c cancel · h handover · q",
+    ]
+    .into_iter()
+    .find(|hints| columns(hints) <= width)
+    .unwrap_or("g w t · ←↑↓→ · q quit")
+}
+
+/// A buffer as plain text, one line per row, without trailing spaces.
+pub fn text_of(buf: &Buffer) -> String {
+    let area = buf.area;
+    (area.y..area.bottom())
+        .map(|y| {
+            let mut row = String::new();
+            let mut covered = 0;
+            for x in area.x..area.right() {
+                let symbol = buf[(x, y)].symbol();
+                // The cells a wide character covers hold nothing of their own.
+                if covered == 0 {
+                    row.push_str(symbol);
+                    covered = columns(symbol).saturating_sub(1);
+                } else {
+                    covered -= 1;
+                }
+            }
+            format!("{}\n", row.trim_end())
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::KeyCode;
+    use serde_json::Value;
+
+    use super::*;
+    use crate::top::state::tests::*;
+    use crate::top::state::{TaskRow, Update};
+
+    /// A lead with two children, one of them waiting, one handed the other's task.
+    fn scene() -> App {
+        let workers = vec![
+            spent(
+                running(
+                    worker("claude.comos.w1", "human", 0),
+                    "task-lead-0001",
+                    "busy",
+                ),
+                40_000,
+            ),
+            spent(worker("pi.comos.w1", "claude.comos.w1", 1), 5_000),
+            running(
+                worker("codex.comos.w1", "claude.comos.w1", 2),
+                "task-next-0002",
+                "awaiting_approval",
+            ),
+        ];
+        let task = |id: &str, worker: &str, from: Option<&str>, secs: i64| TaskRow {
+            id: id.into(),
+            worker: worker.into(),
+            prompt: format!("Prompt of {id}\nsecond line"),
+            state: "running".into(),
+            handed_from: from.map(str::to_owned),
+            created_at: at(secs),
+        };
+        let spawned = |seq: i64, name: &str, secs: i64| {
+            event(
+                seq,
+                secs,
+                name,
+                "",
+                "spawned",
+                json!({ "started_at": at(secs), "cwd": "/w" }),
+            )
+        };
+        let events = vec![
+            spawned(1, "claude.comos.w1", 0),
+            spawned(2, "pi.comos.w1", 1),
+            spawned(3, "codex.comos.w1", 2),
+            event(
+                4,
+                60,
+                "claude.comos.w1",
+                "task-lead-0001",
+                "started",
+                Value::Null,
+            ),
+            event(
+                5,
+                61,
+                "pi.comos.w1",
+                "task-old-0000",
+                "started",
+                Value::Null,
+            ),
+            event(
+                6,
+                90,
+                "pi.comos.w1",
+                "task-old-0000",
+                "turn_ended",
+                json!({ "outcome": "cancelled", "usage": { "input_tokens": 5000, "output_tokens": 0, "cached_tokens": 0 } }),
+            ),
+            event(
+                7,
+                600,
+                "codex.comos.w1",
+                "task-next-0002",
+                "started",
+                Value::Null,
+            ),
+            event(
+                8,
+                900,
+                "codex.comos.w1",
+                "task-next-0002",
+                "approval_needed",
+                json!({ "request_id": "r1", "held_by_policy": "matched hold rule: git push", "tool": "Bash", "detail": "{\"command\":\"git push\"}" }),
+            ),
+        ];
+        let watched = vec![
+            event(
+                9,
+                62,
+                "claude.comos.w1",
+                "task-lead-0001",
+                "tool",
+                json!({ "name": "Bash", "detail": "{\"command\":\"cargo test\"}" }),
+            ),
+            event(
+                10,
+                63,
+                "claude.comos.w1",
+                "task-lead-0001",
+                "tool",
+                json!({ "name": "Read", "detail": "{\"file_path\":\"/w/src/lib.rs\"}" }),
+            ),
+        ];
+        let mut app = App::new("mac".into(), time::UtcOffset::UTC);
+        app.apply(
+            Update {
+                workers,
+                approvals: vec![approval("r1", "codex.comos.w1", "git push origin main")],
+                tasks: Some(vec![
+                    task("task-lead-0001", "claude.comos.w1", None, 59),
+                    task("task-old-0000", "pi.comos.w1", None, 60),
+                    task(
+                        "task-next-0002",
+                        "codex.comos.w1",
+                        Some("task-old-0000"),
+                        91,
+                    ),
+                ]),
+                events,
+                watched: Some(("task-lead-0001".into(), true, watched)),
+            },
+            0,
+        );
+        app.selected = Some(NodeId::Worker("claude.comos.w1".into()));
+        app
+    }
+
+    /// 20 minutes after the test's start.
+    fn now() -> i64 {
+        ms(1200)
+    }
+
+    fn render(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        terminal.draw(|f| draw(f, app, now())).expect("draw");
+        text_of(terminal.backend().buffer())
+    }
+
+    fn has(frame: &str, line: &str) {
+        assert!(
+            frame.lines().any(|l| l.contains(line)),
+            "no {line:?} in\n{frame}"
+        );
+    }
+
+    #[test]
+    fn the_tree_frame_has_every_card() {
+        let app = scene();
+        let frame = render(&app, 100, natural_height(&app, 100, now()));
+        has(&frame, "╭─ ComOS ─ mac ─");
+        has(&frame, "3 workers live · 1 waiting on you · 45.0k tokens");
+        has(&frame, "╭─ tree · who supervises whom ─");
+        has(&frame, "  ▾ • human");
+        has(&frame, "› └─ ▾ ✻ claude.comos.w1");
+        has(&frame, "● busy 19m00s");
+        has(&frame, "├─   π pi.comos.w1");
+        has(&frame, "○ idle");
+        has(&frame, "⏸ waiting on you 10m00s");
+        has(&frame, "⇠ handed over from pi.comos.w1");
+        has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run ─");
+        has(&frame, "held: matched hold rule: git push ─╮");
+        has(&frame, "│ git push origin main");
+        has(&frame, "a allow · d deny · n note │");
+        has(
+            &frame,
+            "╭─ task task-lead-0001 · Prompt of task-lead-0001 ─",
+        );
+        // A frame of its natural height shows every event and no empty row.
+        has(&frame, "10:00:00  spawned");
+        assert!(
+            !frame.lines().any(|l| l.trim_matches(['│', ' ']).is_empty()),
+            "{frame}"
+        );
+        has(&frame, "10:01:02  tool          Bash cargo test");
+        has(&frame, "10:01:03  tool          Read src/lib.rs");
+        has(
+            &frame,
+            "g graph · w tree · t timeline   ←↑↓→ move · enter detail · c cancel · h handover · q",
+        );
+        assert!(!frame.contains("second line"), "{frame}");
+        // Newest last.
+        assert!(frame.find("cargo test") < frame.find("src/lib.rs"));
+    }
+
+    #[test]
+    fn at_80_columns_nothing_important_is_lost_and_narrower_still_draws() {
+        let app = scene();
+        let frame = render(&app, 80, natural_height(&app, 80, now()));
+        assert!(frame.lines().all(|l| columns(l) <= 80), "{frame}");
+        has(&frame, "1 waiting on you");
+        has(&frame, "⏸ waiting on you 10m00s");
+        has(&frame, "40.0k");
+        has(&frame, "⇠ handed over from pi.comos.w1");
+        has(&frame, "a allow · d deny · n note");
+        has(&frame, "c cancel · h handover · q");
+        for view in [View::Tree, View::Graph, View::Timeline] {
+            let mut app = scene();
+            app.view = view;
+            for width in [0, 1, 5, 12, 24, 40, 60] {
+                for height in [0, 1, 4, 8, 14, 30] {
+                    render(&app, width, height);
+                }
+            }
+        }
+        let narrow = render(&app, 40, 24);
+        has(&narrow, "3 live · 1 waiting · 45.0k tok");
+        has(&narrow, "a/d/n");
+        has(&narrow, "q quit");
+    }
+
+    #[test]
+    fn a_long_hold_reason_gives_way_to_the_title() {
+        let mut app = scene();
+        let why = format!("matched hold rule: {}", r"\bgit\s+".repeat(20));
+        app.held.insert("r1".into(), why);
+        for width in [80, 100] {
+            let frame = render(&app, width, 30);
+            has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run ─");
+            has(&frame, "held: matched hold rule:");
+            has(&frame, "… ─╮");
+        }
+    }
+
+    #[test]
+    fn a_folded_branch_keeps_one_summary_line() {
+        let mut app = scene();
+        press(&mut app, KeyCode::Left, 0);
+        let frame = render(&app, 100, 30);
+        has(&frame, "› └─ ▸ ✻ claude.comos.w1");
+        has(&frame, "⏸ 2 workers, 1 waiting · 45.0k");
+        assert!(!frame.contains("π pi.comos.w1  "), "{frame}");
+        // The waiting child's request still shows.
+        has(&frame, "codex.comos.w1 wants to run");
+
+        press(&mut app, KeyCode::Char('g'), 0);
+        let frame = render(&app, 100, 30);
+        has(&frame, "╭› ✻ ▸ claude.comos.w1 ─");
+        has(&frame, "│ 2 workers, 1 waiting · 45.0k");
+    }
+
+    #[test]
+    fn the_graph_draws_cards_arrows_and_handovers() {
+        let mut app = scene();
+        app.view = View::Graph;
+        let frame = render(&app, 100, natural_height(&app, 100, now()));
+        has(&frame, "╭─ • human ─");
+        has(&frame, "╭› ✻ claude.comos.w1 ─");
+        has(&frame, "╭─ π pi.comos.w1 ─");
+        has(&frame, "╭─ ◆ codex.comos.w1 ─");
+        has(&frame, "│ ● busy 19m00s");
+        has(&frame, "│ ⏸ waiting on you 10m00s");
+        has(&frame, "│ █  5.0k");
+        has(&frame, "▼");
+        has(&frame, "▲");
+        has(&frame, "┈┈┈");
+
+        // Too wide for the screen: the view follows the selection.
+        app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
+        let right = render(&app, 40, 30);
+        has(&right, "› ◆ codex.comos.w1");
+        assert!(!right.contains("π pi.comos.w1 ─"), "{right}");
+        app.selected = Some(NodeId::Worker("pi.comos.w1".into()));
+        has(&render(&app, 40, 30), "› π pi.comos.w1");
+    }
+
+    #[test]
+    fn the_timeline_has_a_row_per_worker_and_a_legend() {
+        let mut app = scene();
+        app.view = View::Timeline;
+        let frame = render(&app, 100, 24);
+        let row = |name: &str| {
+            frame
+                .lines()
+                .find(|l| l.contains(&format!("{name}  ")) && !l.contains("wants"))
+                .unwrap_or_else(|| panic!("no row for {name} in\n{frame}"))
+                .to_owned()
+        };
+        // The window starts 10 minutes before any spawn, so every row starts blank.
+        let lead = row("claude.comos.w1");
+        assert!(lead.contains("claude.comos.w1       "), "{lead}");
+        assert!(
+            lead.contains('░') && lead.contains('█') && !lead.contains('▒'),
+            "{lead}"
+        );
+        let waiting = row("codex.comos.w1");
+        assert!(waiting.ends_with("▒▒ │"), "{waiting}");
+        has(&frame, "-30m");
+        has(&frame, "-15m");
+        has(&frame, "now");
+        has(&frame, "█ busy or checking  ▒ waiting on approval  ░ idle");
+    }
+
+    #[test]
+    fn a_closed_detail_card_keeps_its_frame_and_one_line() {
+        let mut app = scene();
+        app.detail_open = false;
+        let frame = render(&app, 100, natural_height(&app, 100, now()));
+        has(&frame, "╭─ task task-lead-0001 · Prompt");
+        has(
+            &frame,
+            "▸ 3 events · enter opens · last tool Read src/lib.rs",
+        );
+        assert!(!frame.contains("cargo test"), "{frame}");
+    }
+
+    #[test]
+    fn prompts_and_a_missing_daemon_show() {
+        let mut app = scene();
+        press(&mut app, KeyCode::Char('n'), 10_000);
+        press(&mut app, KeyCode::Char('n'), 10_000);
+        press(&mut app, KeyCode::Char('o'), 10_000);
+        has(
+            &render(&app, 100, 30),
+            "deny codex.comos.w1, note (enter sends, esc): no▏",
+        );
+        press(&mut app, KeyCode::Esc, 10_000);
+        press(&mut app, KeyCode::Char('c'), 10_000);
+        has(
+            &render(&app, 100, 30),
+            "cancel task task-lead-0001 on claude.comos.w1? y/n",
+        );
+        has(
+            &render(&app, 49, 30),
+            "cancel the task on claude.comos.w1? y/n",
+        );
+
+        let mut app = App::new("mac".into(), time::UtcOffset::UTC);
+        app.link = Link::Offline("cannot reach comosd".into());
+        let frame = render(&app, 80, 20);
+        has(&frame, "no daemon, retrying: cannot reach comosd");
+        has(&frame, "waiting for comosd");
+    }
+
+    #[test]
+    fn worker_text_cannot_drive_the_terminal() {
+        let mut app = scene();
+        app.approvals = vec![approval("r1", "codex.comos.w1", "echo \u{1b}[2J\u{7}done")];
+        let frame = render(&app, 100, 30);
+        assert!(!frame.contains(['\u{1b}', '\u{7}']), "{frame}");
+    }
+}
