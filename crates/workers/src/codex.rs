@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, str_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -35,6 +35,7 @@ pub struct Codex {
     backlog: Vec<Command>,
     turn: Turn,
     perms: HashMap<String, Value>,
+    usage: Option<Usage>,
 }
 
 impl Codex {
@@ -53,6 +54,7 @@ impl Codex {
             backlog: Vec::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            usage: None,
         }
     }
 
@@ -64,6 +66,7 @@ impl Codex {
 
     fn start_turn(&mut self, text: String, out: &mut Out) {
         self.turn.start();
+        self.usage = None;
         self.active_turn = None;
         let mut params = json!({
             "threadId": self.thread.clone().unwrap_or_default(),
@@ -140,6 +143,37 @@ impl Protocol for Codex {
 
     fn on_line(&mut self, msg: Value, out: &mut Out) {
         let method = msg.get("method").and_then(Value::as_str);
+        if matches!(
+            method,
+            Some("thread/tokenUsage/updated" | "thread/token_usage/updated")
+        ) {
+            let u = msg
+                .pointer("/params/tokenUsage")
+                .or_else(|| msg.pointer("/params/token_usage"))
+                .unwrap_or(&Value::Null);
+            let u = u.get("last").unwrap_or(u);
+            self.usage = Some(Usage {
+                input_tokens: u
+                    .get("inputTokens")
+                    .or_else(|| u.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                output_tokens: u
+                    .get("outputTokens")
+                    .or_else(|| u.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cached_tokens: u
+                    .get("cachedInputTokens")
+                    .or_else(|| u.get("cached_input_tokens"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                cost_usd: u
+                    .get("costUsd")
+                    .or_else(|| u.get("cost_usd"))
+                    .and_then(Value::as_f64),
+            });
+        }
         let id = msg.get("id").cloned().filter(|i| !i.is_null());
         match (method, id) {
             (None, Some(id)) => {
@@ -180,7 +214,7 @@ impl Protocol for Codex {
                     }
                     Pending::TurnStart => {
                         if let Some(e) = error {
-                            if let Some(next) = self.turn.end(Outcome::Failed, e, out) {
+                            if let Some(next) = self.turn.end(Outcome::Failed, e, None, out) {
                                 self.start_turn(next, out);
                             }
                             return;
@@ -250,6 +284,18 @@ impl Protocol for Codex {
                 }
             }
             (Some("turn/completed"), None) => {
+                let usage = msg
+                    .pointer("/params/turn/usage")
+                    .map(|u| Usage {
+                        input_tokens: u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                        output_tokens: u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0),
+                        cached_tokens: u
+                            .get("cachedInputTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                        cost_usd: u.get("costUsd").and_then(Value::as_f64),
+                    })
+                    .or_else(|| self.usage.take());
                 let status = str_at(&msg, "/params/turn/status").unwrap_or("completed");
                 let outcome = match status {
                     "interrupted" => Outcome::Cancelled,
@@ -264,7 +310,7 @@ impl Protocol for Codex {
                         .unwrap_or_default();
                 }
                 self.active_turn = None;
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.start_turn(next, out);
                 }
             }
@@ -332,6 +378,8 @@ mod tests {
         steps.extend([
             Step::Cmd(Command::Prompt("touch x".into())),
             Step::Line(json!({ "id": 3, "result": { "turn": { "id": "U1" } } })),
+            // Captured thread/tokenUsage/updated notification from codex app-server.
+            Step::Line(json!({"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"last":{"cachedInputTokens":12160,"inputTokens":17513,"outputTokens":9,"totalTokens":17522},"total":{"cachedInputTokens":12160,"inputTokens":17513,"outputTokens":9,"totalTokens":17522}}}})),
             // Shape from a real codex app-server run.
             Step::Line(json!({ "id": 0, "method": "item/commandExecution/requestApproval",
                 "params": { "kind": "command", "threadId": "T1", "turnId": "U1", "itemId": "e1", "command": "/bin/zsh -lc 'touch x'" } })),
@@ -361,7 +409,7 @@ mod tests {
         let ends: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                Event::TurnEnded { outcome, text } => Some((*outcome, text.clone())),
+                Event::TurnEnded { outcome, text, .. } => Some((*outcome, text.clone())),
                 _ => None,
             })
             .collect();
@@ -372,6 +420,15 @@ mod tests {
                 (Outcome::Cancelled, String::new())
             ]
         );
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                Event::TurnEnded { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .expect("captured usage");
+        assert_eq!(usage.input_tokens, 17513);
+        assert_eq!(usage.cached_tokens, 12160);
     }
 
     #[test]

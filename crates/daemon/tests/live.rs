@@ -441,3 +441,132 @@ async fn workers_belong_to_their_supervisor_and_an_exited_worker_takes_no_tasks(
         .expect_err("no such approval");
     assert_eq!(reason(e), "unknown_request");
 }
+
+#[tokio::test]
+#[ignore = "runs a real Claude CLI and spends tokens"]
+async fn claude_done_check_passes_and_fails_with_usage() {
+    let env = start_with("[wake]\nenabled = false\nattach_mcp = false\n").await;
+    let cwd = env.paths.home.display().to_string();
+    let worker = env
+        .client
+        .call(
+            "spawn",
+            json!({"as":"human","kind":"claude","cwd":cwd,"tier":"fast"}),
+        )
+        .await
+        .expect("spawn");
+    let name = worker["name"].as_str().expect("worker name");
+    let pass = env
+        .client
+        .call(
+            "dispatch",
+            json!({"as":"human","worker":name,"prompt":"Reply with exactly OK.","check":"true"}),
+        )
+        .await
+        .expect("dispatch pass");
+    let pass_id = pass["task"].as_str().expect("pass id");
+    let mut pass_state = String::new();
+    for attempt in 0..120 {
+        let tasks = env
+            .client
+            .call("tasks", json!({"limit":20}))
+            .await
+            .expect("tasks");
+        pass_state = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == pass_id)
+            .unwrap()["state"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned();
+        if attempt % 20 == 0 {
+            eprintln!("done-check pass state: {pass_state}");
+        }
+        if pass_state == "done" || pass_state == "failed" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(pass_state, "done");
+    let passed_events = env
+        .client
+        .call(
+            "watch",
+            json!({"as":"human","task":pass_id,"since":0,"timeout_s":0}),
+        )
+        .await
+        .expect("pass events");
+    assert!(
+        passed_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "check" && e["data"]["passed"] == true)
+    );
+    let status = env
+        .client
+        .call("status", json!({"worker":name}))
+        .await
+        .expect("status");
+    assert!(
+        status[0]["usage"]["input_tokens"].as_u64().unwrap_or(0) > 0,
+        "usage: {}",
+        status[0]["usage"]
+    );
+    let fail = env.client.call("dispatch", json!({"as":"human","worker":name,"prompt":"Reply with exactly OK.","check":"printf check-output; exit 7"})).await.expect("dispatch fail");
+    let fail_id = fail["task"].as_str().expect("fail id");
+    let mut failed = Value::Null;
+    for attempt in 0..120 {
+        let tasks = env
+            .client
+            .call("tasks", json!({"limit":20}))
+            .await
+            .expect("tasks");
+        failed = tasks
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["id"] == fail_id)
+            .cloned()
+            .unwrap_or(Value::Null);
+        if attempt % 20 == 0 {
+            eprintln!("done-check fail task: {failed}");
+        }
+        if failed["state"] == "failed" || failed["state"] == "done" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(failed["state"], "failed");
+    assert!(
+        failed["result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("check failed")
+    );
+    assert!(
+        failed["result"]
+            .as_str()
+            .unwrap_or("")
+            .contains("check-output")
+    );
+    let failed_events = env
+        .client
+        .call(
+            "watch",
+            json!({"as":"human","task":fail_id,"since":0,"timeout_s":0}),
+        )
+        .await
+        .expect("fail events");
+    assert!(
+        failed_events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "check"
+                && e["data"]["passed"] == false
+                && e["data"]["code"] == 7)
+    );
+}

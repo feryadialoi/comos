@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use comos_proto::AgentKind;
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, str_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -169,7 +169,19 @@ impl Acp {
                     Some(e) if text.is_empty() => e,
                     _ => text,
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                let usage = msg.pointer("/result/usage").map(|u| Usage {
+                    input_tokens: u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: u.get("outputTokens").and_then(Value::as_u64).unwrap_or(0),
+                    cached_tokens: u
+                        .get("cachedReadTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + u.get("cachedWriteTokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    cost_usd: None,
+                });
+                if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.prompt(next, out);
                 }
             }
@@ -355,10 +367,11 @@ mod tests {
             Step::Cmd(Command::Answer { request: "acp-7".into(), allow: true, note: None }),
             Step::Line(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": "S1",
                 "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "done" } } } })),
-            Step::Line(json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } })),
+            // Captured ACP prompt response from a real agy run.
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn", "usage": {"cachedReadTokens": 0, "cachedWriteTokens": 0, "inputTokens": 11859, "outputTokens": 5, "thoughtTokens": 0, "totalTokens": 11864} } })),
             Step::Cmd(Command::Prompt("count".into())),
             Step::Cmd(Command::Cancel),
-            Step::Line(json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "cancelled" } })),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 5, "result": { "stopReason": "cancelled", "usage": {"cachedReadTokens": 15775, "cachedWriteTokens": 430, "inputTokens": 2, "outputTokens": 11, "thoughtTokens": 0, "totalTokens": 16218} } })),
         ]);
         let (writes, events) = run(&mut p, steps);
         assert!(writes.contains(&json!({ "jsonrpc": "2.0", "id": 7, "result": { "outcome": { "outcome": "selected", "optionId": "allow" } } })));
@@ -377,11 +390,23 @@ mod tests {
             vec![
                 &Event::TurnEnded {
                     outcome: Outcome::Done,
-                    text: "done".into()
+                    text: "done".into(),
+                    usage: Some(Usage {
+                        input_tokens: 11859,
+                        output_tokens: 5,
+                        cached_tokens: 0,
+                        cost_usd: None
+                    }),
                 },
                 &Event::TurnEnded {
                     outcome: Outcome::Cancelled,
-                    text: String::new()
+                    text: String::new(),
+                    usage: Some(Usage {
+                        input_tokens: 2,
+                        output_tokens: 11,
+                        cached_tokens: 16205,
+                        cost_usd: None
+                    }),
                 },
             ]
         );

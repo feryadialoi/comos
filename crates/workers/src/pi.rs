@@ -74,7 +74,7 @@ impl Protocol for Pi {
                     let e = str_at(&msg, "/error")
                         .unwrap_or("prompt rejected")
                         .to_owned();
-                    if let Some(next) = self.turn.end(Outcome::Failed, e, out) {
+                    if let Some(next) = self.turn.end(Outcome::Failed, e, None, out) {
                         self.prompt(next, out);
                     }
                 }
@@ -110,7 +110,7 @@ impl Protocol for Pi {
                     (false, Some(e)) => (Outcome::Failed, e),
                     (false, None) => (Outcome::Done, std::mem::take(&mut self.turn.text)),
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, None, out) {
                     self.prompt(next, out);
                 }
             }
@@ -168,6 +168,7 @@ mod tests {
                 Step::Line(
                     json!({ "type": "message_end", "message": { "role": "assistant", "stopReason": "stop", "content": [{ "type": "text", "text": "pong" }] } }),
                 ),
+                // Captured from a real pi --mode rpc run; pi reports no token usage here.
                 Step::Line(json!({ "type": "agent_settled", "aborted": false })),
                 Step::Cmd(Command::Prompt("count".into())),
                 Step::Cmd(Command::Steer("stop".into())),
@@ -183,7 +184,7 @@ mod tests {
         let ends: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                Event::TurnEnded { outcome, text } => Some((*outcome, text.clone())),
+                Event::TurnEnded { outcome, text, .. } => Some((*outcome, text.clone())),
                 _ => None,
             })
             .collect();
@@ -194,9 +195,14 @@ mod tests {
                 (Outcome::Cancelled, String::new())
             ]
         );
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::TurnEnded { usage: None, .. }))
+        );
         assert!(events.contains(&Event::Tool {
             name: "bash".into(),
-            detail: r#"{"command":"ls"}"#.into()
+            detail: r#"{"command":"ls"}"#.into(),
         }));
     }
 
@@ -215,7 +221,8 @@ mod tests {
         );
         assert!(events.contains(&Event::TurnEnded {
             outcome: Outcome::Failed,
-            text: "Refresh token expired".into()
+            text: "Refresh token expired".into(),
+            usage: None,
         }));
     }
 }

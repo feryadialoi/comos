@@ -132,8 +132,7 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
     });
     daemon.start_mesh()?;
 
-    let mut term =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
         tokio::select! {
             accepted = listener.accept() => {

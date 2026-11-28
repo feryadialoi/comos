@@ -20,6 +20,7 @@ pub(super) struct WorkerSlot {
     queue: VecDeque<Uuid>,
     /// Wall-clock budget per queued or running task.
     walls: HashMap<Uuid, u64>,
+    check_walls: HashMap<Uuid, u64>,
     /// Public approval id -> (the driver's request id, task).
     approvals: HashMap<String, (String, Uuid)>,
 }
@@ -32,11 +33,12 @@ pub(super) struct WorkerInfo {
     cwd: String,
     model: Option<String>,
     supervisor: String,
-    /// starting, idle, busy, awaiting_approval, exited
+    /// starting, idle, busy, checking, awaiting_approval, exited
     state: &'static str,
     current_task: Option<Uuid>,
     queued: usize,
     session: Option<String>,
+    usage: Value,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
 }
@@ -62,6 +64,7 @@ pub(super) struct DispatchParams {
     prompt: String,
     approvals: Option<String>,
     wall_s: Option<u64>,
+    check: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -233,6 +236,7 @@ impl Daemon {
             current_task: None,
             queued: 0,
             session: None,
+            usage: json!({"input_tokens":0,"output_tokens":0,"cached_tokens":0,"cost_usd":null}),
             started_at: OffsetDateTime::now_utc(),
         };
         self.workers().insert(
@@ -244,6 +248,7 @@ impl Daemon {
                 ready: false,
                 queue: VecDeque::new(),
                 walls: HashMap::new(),
+                check_walls: HashMap::new(),
                 approvals: HashMap::new(),
             },
         );
@@ -316,7 +321,101 @@ impl Daemon {
                     json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals }),
                 );
             }
-            Event::TurnEnded { outcome, text } => {
+            Event::TurnEnded {
+                outcome,
+                text,
+                usage,
+            } => {
+                if let (Some(task), Some(value)) = (current, usage.as_ref()) {
+                    let value = serde_json::to_value(value).unwrap_or(Value::Null);
+                    let _ = self.store().set_task_usage(task, Some(&value));
+                }
+                if let (Some(task), Outcome::Done) = (current, outcome)
+                    && let Some(row) = self.store().task(task).ok().flatten()
+                    && let Some(check) = row.check
+                {
+                    let timeout_s = self
+                        .workers()
+                        .get_mut(name)
+                        .and_then(|w| w.check_walls.remove(&task))
+                        .unwrap_or(600);
+                    let cwd = self
+                        .workers()
+                        .get(name)
+                        .map(|w| w.info.cwd.clone())
+                        .unwrap_or_default();
+                    if let Some(w) = self.workers().get_mut(name) {
+                        w.info.state = "checking";
+                        w.approvals.clear();
+                    }
+                    let _ = self.store().set_task_state(
+                        task,
+                        "checking",
+                        None,
+                        OffsetDateTime::now_utc(),
+                    );
+                    self.event(Some(task), name, "checking", json!({"command": check}));
+                    let d = self.clone();
+                    let worker = name.to_owned();
+                    tokio::spawn(async move {
+                        let mut cmd = tokio::process::Command::new("sh");
+                        cmd.arg("-c").arg(check).current_dir(cwd).kill_on_drop(true);
+                        let result =
+                            tokio::time::timeout(Duration::from_secs(timeout_s), cmd.output())
+                                .await;
+                        let (passed, code, output) = match result {
+                            Ok(Ok(o)) => (
+                                o.status.success(),
+                                o.status.code(),
+                                format!(
+                                    "{}{}",
+                                    String::from_utf8_lossy(&o.stdout),
+                                    String::from_utf8_lossy(&o.stderr)
+                                ),
+                            ),
+                            Ok(Err(e)) => (false, None, e.to_string()),
+                            Err(_) => (false, None, "check timed out".to_owned()),
+                        };
+                        let tail = output
+                            .chars()
+                            .rev()
+                            .take(2000)
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect::<String>();
+                        d.event(
+                            Some(task),
+                            &worker,
+                            "check",
+                            json!({"passed": passed, "code": code, "output": tail}),
+                        );
+                        let state = if passed { "done" } else { "failed" };
+                        let result_text = if passed {
+                            text
+                        } else {
+                            format!("check failed: {tail}")
+                        };
+                        let _ = d.store().set_task_state(
+                            task,
+                            state,
+                            Some(&result_text),
+                            OffsetDateTime::now_utc(),
+                        );
+                        d.event(
+                            Some(task),
+                            &worker,
+                            "turn_ended",
+                            json!({"outcome": state, "text": result_text, "usage": usage}),
+                        );
+                        if let Some(w) = d.workers().get_mut(&worker) {
+                            w.info.current_task = None;
+                            w.info.state = "idle";
+                        }
+                        d.start_next(&worker);
+                    });
+                    return;
+                }
                 if let Some(w) = self.workers().get_mut(name) {
                     w.info.current_task = None;
                     w.info.state = "idle";
@@ -333,7 +432,7 @@ impl Daemon {
                         Some(task),
                         name,
                         "turn_ended",
-                        json!({ "outcome": outcome, "text": text }),
+                        json!({ "outcome": outcome, "text": text, "usage": usage }),
                     );
                 }
                 self.start_next(name);
@@ -470,6 +569,8 @@ impl Daemon {
             approvals,
             state: "queued".into(),
             result: None,
+            usage: None,
+            check: p.check.clone(),
             created_at: now,
             updated_at: now,
         };
@@ -486,6 +587,7 @@ impl Daemon {
             if let Some(s) = p.wall_s {
                 w.walls.insert(task.id, s);
             }
+            w.check_walls.insert(task.id, p.wall_s.unwrap_or(600));
         }
         self.start_next(&p.worker);
         Ok(json!({ "task": task.id, "worker": p.worker }))
@@ -493,11 +595,15 @@ impl Daemon {
 
     pub(super) fn status(&self, p: StatusParams) -> RpcResult {
         let workers = self.workers();
-        let mut list: Vec<&WorkerInfo> = workers
+        let mut list: Vec<WorkerInfo> = workers
             .values()
-            .map(|w| &w.info)
+            .map(|w| w.info.clone())
             .filter(|i| p.worker.as_deref().is_none_or(|n| n == i.name))
             .collect();
+        drop(workers);
+        for info in &mut list {
+            info.usage = self.store().worker_usage(&info.name).unwrap_or(Value::Null);
+        }
         list.sort_by(|a, b| a.name.cmp(&b.name));
         to_value(list)
     }

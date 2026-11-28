@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, str_at};
 
 pub struct Claude {
     model: Option<String>,
@@ -171,13 +171,25 @@ impl Protocol for Claude {
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
                 let text = str_at(&msg, "/result").unwrap_or("").to_owned();
+                let usage = msg.get("usage").map(|u| Usage {
+                    input_tokens: u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    output_tokens: u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0),
+                    cached_tokens: u
+                        .get("cache_read_input_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        + u.get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0),
+                    cost_usd: msg.get("total_cost_usd").and_then(Value::as_f64),
+                });
                 // An interrupted turn ends with is_error: true; it was cancelled, not failed.
                 let outcome = match (self.turn.cancelling, failed) {
                     (true, _) => Outcome::Cancelled,
                     (false, true) => Outcome::Failed,
                     (false, false) => Outcome::Done,
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.user(next, out);
                 }
             }
@@ -258,7 +270,8 @@ mod tests {
                     note: None,
                 }),
                 Step::Line(
-                    json!({ "type": "result", "subtype": "success", "is_error": false, "result": "DONE" }),
+                    // Captured from a real Claude Code stream-json result message.
+                    json!({ "type": "result", "subtype": "success", "is_error": false, "result": "DONE", "total_cost_usd": 0.00898637, "usage": {"input_tokens": 2, "output_tokens": 87, "cache_read_input_tokens": 13387, "cache_creation_input_tokens": 43409} }),
                 ),
                 Step::Cmd(Command::Prompt("count".into())),
                 Step::Cmd(Command::Cancel),
@@ -287,5 +300,16 @@ mod tests {
             })
             .collect();
         assert_eq!(ends, vec![Outcome::Done, Outcome::Cancelled]);
+        let usage = events
+            .iter()
+            .find_map(|e| match e {
+                Event::TurnEnded { usage, .. } => usage.clone(),
+                _ => None,
+            })
+            .expect("captured usage");
+        assert_eq!(usage.input_tokens, 2);
+        assert_eq!(usage.output_tokens, 87);
+        assert_eq!(usage.cached_tokens, 56796);
+        assert_eq!(usage.cost_usd, Some(0.00898637));
     }
 }

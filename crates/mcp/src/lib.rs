@@ -376,6 +376,7 @@ fn tools() -> Value {
                     "prompt": { "type": "string" },
                     "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers the worker's permission requests. Default supervisor: you, with comos_approve." },
                     "wall_s": { "type": "integer", "description": "Cancel the task after this many seconds." },
+                    "check": { "type": "string", "description": "Shell command to run in the worker directory after a successful turn." },
                 },
                 "required": ["worker", "prompt"],
             },

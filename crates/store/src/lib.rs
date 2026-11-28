@@ -62,6 +62,8 @@ pub struct Task {
     /// queued, running, awaiting_approval, done, cancelled, failed
     pub state: String,
     pub result: Option<String>,
+    pub usage: Option<serde_json::Value>,
+    pub check: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -98,6 +100,10 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         approvals: row.get("approvals")?,
         state: row.get("state")?,
         result: row.get("result")?,
+        usage: row
+            .get::<_, Option<String>>("usage")?
+            .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)),
+        check: row.get("check")?,
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -160,6 +166,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     approvals  TEXT NOT NULL,
     state      TEXT NOT NULL,
     result     TEXT,
+    usage      TEXT,
+    \"check\"    TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -239,12 +247,14 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        migrate_tasks(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate_tasks(&conn)?;
         Ok(Store { conn })
     }
 
@@ -354,8 +364,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, usage, \"check\", created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -364,6 +374,8 @@ impl Store {
                 t.approvals,
                 t.state,
                 t.result,
+                t.usage.as_ref().map(serde_json::Value::to_string),
+                t.check,
                 ts(t.created_at)?,
                 ts(t.updated_at)?
             ],
@@ -387,6 +399,14 @@ impl Store {
         Ok(n == 1)
     }
 
+    pub fn set_task_usage(&self, id: Uuid, usage: Option<&serde_json::Value>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET usage = ?2 WHERE id = ?1",
+            params![id.to_string(), usage.map(serde_json::Value::to_string)],
+        )?;
+        Ok(())
+    }
+
     pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
         Ok(self
             .conn
@@ -408,6 +428,40 @@ impl Store {
             .query_map(params![limit], task_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
+    }
+
+    pub fn worker_usage(&self, worker: &str) -> Result<serde_json::Value> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT usage FROM tasks WHERE worker = ?1 AND usage IS NOT NULL")?;
+        let rows = stmt.query_map(params![worker], |r| r.get::<_, String>(0))?;
+        let mut input = 0u64;
+        let mut output = 0u64;
+        let mut cached = 0u64;
+        let mut cost = 0.0f64;
+        let mut has_cost = false;
+        for row in rows {
+            let v: serde_json::Value = serde_json::from_str(&row?)?;
+            input += v
+                .get("input_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            output += v
+                .get("output_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            cached += v
+                .get("cached_tokens")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if let Some(c) = v.get("cost_usd").and_then(serde_json::Value::as_f64) {
+                cost += c;
+                has_cost = true;
+            }
+        }
+        Ok(
+            serde_json::json!({"input_tokens": input, "output_tokens": output, "cached_tokens": cached, "cost_usd": has_cost.then_some(cost)}),
+        )
     }
 
     /// Workers die with the daemon, so on start every unfinished task has failed.
@@ -701,6 +755,20 @@ impl Store {
     }
 }
 
+fn migrate_tasks(conn: &Connection) -> Result<()> {
+    let mut stmt = conn.prepare("PRAGMA table_info(tasks)")?;
+    let cols: Vec<String> = stmt
+        .query_map([], |r| r.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    if !cols.iter().any(|c| c == "usage") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN usage TEXT", [])?;
+    }
+    if !cols.iter().any(|c| c == "check") {
+        conn.execute("ALTER TABLE tasks ADD COLUMN \"check\" TEXT", [])?;
+    }
+    Ok(())
+}
+
 fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<String> {
     (1u32..)
         .map(|n| format!("{kind}.{project}.{n}"))
@@ -866,6 +934,8 @@ mod tests {
             approvals: "supervisor".into(),
             state: "queued".into(),
             result: None,
+            usage: None,
+            check: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -922,6 +992,8 @@ mod tests {
             approvals: "supervisor".into(),
             state: "running".into(),
             result: None,
+            usage: None,
+            check: None,
             created_at: now(),
             updated_at: now(),
         };

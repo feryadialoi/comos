@@ -69,7 +69,15 @@ pub enum Outcome {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
+pub struct Usage {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// The worker accepted its setup and can take a prompt.
@@ -83,7 +91,11 @@ pub enum Event {
         detail: String,
     },
     /// A turn ended. `text` is the agent's final message of the turn.
-    TurnEnded { outcome: Outcome, text: String },
+    TurnEnded {
+        outcome: Outcome,
+        text: String,
+        usage: Option<Usage>,
+    },
     /// Something worth showing that is not a state change (protocol error, steer, model not set).
     Note { text: String },
     /// The process ended.
@@ -137,7 +149,13 @@ impl Turn {
 
     /// End the turn. Returns the follow-up prompt when this end was a steer, in which case the
     /// task continues and no `TurnEnded` is emitted.
-    fn end(&mut self, outcome: Outcome, text: String, out: &mut Out) -> Option<String> {
+    fn end(
+        &mut self,
+        outcome: Outcome,
+        text: String,
+        usage: Option<Usage>,
+        out: &mut Out,
+    ) -> Option<String> {
         self.busy = false;
         if let Some(next) = self.after.take() {
             out.event(Event::Note {
@@ -151,7 +169,11 @@ impl Turn {
             outcome
         };
         self.cancelling = false;
-        out.event(Event::TurnEnded { outcome, text });
+        out.event(Event::TurnEnded {
+            outcome,
+            text,
+            usage,
+        });
         None
     }
 }
@@ -338,7 +360,7 @@ mod tests {
         t.after = Some("new".into());
         t.cancelling = true;
         assert_eq!(
-            t.end(Outcome::Cancelled, "x".into(), &mut out),
+            t.end(Outcome::Cancelled, "x".into(), None, &mut out),
             Some("new".into())
         );
         assert!(
@@ -347,12 +369,13 @@ mod tests {
                 .any(|e| matches!(e, Event::TurnEnded { .. }))
         );
         t.start();
-        assert_eq!(t.end(Outcome::Done, "y".into(), &mut out), None);
+        assert_eq!(t.end(Outcome::Done, "y".into(), None, &mut out), None);
         assert_eq!(
             out.events.last(),
             Some(&Event::TurnEnded {
                 outcome: Outcome::Done,
-                text: "y".into()
+                text: "y".into(),
+                usage: None,
             })
         );
     }
@@ -363,12 +386,13 @@ mod tests {
         let mut out = Out::default();
         t.start();
         t.cancelling = true;
-        t.end(Outcome::Done, String::new(), &mut out);
+        t.end(Outcome::Done, String::new(), None, &mut out);
         assert_eq!(
             out.events.last(),
             Some(&Event::TurnEnded {
                 outcome: Outcome::Cancelled,
-                text: String::new()
+                text: String::new(),
+                usage: None,
             })
         );
     }

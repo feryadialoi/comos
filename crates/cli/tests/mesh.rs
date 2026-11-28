@@ -57,14 +57,21 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
     ] {
         std::fs::create_dir_all(h).expect("home");
         // Live delivery only: never wake a real agent from this test.
-        std::fs::write(h.join("config.toml"), format!("[wake]\nenabled = false\n{extra}"))
-            .expect("config");
+        std::fs::write(
+            h.join("config.toml"),
+            format!("[wake]\nenabled = false\n{extra}"),
+        )
+        .expect("config");
     }
 
     // `comos hosts` starts each daemon, which makes its certificate.
     let a_fp = comos(&a_home, &["hosts"])["fingerprint"].clone();
     let b0 = comos(&b_home, &["hosts"]);
-    assert_eq!(b0["listen"], Value::Null, "no listener before a pair exists");
+    assert_eq!(
+        b0["listen"],
+        Value::Null,
+        "no listener before a pair exists"
+    );
     let b_fp = b0["fingerprint"].clone();
     let (a_fp, b_fp) = (a_fp.as_str().expect("fp"), b_fp.as_str().expect("fp"));
 
