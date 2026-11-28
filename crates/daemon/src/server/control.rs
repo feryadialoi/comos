@@ -270,6 +270,22 @@ fn outcome_state(o: Outcome) -> &'static str {
     }
 }
 
+/// The project a worker in `cwd` belongs to: the folder's name, or for a ComOS worktree
+/// (`<repo>/.comos/worktrees/<worker>`) the repo's, so a worker started there (a handover) is
+/// named after the project, not after the worker whose worktree it is.
+fn project_of(cwd: &str) -> String {
+    let path = std::path::Path::new(cwd);
+    let base = cwd
+        .find("/.comos/worktrees/")
+        .map_or(path, |i| std::path::Path::new(&cwd[..i]));
+    comos_store::clean_project(
+        base.file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .as_deref()
+            .unwrap_or("default"),
+    )
+}
+
 fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError> {
     let root = std::process::Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
@@ -499,13 +515,7 @@ impl Daemon {
         supervisor: String,
         worktree: bool,
     ) -> Result<WorkerInfo, RpcError> {
-        let project = comos_store::clean_project(
-            std::path::Path::new(&cwd)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .as_deref()
-                .unwrap_or("default"),
-        );
+        let project = project_of(&cwd);
         let model = self.cfg.model_for(kind, &choice);
         let name = {
             let workers = self.workers();
@@ -1595,5 +1605,14 @@ impl Daemon {
         self.store().delete_worker(&p.worker).map_err(store_err)?;
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
         Ok(json!({ "ok": true }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_worker_in_a_comos_worktree_is_named_after_the_repo() {
+        assert_eq!(super::project_of("/w/e2e/.comos/worktrees/pi.e2e.w1"), "e2e");
+        assert_eq!(super::project_of("/w/e2e"), "e2e");
     }
 }

@@ -39,13 +39,37 @@ fn decide_with_home(
     hold: &[Regex],
     home: Option<&Path>,
 ) -> Decision {
-    if is_edit_tool(tool) {
+    // agy names a call after what it does ("File calc.py", "git status && ..."), so a tool
+    // the names below miss is classified by the fields of its detail.
+    if is_edit_tool(tool) || (!is_shell_tool(tool) && detail_has(detail, PATH_KEYS) && !detail_has(detail, COMMAND_KEYS)) {
         return decide_edit(cwd, detail, home);
     }
-    if is_shell_tool(tool) {
+    if is_shell_tool(tool) || detail_has(detail, COMMAND_KEYS) {
         return decide_shell(cwd, detail, hold, home);
     }
     Decision::Ask(format!("tool {tool} is not covered by worktree policy"))
+}
+
+/// Fields that hold the path of a file edit, across claude, codex, ACP agents and agy.
+const PATH_KEYS: &[&str] = &[
+    "file_path",
+    "notebook_path",
+    "path",
+    "Path",
+    "target_file",
+    "TargetFile",
+    "AbsolutePath",
+    "grantRoot",
+    "grant_root",
+];
+
+/// Fields that hold a shell command.
+const COMMAND_KEYS: &[&str] = &["command", "CommandLine", "cmd"];
+
+/// Whether the JSON detail (possibly cut short) has a string field named in `keys`.
+fn detail_has(detail: &str, keys: &[&str]) -> bool {
+    let d = detail.trim();
+    d.starts_with('{') && keys.iter().any(|k| d.contains(&format!("\"{k}\"")))
 }
 
 fn is_edit_tool(tool: &str) -> bool {
@@ -131,16 +155,7 @@ fn extract_edit_paths(detail: &str) -> Vec<String> {
     // Truncated JSON from compact(): extract known string fields if their value finished cleanly.
     if trimmed.starts_with('{') {
         let mut out = Vec::new();
-        for key in [
-            "file_path",
-            "notebook_path",
-            "path",
-            "target_file",
-            "TargetFile",
-            "AbsolutePath",
-            "grantRoot",
-            "grant_root",
-        ] {
+        for key in PATH_KEYS {
             if let Some(p) = extract_json_string_field(trimmed, key) {
                 out.push(p);
             }
@@ -157,17 +172,7 @@ fn collect_paths_from_value(v: &Value, out: &mut Vec<String>) {
     match v {
         Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_owned()),
         Value::Object(map) => {
-            for key in [
-                "file_path",
-                "notebook_path",
-                "path",
-                "target_file",
-                "TargetFile",
-                "AbsolutePath",
-                "grantRoot",
-                "grant_root",
-                "file",
-            ] {
+            for &key in PATH_KEYS.iter().chain(&["file"]) {
                 if let Some(s) = map.get(key).and_then(Value::as_str)
                     && !s.trim().is_empty()
                 {
@@ -251,7 +256,7 @@ fn extract_command(detail: &str) -> Result<String, String> {
     if trimmed.starts_with('{') {
         let v: Value = serde_json::from_str(trimmed)
             .map_err(|_| "shell detail is truncated or invalid json".to_owned())?;
-        for key in ["command", "CommandLine", "cmd"] {
+        for key in COMMAND_KEYS {
             if let Some(val) = v.get(key) {
                 if let Some(s) = val.as_str() {
                     let s = s.trim();
@@ -462,6 +467,25 @@ mod tests {
 
     fn assert_ask(d: Decision) {
         assert!(matches!(d, Decision::Ask(_)), "expected Ask, got {d:?}");
+    }
+
+    /// agy names each call after what it does; these are the shapes from a real run (2026-11-28).
+    #[test]
+    fn agy_calls_are_classified_by_their_detail() {
+        let cmd = |c: &str| {
+            json!({ "CommandLine": c, "WaitMsBeforeAsync": 5000, "toolSummary": "x" }).to_string()
+        };
+        let read = "git status && git log --oneline --stat -n 6 && python3 test_calc.py";
+        assert_allow(eval(read, &cmd(read)));
+        assert_ask(eval("git push origin main", &cmd("git push origin main")));
+        assert_ask(eval("cat /etc/passwd", &cmd("cat /etc/passwd")));
+
+        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/calc.py";
+        assert_allow(eval("File calc.py", &json!({ "Path": inside }).to_string()));
+        assert_ask(eval("File lib.rs", &json!({ "Path": "/Users/tester/Project/comos/src/lib.rs" }).to_string()));
+
+        // Neither a command nor a path: still the supervisor's call.
+        assert_ask(eval("Search the web", &json!({ "query": "x" }).to_string()));
     }
 
     #[test]

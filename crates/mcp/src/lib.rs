@@ -4,6 +4,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use comos_daemon::client::ClientError;
 use comos_daemon::{Client, Paths, Presence, ensure_running};
@@ -92,6 +93,32 @@ impl State {
     }
 }
 
+/// Keep this session registered: when comosd goes away (stopped, restarted, upgraded), start it
+/// again and register, without waiting for a tool call. Until then an idle session is invisible
+/// to peers and to its own hooks, so an ask to it would wake a new agent instead.
+async fn stay_registered(state: Arc<State>) {
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let closed = state.presence.lock().await.as_mut().and_then(Presence::take_closed);
+        if let Some(closed) = closed {
+            // Err: the presence was replaced (a tool call registered again first); keep the new one.
+            if closed.await.is_ok() {
+                let mut slot = state.presence.lock().await;
+                // Clear only the registration this loop was watching, not a newer one.
+                if slot.as_ref().is_some_and(Presence::is_watched) {
+                    *slot = None;
+                }
+            }
+            backoff = Duration::from_secs(1);
+        }
+        tokio::time::sleep(backoff).await;
+        if let Err(e) = state.name().await {
+            eprintln!("comos mcp: registering again: {e}");
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+    }
+}
+
 pub async fn serve(cfg: Config) -> std::io::Result<()> {
     let client = Client::new(cfg.paths.clone());
     let state = Arc::new(State {
@@ -104,6 +131,7 @@ pub async fn serve(cfg: Config) -> std::io::Result<()> {
     if let Err(e) = state.name().await {
         eprintln!("comos mcp: not registered yet: {e}");
     }
+    tokio::spawn(stay_registered(state.clone()));
 
     let (tx, mut rx) = mpsc::unbounded_channel::<Value>();
     let writer = tokio::spawn(async move {
