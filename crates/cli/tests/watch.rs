@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use common::stop_daemon;
+use common::DaemonGuard;
 use serde_json::{Value, json};
 
 fn comos(home: &Path, args: &[&str]) -> String {
@@ -46,6 +46,7 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
         ),
     )
     .expect("config");
+    let _guard = DaemonGuard::new(&home);
     comos(&home, &["hosts"]); // starts the daemon
     let worker = comos_json(&home, &["spawn", "--kind", "claude"])["name"].clone();
     let worker = worker.as_str().expect("worker name");
@@ -113,5 +114,4 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
     assert_eq!(comos_json(&home, &["tasks"])[0]["prompt"], json!(prompt));
 
     comos(&home, &["kill", worker]);
-    stop_daemon(&home);
 }

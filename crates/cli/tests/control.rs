@@ -24,6 +24,7 @@ fn claude_worker_resumes_after_daemon_restart() {
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
+    let _guard = common::DaemonGuard::new(&home);
     let cwd = dir.path().join("project");
     std::fs::create_dir_all(&cwd).expect("create cwd");
     let paths = Paths::new(&home);
@@ -63,7 +64,7 @@ fn claude_worker_resumes_after_daemon_restart() {
     }
     assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
     assert!(watched["task"]["result"].as_str().unwrap_or("").to_lowercase().contains("plum"), "{watched}");
-    common::stop_daemon(&home);
+    // The mid-test stop was the restart; the guard stops the daemon this test started last.
 }
 
 const PROMPT: &str = r#"You are testing ComOS as a supervisor. Use only the comos tools; do not run shell commands yourself.
@@ -140,6 +141,7 @@ fn opus_supervises_a_worker_of_every_kind() {
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), &cfg_text).expect("config");
+    let _guard = common::DaemonGuard::new(&home);
     let cwd = dir.path().join("sup");
     std::fs::create_dir_all(&cwd).expect("cwd");
 
@@ -226,9 +228,6 @@ fn opus_supervises_a_worker_of_every_kind() {
         .collect();
     eprintln!("workers not exited at the end: {alive:?}");
 
-    if let Ok(pid) = std::fs::read_to_string(home.join("comosd.lock")) {
-        let _ = Command::new("kill").arg(pid.trim()).status();
-    }
     if !failures.is_empty() {
         eprintln!("kept {} for inspection", dir.keep().display());
     }

@@ -9,17 +9,7 @@ use comos_daemon::client::ClientError;
 use comos_daemon::{Client, Paths};
 use serde_json::json;
 
-struct DaemonGuard(PathBuf);
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if self.0.join("comosd.lock").exists() {
-            let _ = std::fs::read_to_string(self.0.join("comosd.lock"))
-                .ok()
-                .map(|pid| Command::new("kill").arg(pid.trim()).status());
-        }
-    }
-}
+use common::DaemonGuard;
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -56,7 +46,7 @@ fn spawn_worktree_refused_outside_git_repo() {
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(&home);
 
     let plain = dir.path().join("not-a-repo");
     std::fs::create_dir_all(&plain).expect("create plain dir");
@@ -134,8 +124,6 @@ fn spawn_worktree_refused_outside_git_repo() {
         }
         other => panic!("expected RpcError, got {other:?}"),
     }
-
-    common::stop_daemon(&home);
 }
 
 #[test]
@@ -145,7 +133,7 @@ fn spawn_worktree_creates_directory_and_branch() {
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
-    let _guard = DaemonGuard(home.clone());
+    let _guard = DaemonGuard::new(&home);
 
     let repo = dir.path().join("myrepo");
     init_git_repo(&repo);
@@ -296,6 +284,4 @@ fn spawn_worktree_creates_directory_and_branch() {
         &["rev-parse", "--verify", &format!("refs/heads/{expected_branch}")],
     );
     assert_eq!(rev, rev_after, "kill must leave branch in place");
-
-    common::stop_daemon(&home);
 }

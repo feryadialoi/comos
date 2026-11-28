@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp};
 use serde_json::{Value, json};
 
 fn hook_cmd(home: &Path, args: &[&str]) -> Command {
@@ -64,6 +64,7 @@ fn hooks_hand_each_session_its_mail() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
 
     let mut a = Mcp::start(&home, "claude", "p", dir.path());
     let mut b = Mcp::start_under_shell(&home, "pi", "q", dir.path());
@@ -184,7 +185,6 @@ fn hooks_hand_each_session_its_mail() {
     );
 
     drop(b);
-    stop_daemon(&home);
 }
 
 #[test]

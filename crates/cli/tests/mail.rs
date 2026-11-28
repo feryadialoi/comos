@@ -6,7 +6,7 @@
 
 mod common;
 
-use common::{Mcp, stop_daemon, wait_reply};
+use common::{DaemonGuard, Mcp, wait_reply};
 use serde_json::{Value, json};
 
 fn supervisor(dir: &std::path::Path, config: &str) -> (std::path::PathBuf, Mcp) {
@@ -35,6 +35,7 @@ fn a_worker_exit_is_mailed_to_its_supervisor() {
         dir.path(),
         "[wake]\nenabled = false\n[programs]\nclaude = \"/usr/bin/false\"\n",
     );
+    let _guard = DaemonGuard::new(&home);
     let worker = sup.tool("comos_spawn", json!({ "kind": "claude" }))["name"]
         .as_str()
         .expect("worker name")
@@ -49,7 +50,6 @@ fn a_worker_exit_is_mailed_to_its_supervisor() {
         text.starts_with(&format!("worker {worker}: exited\nexit code 1")),
         "{text}"
     );
-    stop_daemon(&home);
 }
 
 #[test]
@@ -57,6 +57,7 @@ fn a_worker_exit_is_mailed_to_its_supervisor() {
 fn task_mail_arrives_on_the_task_thread() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (home, mut sup) = supervisor(dir.path(), "[wake]\nenabled = false\n");
+    let _guard = DaemonGuard::new(&home);
     let worker = sup.tool("comos_spawn", json!({ "kind": "claude", "tier": "fast" }))["name"]
         .as_str()
         .expect("worker name")
@@ -128,5 +129,4 @@ fn task_mail_arrives_on_the_task_thread() {
         text.starts_with(&format!("worker {worker}: exited\n")),
         "{text}"
     );
-    stop_daemon(&home);
 }

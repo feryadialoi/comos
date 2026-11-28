@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Mcp, stop_daemon};
+use common::{DaemonGuard, Mcp, stop_daemon};
 use serde_json::{Value, json};
 
 fn live(home: &Path, name: &str) -> bool {
@@ -36,6 +36,7 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
     std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
 
     let mut a = Mcp::start(&home, "claude", "p", dir.path());
     let name = a.tool("comos_whoami", json!({}))["name"].clone();
@@ -56,5 +57,5 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     while live(&home, "claude.p.1") && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(100));
     }
-    stop_daemon(&home);
+    // The mid-test stop was the restart; the guard stops the daemon this test started last.
 }

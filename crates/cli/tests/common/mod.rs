@@ -128,3 +128,33 @@ pub fn stop_daemon(home: &Path) {
     let status = Command::new("kill").arg(pid.trim()).status().expect("kill");
     assert!(status.success(), "kill {pid}");
 }
+
+/// Stops the daemon whose pid is in `<home>/comosd.lock` when dropped, so a panicking test
+/// cannot leak one. Create one for every test that starts a daemon. For a stop the test needs
+/// mid-test, such as a restart, call `stop_daemon` directly.
+pub struct DaemonGuard(std::path::PathBuf);
+
+impl DaemonGuard {
+    pub fn new(home: &Path) -> DaemonGuard {
+        DaemonGuard(home.to_path_buf())
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock")) {
+            let pid = pid.trim();
+            // The daemon does not remove the lock file on exit, so the pid may be stale.
+            if !pid.is_empty() && process_alive(pid) {
+                let _ = Command::new("kill").arg(pid).status();
+            }
+        }
+    }
+}
+
+fn process_alive(pid: &str) -> bool {
+    Command::new("kill")
+        .args(["-0", pid])
+        .status()
+        .is_ok_and(|s| s.success())
+}
