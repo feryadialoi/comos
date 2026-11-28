@@ -378,6 +378,9 @@ fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
     abs_path_regex()
         .captures_iter(&without_urls)
         .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+        // `//` or `///` alone is a comment marker in code, not a path. A single `/` stays a
+        // path: `cd / && rm -rf *` must be held.
+        .filter(|p| !(p.len() > 1 && p.chars().all(|c| c == '/')))
         .collect()
 }
 
@@ -729,6 +732,10 @@ mod tests {
         assert_allow(eval_bash("sed -i '' 's/^use a::{B, c};$/use a::c;/' src/draw.rs"));
         assert_allow(eval_bash("sed -i .bak 's/^x$/y/' src/draw.rs"));
         assert_allow(eval_bash("sed -i 's/^x$/y/' src/draw.rs"));
+        // Slashes alone, such as a Rust doc comment in code, are not a path.
+        assert_allow(eval_bash("python3 - <<'EOF'\nprint('/// a doc comment')\nEOF"));
+        assert_ask(eval_bash("rm -rf /"));
+        assert_ask(eval_bash("cd / && rm -rf *"));
         // An escaped newline in code ends the path: `/dev/null\n` is the null device.
         assert_allow(eval_bash("python3 - <<'EOF'\ns = s.replace('exec cat >/dev/null\\n', '')\nEOF"));
     }
