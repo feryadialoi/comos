@@ -45,7 +45,12 @@ fn spawn_worktree_refused_outside_git_repo() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("create home");
-    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
+    // cat reads its stdin and never answers: a worker process that starts no agent.
+    std::fs::write(
+        home.join("config.toml"),
+        "[wake]\nenabled = false\n[programs]\nclaude = \"/bin/cat\"\n",
+    )
+    .expect("write config");
     let _guard = DaemonGuard::new(&home);
 
     let plain = dir.path().join("not-a-repo");
@@ -97,11 +102,13 @@ fn spawn_worktree_refused_outside_git_repo() {
         "expected git stderr from CLI, got: {stderr}"
     );
 
-    // Also verify refusal when the target branch already exists in a git repo.
+    // A branch left over from an earlier worker of that name is not reused: the spawn takes
+    // the next name, and the old branch stays as it was.
     let repo = dir.path().join("existing");
     init_git_repo(&repo);
     git(&repo, &["branch", "comos/claude.existing.w1"]);
-    let err = rt
+    let old = git(&repo, &["rev-parse", "comos/claude.existing.w1"]);
+    let worker = rt
         .block_on(client.call(
             "spawn",
             json!({
@@ -112,18 +119,15 @@ fn spawn_worktree_refused_outside_git_repo() {
                 "worktree": true,
             }),
         ))
-        .expect_err("spawn with existing branch must fail");
-    match err {
-        ClientError::Rpc(rpc) => {
-            assert_eq!(rpc.reason(), Some("worktree_failed"), "{rpc:?}");
-            assert!(
-                rpc.message.to_lowercase().contains("already exists"),
-                "expected git stderr in error message, got: {}",
-                rpc.message
-            );
-        }
-        other => panic!("expected RpcError, got {other:?}"),
-    }
+        .expect("spawn skips the taken name");
+    assert_eq!(worker["name"], json!("claude.existing.w2"), "{worker}");
+    assert_eq!(worker["branch"], json!("comos/claude.existing.w2"), "{worker}");
+    assert_eq!(git(&repo, &["rev-parse", "comos/claude.existing.w1"]), old);
+    rt.block_on(client.call(
+        "kill",
+        json!({ "as": "human", "worker": "claude.existing.w2" }),
+    ))
+    .expect("kill");
 }
 
 #[test]

@@ -1,0 +1,160 @@
+//! Reading the daemon, and doing what the keys ask. Runs beside the screen, never inside it.
+
+use std::time::Duration;
+
+use comos_daemon::Client;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::state::{Action, FeedEvent, Update};
+
+/// The events that change what a worker is doing; tool calls and notes come from `watch`.
+const KINDS: [&str; 14] = [
+    "spawned",
+    "ready",
+    "dispatched",
+    "started",
+    "checking",
+    "check",
+    "steered",
+    "approval_needed",
+    "approval_auto",
+    "approval_answered",
+    "turn_ended",
+    "cancel_requested",
+    "kill_requested",
+    "exited",
+];
+
+/// The most events one `events` or `watch` call answers with.
+const PAGE: usize = 200;
+
+/// A daemon that takes longer than this counts as not answering.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+async fn call(client: &Client, method: &str, params: Value) -> Result<Value, String> {
+    match tokio::time::timeout(PATIENCE, client.call(method, params)).await {
+        Ok(answer) => answer.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("comosd did not answer {method} in time")),
+    }
+}
+
+fn parse<T: DeserializeOwned>(value: Value) -> Result<T, String> {
+    serde_json::from_value(value).map_err(|e| format!("unexpected answer from comosd: {e}"))
+}
+
+/// Where the reading got to. The cursors move only when a whole poll succeeded.
+#[derive(Default)]
+pub struct Poller {
+    cursor: i64,
+    /// Whether the tasks were ever read.
+    tasks_read: bool,
+    /// The task to watch, and the cursor in its events.
+    watch: Option<(String, i64)>,
+}
+
+impl Poller {
+    /// Watch another task from its beginning; the one already watched goes on where it was.
+    pub fn watch(&mut self, task: Option<String>) {
+        if self.watch.as_ref().map(|(t, _)| t) != task.as_ref() {
+            self.watch = task.map(|t| (t, 0));
+        }
+    }
+
+    /// The watched task's new events: its id, whether they start over, and the events.
+    async fn read_watch(
+        &mut self,
+        client: &Client,
+    ) -> Result<Option<(String, bool, Vec<FeedEvent>)>, String> {
+        let Some((task, mut since)) = self.watch.clone() else {
+            return Ok(None);
+        };
+        let start_over = since == 0;
+        let mut log: Vec<FeedEvent> = Vec::new();
+        loop {
+            let params = json!({ "task": task, "since": since, "timeout_s": 0 });
+            let mut answer = call(client, "watch", params).await?;
+            since = answer["cursor"].as_i64().unwrap_or(since);
+            let page: Vec<FeedEvent> = parse(answer["events"].take())?;
+            let more = page.len() == PAGE;
+            log.extend(page);
+            if !more {
+                break;
+            }
+        }
+        self.watch = Some((task.clone(), since));
+        Ok(Some((task, start_over, log)))
+    }
+
+    pub async fn poll(&mut self, client: &Client) -> Result<Update, String> {
+        let workers = parse(call(client, "status", json!({})).await?)?;
+        let approvals = parse(call(client, "approvals", json!({})).await?)?;
+        let mut cursor = self.cursor;
+        let mut events: Vec<FeedEvent> = Vec::new();
+        loop {
+            let params = json!({ "since": cursor, "kinds": KINDS, "timeout_s": 0 });
+            let mut answer = call(client, "events", params).await?;
+            cursor = answer["cursor"].as_i64().unwrap_or(cursor);
+            let page: Vec<FeedEvent> = parse(answer["events"].take())?;
+            let more = page.len() == PAGE;
+            events.extend(page);
+            if !more {
+                break;
+            }
+        }
+        // Every change to a task comes with an event.
+        let tasks = if self.tasks_read && events.is_empty() {
+            None
+        } else {
+            Some(parse(
+                call(client, "tasks", json!({ "limit": PAGE })).await?,
+            )?)
+        };
+        // The rest of the screen does not depend on the one watched task, so a task that cannot
+        // be watched only leaves its card without events.
+        let watched = self.read_watch(client).await.ok().flatten();
+        self.cursor = cursor;
+        self.tasks_read = true;
+        Ok(Update {
+            workers,
+            approvals,
+            tasks,
+            events,
+            watched,
+        })
+    }
+}
+
+/// Do one action as the human at the CLI, and say what came of it.
+pub async fn act(client: &Client, action: Action) -> Result<String, String> {
+    let (method, params) = match &action {
+        Action::Quit => return Ok(String::new()),
+        Action::Approve {
+            request_id,
+            allow,
+            note,
+        } => (
+            "approve",
+            json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note }),
+        ),
+        Action::Cancel { task } => ("cancel", json!({ "as": "human", "task": task })),
+        Action::Handover { task, to } => {
+            ("handover", json!({ "as": "human", "task": task, "to": to }))
+        }
+    };
+    let answer = call(client, method, params)
+        .await
+        .map_err(|e| format!("{method} failed: {e}"))?;
+    Ok(match action {
+        Action::Approve { allow: true, .. } => "allowed".into(),
+        Action::Approve { .. } => "denied".into(),
+        Action::Handover { .. } => format!(
+            "handing over to {}",
+            answer["worker"].as_str().unwrap_or("the new worker")
+        ),
+        _ => format!(
+            "cancel: {}",
+            answer["state"].as_str().unwrap_or("requested")
+        ),
+    })
+}

@@ -2,6 +2,8 @@
 
 mod events;
 mod hook;
+mod top;
+mod update;
 
 use std::process::ExitCode;
 
@@ -150,6 +152,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// A live dashboard of the workers: who supervises whom, and what waits on you.
+    Top {
+        /// Draw one frame without color to stdout and exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Follow a task's events until it finishes.
     Watch {
         task: String,
@@ -195,6 +203,18 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Update ComOS and restart the daemon when it is safe.
+    Update {
+        /// Run <checkout>/install.sh instead of downloading install.sh.
+        #[arg(long, value_name = "CHECKOUT")]
+        from: Option<std::path::PathBuf>,
+        /// Pass --no-agents to install.sh (only install the binary).
+        #[arg(long)]
+        no_agents: bool,
+        /// Restart the daemon even if a worker is busy, awaiting approval or checking.
+        #[arg(long)]
+        force: bool,
+    },
     /// List the agent kinds ComOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
@@ -217,6 +237,8 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
+        // Reads the local time offset and then builds its own runtime.
+        Cmd::Top { once } => top::run(once),
         cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd)),
             Err(e) => fail(e),
@@ -435,7 +457,22 @@ async fn run(cmd: Cmd) -> ExitCode {
                 .call("kill", json!({ "as": "human", "worker": worker }))
                 .await,
         ),
-        Cmd::Kinds | Cmd::Parse { .. } => ExitCode::SUCCESS,
+        Cmd::Update {
+            from,
+            no_agents,
+            force,
+        } => {
+            update::run(
+                paths,
+                update::UpdateOpts {
+                    from,
+                    no_agents,
+                    force,
+                },
+            )
+            .await
+        }
+        Cmd::Kinds | Cmd::Parse { .. } | Cmd::Top { .. } => ExitCode::SUCCESS,
     }
 }
 

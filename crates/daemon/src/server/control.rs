@@ -300,7 +300,8 @@ fn project_of(cwd: &str) -> String {
     )
 }
 
-fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError> {
+/// The top of the git repository that holds `cwd`.
+fn repo_root(cwd: &str) -> Result<String, RpcError> {
     let root = std::process::Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
         .env_remove("GIT_DIR")
@@ -320,11 +321,37 @@ fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError
             format!("cwd {cwd} is not in a git repository: {message}"),
         ));
     }
-    let root = String::from_utf8_lossy(&root.stdout).trim().to_owned();
-    let path = std::path::Path::new(&root)
+    Ok(String::from_utf8_lossy(&root.stdout).trim().to_owned())
+}
+
+/// Where a worker's worktree goes, and its branch.
+fn worktree_place(root: &str, worker: &str) -> (std::path::PathBuf, String) {
+    let path = std::path::Path::new(root)
         .join(".comos")
         .join("worktrees")
         .join(worker);
+    (path, format!("comos/{worker}"))
+}
+
+/// Whether a worker named `worker` could get a fresh worktree: neither its directory nor its
+/// branch is left over from an earlier worker of that name.
+fn worktree_free(root: &str, worker: &str) -> bool {
+    let (path, branch) = worktree_place(root, worker);
+    let branch_exists = std::process::Command::new("git")
+        .args(["-C", root, "rev-parse", "--verify", "--quiet"])
+        .arg(format!("refs/heads/{branch}"))
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    !path.exists() && !branch_exists
+}
+
+fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcError> {
+    let (path, branch) = worktree_place(root, worker);
     let parent = path.parent().ok_or_else(|| {
         RpcError::app("worktree_failed", "worktree path has no parent directory")
     })?;
@@ -334,9 +361,8 @@ fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError
             format!("cannot create worktree parent: {e}"),
         )
     })?;
-    let branch = format!("comos/{worker}");
     let output = std::process::Command::new("git")
-        .args(["-C", &root, "worktree", "add"])
+        .args(["-C", root, "worktree", "add"])
         .arg(&path)
         .args(["-b", &branch])
         .env_remove("GIT_DIR")
@@ -536,15 +562,21 @@ impl Daemon {
     ) -> Result<WorkerInfo, RpcError> {
         let project = project_of(&cwd);
         let model = self.cfg.model_for(kind, &choice);
-        let name = {
-            let workers = self.workers();
-            (1u32..)
-                .map(|n| format!("{kind}.{project}.w{n}"))
-                .find(|n| workers.get(n).is_none_or(|w| w.info.state == "exited"))
-                .unwrap_or_default()
-        };
-        let (worker_cwd, worktree, branch) = if worktree {
-            let (path, branch) = create_worktree(&cwd, &name)?;
+        let root = if worktree { Some(repo_root(&cwd)?) } else { None };
+        // The first name no live worker holds and, for a worktree, whose directory and branch
+        // are not left over from an earlier worker (git runs outside the workers lock).
+        let name = (1u32..)
+            .map(|n| format!("{kind}.{project}.w{n}"))
+            .find(|n| {
+                let free = self
+                    .workers()
+                    .get(n)
+                    .is_none_or(|w| w.info.state == "exited");
+                free && root.as_deref().is_none_or(|r| worktree_free(r, n))
+            })
+            .unwrap_or_default();
+        let (worker_cwd, worktree, branch) = if let Some(root) = &root {
+            let (path, branch) = create_worktree(root, &name)?;
             (path.clone(), Some(path), Some(branch))
         } else {
             (cwd, None, None)

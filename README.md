@@ -97,6 +97,18 @@ supervise workers.
 
 </details>
 
+## Update
+
+```sh
+comos update
+```
+
+Re-runs `install.sh` to install the latest binary and refresh the hooks, plugins and skill (pass
+`--from <checkout>` to build a local checkout, or `--no-agents` for the binary alone). If the
+daemon is running and no worker is busy, it restarts `comosd` so the new binary takes over; idle
+workers resume and live sessions reconnect by themselves. When a task is in flight, it leaves the
+daemon running and tells you which workers are busy; pass `--force` to restart anyway.
+
 ## Talk to other agents
 
 In any agent session, ask in plain words ("ask codex to review this diff") or use the tools:
@@ -197,6 +209,7 @@ From the terminal, as the human supervisor:
 comos spawn --kind pi --tier fast --worktree            # -> pi.myproject.w1
 comos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
 comos events --follow                                    # every worker, live
+comos top                                                # the live dashboard
 comos approvals                                          # open permission requests
 comos approve <request_id> --allow                       # or --deny --note "why"
 comos handover <task> --to claude --kill-old
@@ -217,6 +230,46 @@ mark and color:
 15:08:27  done          π pi.comos.w1           Done. Report:
 15:11:40  exited        ▲ agy.comos.w1          code 0
 ```
+
+### comos top
+
+`comos top` is the dashboard for supervising them: who supervises whom, what waits on you, and
+what the selected worker is doing, read from the daemon about once a second.
+
+```
+╭─ ComOS ─ laptop ─────────────────────────────────────────────────────────────╮
+│                             3 workers live · 1 waiting on you · 45.0k tokens │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ tree · who supervises whom ─────────────────────────────────────────────────╮
+│   ▾ • human                 supervisor                                       │
+│ › └─ ▾ ✻ claude.comos.w1    ● busy 19m00s            40.0k                   │
+│      ├─   π pi.comos.w1     ○ idle                    5.0k                   │
+│      └─   ◆ codex.comos.w1  ⏸ waiting on you 10m00s                          │
+│             ⇠ handed over from pi.comos.w1                                   │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ ⏸ ◆ codex.comos.w1 wants to run ──────── held: matched hold rule: git push ─╮
+│ git push origin main                               a allow · d deny · n note │
+╰──────────────────────────────────────────────────────────────────────────────╯
+╭─ task 0193… · Add tests for parse() ─────────────────────────────────────────╮
+│ 10:01:02  tool          Bash cargo test                                      │
+│ 10:01:03  tool          Read src/lib.rs                                      │
+╰──────────────────────────────────────────────────────────────────────────────╯
+g graph · w tree · t timeline  ←↑↓→ move · enter · c cancel · h handover · q
+```
+
+| Key | Does |
+|---|---|
+| `w`, `g`, `t` | the tree; the same hierarchy as a graph of cards (solid arrows supervise, dotted ones hand over); the last 30 minutes of each worker |
+| arrows | move; in the tree `←` and `→` also collapse and expand, in the graph the space bar does. A collapsed branch sums up its workers, waiting approvals and tokens |
+| `enter` | open or close the selected worker's detail card |
+| `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card |
+| `c`, `h` | cancel the selected worker's task (asks y/n), or hand it over with wrap-up to a kind or worker |
+| `q` | quit |
+
+It acts as `human`, like the other commands. Token totals count input, output and cached tokens,
+and restart from zero with the daemon, as in `comos status`. `comos top --once` prints one frame
+without color (at the terminal's width, else `COLUMNS`, else 100) and fails when no daemon
+answers.
 
 <details>
 <summary>Get notified yourself</summary>

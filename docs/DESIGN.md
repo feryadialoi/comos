@@ -505,9 +505,18 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
+- `comos top [--once]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+  `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
+  for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
+  open approval and the selected worker's events. It allows, denies, cancels and hands over as
+  `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
+  cross the mesh.
 - Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
 - The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
   go to `/dev/null` and the standard streams, and a held request's mail says why it was held.
+- `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
+  `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
+  `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
 
 ## 10. Loop and cost safety
 
