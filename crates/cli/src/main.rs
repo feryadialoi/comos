@@ -2,6 +2,7 @@
 
 mod events;
 mod hook;
+mod update;
 
 use std::process::ExitCode;
 
@@ -195,6 +196,18 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Update ComOS and restart the daemon when it is safe.
+    Update {
+        /// Run <checkout>/install.sh instead of downloading install.sh.
+        #[arg(long, value_name = "CHECKOUT")]
+        from: Option<std::path::PathBuf>,
+        /// Pass --no-agents to install.sh (only install the binary).
+        #[arg(long)]
+        no_agents: bool,
+        /// Restart the daemon even if a worker is busy, awaiting approval or checking.
+        #[arg(long)]
+        force: bool,
+    },
     /// List the agent kinds ComOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
@@ -435,6 +448,21 @@ async fn run(cmd: Cmd) -> ExitCode {
                 .call("kill", json!({ "as": "human", "worker": worker }))
                 .await,
         ),
+        Cmd::Update {
+            from,
+            no_agents,
+            force,
+        } => {
+            update::run(
+                paths,
+                update::UpdateOpts {
+                    from,
+                    no_agents,
+                    force,
+                },
+            )
+            .await
+        }
         Cmd::Kinds | Cmd::Parse { .. } => ExitCode::SUCCESS,
     }
 }

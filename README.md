@@ -97,6 +97,18 @@ supervise workers.
 
 </details>
 
+## Update
+
+```sh
+comos update
+```
+
+Re-runs `install.sh` to install the latest binary and refresh the hooks, plugins and skill (pass
+`--from <checkout>` to build a local checkout, or `--no-agents` for the binary alone). If the
+daemon is running and no worker is busy, it restarts `comosd` so the new binary takes over; idle
+workers resume and live sessions reconnect by themselves. When a task is in flight, it leaves the
+daemon running and tells you which workers are busy; pass `--force` to restart anyway.
+
 ## Talk to other agents
 
 In any agent session, ask in plain words ("ask codex to review this diff") or use the tools:
