@@ -44,6 +44,13 @@ fn a_session_registers_again_after_the_daemon_restarts() {
     let first = daemon_pid(&home);
 
     stop_daemon(&home);
+    // The session started that daemon, so it must reap it: a zombie keeps the pid taken until
+    // the session ends, and a restart that waits for the pid to go would wait as long.
+    let end = Instant::now() + Duration::from_secs(10);
+    while Command::new("ps").args(["-p", &first]).output().expect("ps").status.success() {
+        assert!(Instant::now() < end, "daemon {first} still has a process entry (zombie?)");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     // No tool call from here on: the session must come back by itself.
     let end = Instant::now() + Duration::from_secs(20);
     while !(daemon_pid(&home) != first && live(&home, "claude.p.1")) {

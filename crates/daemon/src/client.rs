@@ -172,8 +172,13 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
             .stdout(log.try_clone()?)
             .stderr(log)
             // Own process group, so the agent's Ctrl-C does not take the daemon down with it.
-            .process_group(0)
-            .spawn()?;
+            .process_group(0);
+        let mut daemon = cmd.spawn()?;
+        // Reap it when it exits, or it stays a zombie for as long as this process runs, and
+        // anything waiting for its pid to go (a restart) waits until then.
+        std::thread::spawn(move || {
+            let _ = daemon.wait();
+        });
     }
     let mut last = None;
     for _ in 0..50 {
