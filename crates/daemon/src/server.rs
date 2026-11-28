@@ -312,6 +312,7 @@ impl Daemon {
             "dispatch" => self.dispatch_task(params(req.params)?),
             "status" => self.status(params(req.params)?),
             "tasks" => self.tasks(params(req.params)?),
+            "approvals" => self.approvals(),
             "watch" => self.watch(params(req.params)?).await,
             "steer" => self.steer(params(req.params)?),
             "approve" => self.approve(params(req.params)?),

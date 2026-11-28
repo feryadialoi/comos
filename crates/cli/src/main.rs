@@ -103,6 +103,12 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
+    /// Open permission requests of all workers.
+    Approvals {
+        /// Print JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Follow a task's events until it finishes.
     Watch { task: String },
     /// Answer a worker's permission request.
@@ -277,6 +283,16 @@ async fn run(cmd: Cmd) -> ExitCode {
                 .call("tasks", json!({ "limit": limit }))
                 .await,
         ),
+        Cmd::Approvals { json: as_json } => {
+            let r = Client::new(paths).call("approvals", json!({})).await;
+            match r {
+                Ok(v) if !as_json => {
+                    print!("{}", approvals_table(&v));
+                    ExitCode::SUCCESS
+                }
+                r => print(r),
+            }
+        }
         Cmd::Watch { task } => watch(Client::new(paths), task).await,
         Cmd::Approve {
             request_id,
@@ -303,6 +319,45 @@ async fn run(cmd: Cmd) -> ExitCode {
         ),
         Cmd::Kinds | Cmd::Parse { .. } => ExitCode::SUCCESS,
     }
+}
+
+/// The `approvals` answer as aligned columns, one request per line. The detail comes last, on
+/// one line.
+fn approvals_table(v: &Value) -> String {
+    const COLUMNS: [&str; 6] = [
+        "request_id",
+        "worker",
+        "task",
+        "approvals",
+        "tool",
+        "detail",
+    ];
+    let open = v.as_array().map(Vec::as_slice).unwrap_or_default();
+    if open.is_empty() {
+        return "no open approvals\n".into();
+    }
+    let mut rows = vec![COLUMNS.map(str::to_uppercase)];
+    rows.extend(open.iter().map(|a| {
+        COLUMNS.map(|c| {
+            a[c].as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+    }));
+    let widths: [usize; 6] =
+        std::array::from_fn(|i| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0));
+    rows.iter()
+        .map(|r| {
+            let line: Vec<String> = r
+                .iter()
+                .zip(widths)
+                .map(|(cell, w)| format!("{cell:<w$}"))
+                .collect();
+            format!("{}\n", line.join("  ").trim_end())
+        })
+        .collect()
 }
 
 /// Print each event of a task as one line until the task finishes.

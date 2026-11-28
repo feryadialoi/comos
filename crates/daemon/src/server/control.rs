@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use comos_workers::{Command, Event, Mcp, Outcome, Spec};
 use serde::Serialize;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
@@ -20,8 +21,16 @@ pub(super) struct WorkerSlot {
     queue: VecDeque<Uuid>,
     /// Wall-clock budget per queued or running task.
     walls: HashMap<Uuid, u64>,
-    /// Public approval id -> (the driver's request id, task).
-    approvals: HashMap<String, (String, Uuid)>,
+    /// Public approval id -> the open request.
+    approvals: HashMap<String, Approval>,
+}
+
+struct Approval {
+    /// The driver's own request id.
+    request: String,
+    task: Uuid,
+    tool: String,
+    detail: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +52,9 @@ pub(super) struct WorkerInfo {
 
 /// The caller acting through the CLI, outside any agent session.
 const HUMAN: &str = "human";
+
+/// Longest the `[notify]` command may run.
+const NOTIFY_WALL: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 pub(super) struct SpawnParams {
@@ -126,7 +138,7 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
         "turn_ended" => (field("outcome"), field("text").to_owned()),
         "approval_needed" => {
             let id = field("request_id");
-            let answer = if field("approvals") == HUMAN {
+            let answer = if field("approvals") == HUMAN || field("supervisor") == HUMAN {
                 "Only the human can answer it, with `comos approve` on the CLI.".to_owned()
             } else {
                 format!("Answer with comos_approve: request_id {id}, allow true or false.")
@@ -169,27 +181,46 @@ impl Daemon {
         {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
-        self.mail_supervisor(task, worker, kind, &data);
+        self.report(task, worker, kind, &data);
         self.notify.notify_waiters();
     }
 
-    /// Put a `tell` from the worker in its supervisor's inbox, on thread = the task id, when
-    /// the event needs the supervisor. The caller wakes the waiters.
-    fn mail_supervisor(&self, task: Option<Uuid>, worker: &str, kind: &str, data: &Value) {
+    /// Tell whoever must know about an event that needs the supervisor: an agent supervisor
+    /// gets a `tell` from the worker in its inbox, on thread = the task id; the human gets the
+    /// `[notify]` command, for a task with `human` approvals or a human supervisor. The caller
+    /// wakes the waiters.
+    fn report(&self, task: Option<Uuid>, worker: &str, kind: &str, data: &Value) {
         let Some(text) = mail_text(task, worker, kind, data) else {
             return;
         };
         // A task's mail goes to whoever dispatched it, the rest to the worker's supervisor.
-        let supervisor = match task {
-            Some(id) => self.store().task(id).ok().flatten().map(|t| t.supervisor),
+        let found = match task {
+            Some(id) => self
+                .store()
+                .task(id)
+                .ok()
+                .flatten()
+                .map(|t| (t.supervisor, t.approvals == HUMAN)),
             None => self
                 .workers()
                 .get(worker)
-                .map(|w| w.info.supervisor.clone()),
+                .map(|w| (w.info.supervisor.clone(), false)),
         };
-        let Some(supervisor) = supervisor.filter(|s| s != HUMAN) else {
+        let Some((supervisor, human_approvals)) = found else {
             return;
         };
+        if human_approvals || supervisor == HUMAN {
+            let mut event = json!({ "worker": worker, "task": task, "kind": kind, "text": text });
+            for key in ["request_id", "outcome"] {
+                if let Some(v) = data.get(key) {
+                    event[key] = v.clone();
+                }
+            }
+            self.notify_human(event);
+        }
+        if supervisor == HUMAN {
+            return;
+        }
         let address = |name: &str| Address::Endpoint {
             name: name.to_owned(),
             host: None,
@@ -206,6 +237,41 @@ impl Daemon {
         if let Err(e) = self.store().insert(&env, &supervisor) {
             eprintln!("comosd: could not mail {supervisor} about {worker}: {e}");
         }
+    }
+
+    /// Run the `[notify]` command, if any, with `event` as JSON on its stdin. It runs on its
+    /// own task, so it never blocks the daemon; a failure is only logged.
+    fn notify_human(&self, event: Value) {
+        let Some((program, args)) = self.cfg.notify.command.split_first() else {
+            return;
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .kill_on_drop(true);
+        let program = program.clone();
+        tokio::spawn(async move {
+            let run = async {
+                let mut child = command.spawn()?;
+                if let Some(mut stdin) = child.stdin.take() {
+                    // A command may exit without reading it all; its exit status decides.
+                    let _ = stdin.write_all(event.to_string().as_bytes()).await;
+                }
+                child.wait().await
+            };
+            // Timing out drops `run`, which kills the child (kill_on_drop).
+            match tokio::time::timeout(NOTIFY_WALL, run).await {
+                Ok(Ok(status)) if status.success() => {}
+                Ok(Ok(status)) => eprintln!("comosd: notify command {program}: {status}"),
+                Ok(Err(e)) => eprintln!("comosd: notify command {program}: {e}"),
+                Err(_) => eprintln!(
+                    "comosd: notify command {program}: killed after {}s",
+                    NOTIFY_WALL.as_secs()
+                ),
+            }
+        });
     }
 
     /// The live endpoint making the call, or `None` for the human at the CLI.
@@ -364,15 +430,23 @@ impl Daemon {
                 };
                 let public = Uuid::now_v7().to_string();
                 if let Some(w) = self.workers().get_mut(name) {
-                    w.approvals.insert(public.clone(), (request, task));
+                    w.approvals.insert(
+                        public.clone(),
+                        Approval {
+                            request,
+                            task,
+                            tool: tool.clone(),
+                            detail: detail.clone(),
+                        },
+                    );
                     w.info.state = "awaiting_approval";
                 }
-                let approvals = self
+                let (approvals, supervisor) = self
                     .store()
                     .task(task)
                     .ok()
                     .flatten()
-                    .map(|t| t.approvals)
+                    .map(|t| (t.approvals, t.supervisor))
                     .unwrap_or_default();
                 let _ = self.store().set_task_state(
                     task,
@@ -384,7 +458,7 @@ impl Daemon {
                     Some(task),
                     name,
                     "approval_needed",
-                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals }),
+                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor }),
                 );
             }
             Event::TurnEnded { outcome, text } => {
@@ -573,6 +647,35 @@ impl Daemon {
         to_value(list)
     }
 
+    /// Open approval requests across all workers, oldest first.
+    pub(super) fn approvals(&self) -> RpcResult {
+        let mut open: Vec<(String, String, Uuid, String, String)> = self
+            .workers()
+            .iter()
+            .flat_map(|(name, w)| {
+                w.approvals.iter().map(move |(id, a)| {
+                    (
+                        id.clone(),
+                        name.clone(),
+                        a.task,
+                        a.tool.clone(),
+                        a.detail.clone(),
+                    )
+                })
+            })
+            .collect();
+        open.sort(); // request ids are UUIDv7, so this is by age
+        let mut out = Vec::with_capacity(open.len());
+        for (request_id, worker, task, tool, detail) in open {
+            let approvals = self.task_row(task)?.approvals;
+            out.push(json!({
+                "request_id": request_id, "worker": worker, "task": task,
+                "tool": tool, "detail": detail, "approvals": approvals,
+            }));
+        }
+        Ok(Value::Array(out))
+    }
+
     pub(super) fn tasks(&self, p: TasksParams) -> RpcResult {
         to_value(
             self.store()
@@ -646,11 +749,11 @@ impl Daemon {
     pub(super) fn approve(&self, p: ApproveParams) -> RpcResult {
         self.actor(&p.caller)?;
         let found = self.workers().iter().find_map(|(name, w)| {
-            w.approvals.get(&p.request_id).map(|(req, task)| {
+            w.approvals.get(&p.request_id).map(|a| {
                 (
                     name.clone(),
-                    req.clone(),
-                    *task,
+                    a.request.clone(),
+                    a.task,
                     w.info.supervisor.clone(),
                     w.commands.clone(),
                 )

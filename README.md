@@ -102,10 +102,31 @@ From an agent through `comos_spawn`, `comos_dispatch`, `comos_watch`, `comos_ste
 comos spawn --kind codex --tier fast           # -> codex.myproject.w1
 comos dispatch codex.myproject.w1 "add a test for parse()"
 comos watch <task>                             # events until the task ends
+comos approvals                                # open permission requests (--json for scripts)
 comos approve <request_id> --allow             # or --deny --note "why"
 comos cancel <task>
 comos status
 comos kill codex.myproject.w1
+```
+
+An agent supervisor gets a message when its task ends or needs approval. To reach **you**, for
+workers spawned from the CLI and tasks dispatched with `approvals: human`, set a command in
+`~/.comos/config.toml`. It runs for each such event (a task ends or needs approval, a CLI
+worker exits) with one JSON object on stdin: `worker`, `task`, `kind` (`approval_needed`,
+`turn_ended` or `exited`), `text`, plus `request_id` or `outcome` when there is one. It is
+killed after 30 s. The daemon reads the config when it starts, so restart it after a change.
+
+On macOS, to show a notification:
+
+```toml
+[notify]
+command = ["/bin/sh", "-c", """
+event=$(cat)
+field() { printf %s "$event" | plutil -extract "$1" raw -o - -; }
+exec osascript -e 'on run argv
+  display notification (item 1 of argv) with title "ComOS" subtitle (item 2 of argv)
+end run' "$(field text)" "$(field worker)"
+"""]
 ```
 
 ## Across machines
