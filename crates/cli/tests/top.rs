@@ -1,0 +1,216 @@
+//! `comos top` (DESIGN.md section 9.8): one frame of the dashboard with `--once`. A real daemon
+//! and two shell scripts that speak claude's and pi's protocols, no mocks.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::{Duration, Instant};
+
+use comos_daemon::{Client, Paths, Presence};
+use serde_json::{Value, json};
+
+/// Runs a tool, asks to push, which the worktree policy holds, and waits.
+const LEAD: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r init
+say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+read -r prompt || exit 0
+say '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}'
+say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push origin main"}}}'
+# Stays up, its stdout open, until the daemon ends it.
+while read -r line; do :; done
+"#;
+
+/// Finishes one turn that used 1234 tokens.
+const HELPER: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r state
+say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1"}}'
+read -r prompt || exit 0
+say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}],"usage":{"input":1000,"output":200,"cacheRead":30,"cacheWrite":4}}}'
+say '{"type":"agent_settled","aborted":false}'
+# Stays up, its stdout open, until the daemon ends it.
+while read -r line; do :; done
+"#;
+
+const KEYS: &str =
+    "g graph · w tree · t timeline   ←↑↓→ move · enter detail · c cancel · h handover · q";
+
+fn top(home: &Path, columns: Option<&str>) -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+    cmd.env("COMOS_HOME", home)
+        .env("TZ", "Asia/Kolkata")
+        .env_remove("COLUMNS")
+        .arg("top");
+    if let Some(columns) = columns {
+        cmd.env("COLUMNS", columns);
+    }
+    cmd
+}
+
+fn text(out: &Output) -> (String, String) {
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+fn line_with<'a>(frame: &'a str, wanted: &str) -> &'a str {
+    frame
+        .lines()
+        .find(|l| l.contains(wanted))
+        .unwrap_or_else(|| panic!("no line with {wanted:?} in\n{frame}"))
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn without_a_terminal_top_points_to_the_event_feed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out = top(&dir.path().join("h"), None).output().expect("run");
+    assert!(!out.status.success());
+    let (stdout, stderr) = text(&out);
+    assert_eq!(stdout, "");
+    assert!(stderr.contains("needs a terminal"), "{stderr}");
+    assert!(stderr.contains("comos events"), "{stderr}");
+}
+
+#[test]
+fn once_without_a_daemon_says_so_in_the_header_and_fails() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    let out = top(&home, None).arg("--once").output().expect("run");
+    assert!(!out.status.success(), "{out:?}");
+    let (stdout, _) = text(&out);
+    line_with(&stdout, "no daemon, retrying: cannot reach comosd");
+    line_with(&stdout, KEYS);
+    assert!(!home.join("comosd.lock").exists(), "top starts no daemon");
+}
+
+#[test]
+fn once_draws_the_workers_and_what_waits() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    let cwd = dir.path().join("proj");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let _guard = common::DaemonGuard::new(&home);
+
+    let script = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path.display().to_string()
+    };
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n\n[programs]\nclaude = \"{}\"\npi = \"{}\"\n",
+            script("lead.sh", LEAD),
+            script("helper.sh", HELPER),
+        ),
+    )
+    .expect("write config");
+
+    let paths = Paths::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("start daemon");
+    let client = Client::new(paths.clone());
+    let call = |method: &str, params: Value| {
+        rt.block_on(client.call(method, params))
+            .unwrap_or_else(|e| panic!("{method}: {e}"))
+    };
+
+    let spawn = |caller: &str, kind: &str| {
+        call("spawn", json!({ "as": caller, "kind": kind, "cwd": cwd }))["name"]
+            .as_str()
+            .expect("worker name")
+            .to_owned()
+    };
+    let lead = spawn("human", "claude");
+    // A worker supervises another once its name is a live endpoint, which its own `comos mcp`
+    // makes it. The script has none, so the test registers the name the same way.
+    let presence = rt
+        .block_on(Presence::register(
+            &paths,
+            json!({ "kind": "claude", "project": "proj", "name": lead }),
+        ))
+        .expect("register the lead");
+    assert_eq!(presence.name, lead);
+    let helper = spawn(&lead, "pi");
+
+    let dispatch = |worker: &str, prompt: &str, policy: Option<&str>| {
+        call(
+            "dispatch",
+            json!({ "as": "human", "worker": worker, "prompt": prompt, "policy": policy }),
+        )["task"]
+            .as_str()
+            .expect("task id")
+            .to_owned()
+    };
+    let task = dispatch(&lead, "Ship the release\nwith care", Some("worktree"));
+    dispatch(&helper, "Write the notes", None);
+    wait_for("the lead asking to push", || {
+        call("approvals", json!({}))
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    });
+    wait_for("the helper finishing", || {
+        call("tasks", json!({}))
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["worker"] == json!(helper) && t["state"] == "done")
+    });
+
+    let out = top(&home, None).arg("--once").output().expect("run");
+    assert!(out.status.success(), "{out:?}");
+    let (frame, _) = text(&out);
+    println!("{frame}");
+    assert!(!frame.contains('\x1b'), "no color: {frame}");
+    assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
+    line_with(&frame, "╭─ ComOS ─ ");
+    line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
+    line_with(&frame, "• human");
+    let above = line_with(&frame, &format!("› └─ ▾ ✻ {lead}"));
+    assert!(above.contains("⏸ waiting on you"), "{above}");
+    // The helper is nested under the lead.
+    let below = line_with(&frame, &format!("   └─   π {helper}"));
+    assert!(
+        below.contains("✓ done") && below.contains("1.2k"),
+        "{below}"
+    );
+    assert!(frame.find(above) < frame.find(below), "{frame}");
+    line_with(&frame, &format!("⏸ ✻ {lead} wants to run"));
+    line_with(&frame, "held: matched hold rule:");
+    let command = line_with(&frame, "a allow · d deny · n note");
+    assert!(command.contains("│ git push origin main "), "{command}");
+    line_with(&frame, &format!("╭─ task {task} · Ship the release"));
+    line_with(&frame, "tool          Bash cargo test");
+    line_with(&frame, "ask           git push origin main");
+    assert!(!frame.contains("with care"), "{frame}");
+    assert_eq!(frame.lines().last(), Some(KEYS), "{frame}");
+
+    let narrow = top(&home, Some("80")).arg("--once").output().expect("run");
+    assert!(narrow.status.success(), "{narrow:?}");
+    let (narrow, _) = text(&narrow);
+    assert!(narrow.lines().all(|l| l.chars().count() <= 80), "{narrow}");
+    line_with(&narrow, &lead);
+    line_with(&narrow, &helper);
+    line_with(&narrow, "c cancel · h handover · q");
+
+    for name in [&helper, &lead] {
+        call("kill", json!({ "as": "human", "worker": name }));
+    }
+    drop(presence);
+}

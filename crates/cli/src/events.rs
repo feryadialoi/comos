@@ -29,7 +29,7 @@ const BADGE_WIDTH: usize = 12;
 const WORKER_WIDTH: usize = 20;
 
 /// Each agent kind's mark and color (256-color palette), so a busy feed reads at a glance.
-fn agent(worker: &str) -> (&'static str, Color) {
+pub(crate) fn agent(worker: &str) -> (&'static str, Color) {
     match worker.split('.').next().unwrap_or("") {
         "claude" => ("✻", Color::Kind(209)),
         "codex" => ("◆", Color::Kind(114)),
@@ -41,7 +41,7 @@ fn agent(worker: &str) -> (&'static str, Color) {
 }
 
 #[derive(Debug, Clone, Copy)]
-enum Color {
+pub(crate) enum Color {
     Plain,
     Green,
     Amber,
@@ -212,7 +212,7 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
 
 /// `text` cut to `columns`, ending in `…` when something was left out: the text, the columns
 /// it takes, and whether it is whole.
-fn fit(text: &str, columns: usize) -> (String, usize, bool) {
+pub(crate) fn fit(text: &str, columns: usize) -> (String, usize, bool) {
     let width = |c: char| c.width().unwrap_or(0);
     let full: usize = text.chars().map(width).sum();
     if full <= columns {
@@ -236,7 +236,7 @@ fn fit(text: &str, columns: usize) -> (String, usize, bool) {
 
 /// Text from a worker on one line, without the control characters that could drive the
 /// terminal. Only line breaks and tabs become spaces, so a command keeps its spacing.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.trim()
         .chars()
         .filter_map(|c| match c {
@@ -248,7 +248,7 @@ fn one_line(text: &str) -> String {
 }
 
 /// The badge, its color and the detail of an event.
-fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
+pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     match kind {
         "approval_needed" => ("ask", Color::Amber, call_text(data)),
@@ -318,7 +318,7 @@ fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
 }
 
 /// A tool call as a person would say it: the command, the files, or the tool and its detail.
-fn call_text(data: &Value) -> String {
+pub(crate) fn call_text(data: &Value) -> String {
     let tool = data["tool"].as_str().unwrap_or("");
     let detail = data["detail"].as_str().unwrap_or("");
     match subject(tool, detail) {

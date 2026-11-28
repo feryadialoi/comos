@@ -2,6 +2,7 @@
 
 mod events;
 mod hook;
+mod top;
 
 use std::process::ExitCode;
 
@@ -150,6 +151,12 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// A live dashboard of the workers: who supervises whom, and what waits on you.
+    Top {
+        /// Draw one frame without color to stdout and exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Follow a task's events until it finishes.
     Watch {
         task: String,
@@ -217,6 +224,8 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
+        // Reads the local time offset and then builds its own runtime.
+        Cmd::Top { once } => top::run(once),
         cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd)),
             Err(e) => fail(e),
@@ -435,7 +444,7 @@ async fn run(cmd: Cmd) -> ExitCode {
                 .call("kill", json!({ "as": "human", "worker": worker }))
                 .await,
         ),
-        Cmd::Kinds | Cmd::Parse { .. } => ExitCode::SUCCESS,
+        Cmd::Kinds | Cmd::Parse { .. } | Cmd::Top { .. } => ExitCode::SUCCESS,
     }
 }
 
