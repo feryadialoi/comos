@@ -642,6 +642,12 @@ fn is_allowed_system_path(raw: &str, home: Option<&Path>) -> bool {
         PathBuf::from("/opt/homebrew"),
         home_base.join(".cargo"),
         home_base.join(".rustup"),
+        // Scratch space belongs to no project: workers keep test homes and notes there.
+        // Dangerous commands there (rm -r of an absolute path) are still hold rules.
+        PathBuf::from("/tmp"),
+        PathBuf::from("/private/tmp"),
+        PathBuf::from("/var/folders"),
+        PathBuf::from("/private/var/folders"),
     ];
     // The standard streams and the null device are where output goes, not files a command
     // reaches into.
@@ -723,7 +729,7 @@ mod tests {
         assert_ask(eval_bash("python3 -c 'open(\"/etc/hosts\", \"w\")'"));
         // So does a sed script that writes a file.
         assert_ask(eval_bash("sed -n '/^x/w /etc/out' notes.txt"));
-        assert_ask(eval_bash("sed 's/a/b/w /tmp/changed' notes.txt"));
+        assert_ask(eval_bash("sed 's/a/b/w /etc/changed' notes.txt"));
         // A real path in the same command is still seen.
         assert_ask(eval_bash("sed -n '/^x/p' /etc/passwd"));
         assert_ask(eval_bash("grep -e foo /Users/tester/Project/comos/src/lib.rs"));
@@ -961,7 +967,12 @@ mod tests {
 
         // Outside paths must ask
         assert_ask(eval_bash("cat /etc/passwd"));
-        assert_ask(eval_bash("touch /tmp/outside"));
+        assert_ask(eval_bash("touch /etc/outside"));
+        // The system temp directories are scratch space (decided 2026-11-28).
+        assert_allow(eval_bash("touch /tmp/outside"));
+        assert_allow(eval_bash("D=$(cat /tmp/ct.current); ls $D > /private/tmp/x.log"));
+        assert_allow(eval_bash("mkdir -p /var/folders/ab/T/h && cp a /var/folders/ab/T/h/"));
+        assert_ask(eval_bash("cat /etc/hosts > /tmp/h"));
         assert_ask(eval_bash("cat /usr/../etc/passwd"));
         assert_ask(eval_bash("cat ~/.ssh/id_rsa"));
         assert_ask(eval_bash("cat $HOME/.zshrc"));
