@@ -8,6 +8,9 @@
 //! Every envelope to another host goes through the outbox: it stays there until the peer has
 //! acked it, so a reply survives the connection dropping. A peer that refuses an envelope
 //! (unknown endpoint, hop limit) gets it bounced to the local sender as an `error` message.
+//!
+//! Control calls (DESIGN.md section 9.6) are not queued: each is one request and its answer, and
+//! only a host paired with `--control` may make them here.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -21,7 +24,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 
-use super::{Daemon, RpcResult, ServeError, params, store_err, to_value};
+use super::control::HUMAN;
+use super::{Daemon, MAX_WAIT_S, RpcResult, ServeError, params, store_err, to_value};
 use crate::paths::Paths;
 use crate::rpc::RpcError;
 
@@ -92,6 +96,9 @@ struct PairParams {
     label: String,
     fingerprint: String,
     addr: Option<String>,
+    /// Let this host control the workers on this machine. Left out, it is cleared.
+    #[serde(default)]
+    control: bool,
 }
 
 #[derive(Deserialize)]
@@ -106,6 +113,77 @@ fn valid_label(l: &str) -> bool {
         && l.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         && !l.starts_with('-')
+}
+
+/// The control plane methods (DESIGN.md section 9.4), local or across the mesh.
+pub(super) const CONTROL: [&str; 9] = [
+    "spawn", "dispatch", "status", "watch", "steer", "approve", "cancel", "kill", "tasks",
+];
+
+/// The control methods that only read, so their callers need not name themselves.
+const READS: [&str; 3] = ["status", "watch", "tasks"];
+
+/// Take the host a control call is for out of its params: the `host` field, or the `@<host>` of
+/// the worker name. `None` for a call on this machine.
+fn take_host(p: &mut Value) -> Result<Option<String>, RpcError> {
+    let Some(map) = p.as_object_mut() else {
+        return Ok(None);
+    };
+    let mut host = match map.remove("host") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(h)) => Some(h),
+        Some(_) => return Err(RpcError::invalid_params("host must be a string")),
+    };
+    let split = map
+        .get("worker")
+        .and_then(Value::as_str)
+        .and_then(|w| w.split_once('@'))
+        .map(|(w, h)| (w.to_owned(), h.to_owned()));
+    if let Some((worker, at)) = split {
+        if host.as_ref().is_some_and(|h| *h != at) {
+            return Err(RpcError::invalid_params(
+                "host and the worker's @host differ",
+            ));
+        }
+        map.insert("worker".into(), json!(worker));
+        host = Some(at);
+    }
+    Ok(host)
+}
+
+/// Mark the worker names in `host`'s answer to `method` with `@<host>`, so they can be used
+/// from here as they are.
+fn qualify(method: &str, answer: &mut Value, host: &str) {
+    let at = |v: Option<&mut Value>| {
+        if let Some(v) = v
+            && let Some(name) = v.as_str()
+        {
+            *v = json!(format!("{name}@{host}"));
+        }
+    };
+    match method {
+        "spawn" => at(answer.get_mut("name")),
+        "dispatch" => at(answer.get_mut("worker")),
+        "status" | "tasks" => {
+            let key = if method == "status" { "name" } else { "worker" };
+            for item in answer.as_array_mut().into_iter().flatten() {
+                at(item.get_mut(key));
+            }
+        }
+        "watch" => {
+            at(answer.get_mut("task").and_then(|t| t.get_mut("worker")));
+            let events = answer.get_mut("events").and_then(Value::as_array_mut);
+            for event in events.into_iter().flatten() {
+                at(event.get_mut("worker"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether `supervisor` is a caller on the paired host `host`.
+fn supervised_from(supervisor: &str, host: &str) -> bool {
+    supervisor.split_once('@').is_some_and(|(_, h)| h == host)
 }
 
 fn refusal(e: &RpcError) -> Value {
@@ -147,10 +225,12 @@ impl Daemon {
         lock(&self.mesh.conns).insert(label.clone(), conn.clone());
         let d = self.clone();
         let from = label.clone();
+        let served = conn.clone();
         tokio::spawn(comos_mesh::serve(conn.clone(), move |req| {
             let d = d.clone();
             let from = from.clone();
-            async move { d.on_request(&from, req) }
+            let conn = served.clone();
+            async move { d.on_request(&from, &conn, req).await }
         }));
         let d = self.clone();
         tokio::spawn(async move {
@@ -298,9 +378,13 @@ impl Daemon {
         self.notify.notify_waiters();
     }
 
-    /// One request from the paired host `from`.
-    fn on_request(self: &Arc<Self>, from: &str, req: Value) -> Value {
+    /// One request from the paired host `from`, over `conn`.
+    async fn on_request(self: &Arc<Self>, from: &str, conn: &Connection, req: Value) -> Value {
         match req["op"].as_str() {
+            Some("control") => match self.on_control(from, conn, req).await {
+                Ok(v) => json!({ "ok": true, "result": v }),
+                Err(e) => refusal(&e),
+            },
             Some("deliver") => match serde_json::from_value::<Envelope>(req["envelope"].clone()) {
                 Ok(env) => match self.receive(from, env) {
                     Ok(v) => v,
@@ -324,6 +408,140 @@ impl Daemon {
                 json!({ "ok": false, "reason": "unknown_op", "message": format!("{other:?}") })
             }
         }
+    }
+
+    /// A control call from the paired host `from`, allowed only if it was paired with
+    /// `--control`. It runs as a local call would, for the caller `<endpoint>@<from>`: the host
+    /// is the one the connection proved, never one the params claim. That host sees only the
+    /// workers and tasks its own callers supervise.
+    async fn on_control(
+        self: &Arc<Self>,
+        from: &str,
+        conn: &Connection,
+        mut req: Value,
+    ) -> RpcResult {
+        // Checked on every call: the label's right must not reach a connection made with a
+        // certificate the label no longer has.
+        let proven = self.mesh.net.label_of(conn).is_some_and(|l| l == from);
+        let host = self.store().host(from).map_err(store_err)?;
+        if !proven || !host.is_some_and(|h| h.control) {
+            return Err(RpcError::app(
+                "control_not_allowed",
+                format!(
+                    "control_not_allowed: {from} may not control workers on this host \
+                     (pair it there with --control)"
+                ),
+            ));
+        }
+        let method = req["method"].as_str().unwrap_or("").to_owned();
+        if !CONTROL.contains(&method.as_str()) {
+            return Err(RpcError::method_not_found(&method));
+        }
+        let mut p = req["params"].take();
+        let endpoint = p["as"]
+            .as_str()
+            .filter(|e| !e.is_empty() && !e.contains('@'))
+            .ok_or_else(|| RpcError::invalid_params("as must be an endpoint name"))?;
+        let caller = format!("{endpoint}@{from}");
+        p["as"] = json!(caller);
+
+        if method == "watch"
+            && let Some(id) = p["task"].as_str().and_then(|t| t.parse().ok())
+            && let Some(task) = self.store().task(id).map_err(store_err)?
+            && !supervised_from(&task.supervisor, from)
+        {
+            return Err(RpcError::app(
+                "not_supervisor",
+                format!("task {id} is supervised by {}", task.supervisor),
+            ));
+        }
+        // The limit counts that host's tasks, so apply it after leaving out the others.
+        let mut limit = usize::MAX;
+        if method == "tasks" {
+            limit = p["limit"].as_u64().unwrap_or(50) as usize;
+            p["limit"] = json!(u32::MAX);
+        }
+        let mut answer = self.run_control(&method, p).await?;
+        if matches!(method.as_str(), "status" | "tasks")
+            && let Some(items) = answer.as_array_mut()
+        {
+            items.retain(|i| {
+                i["supervisor"]
+                    .as_str()
+                    .is_some_and(|s| supervised_from(s, from))
+            });
+            items.drain(..items.len().saturating_sub(limit));
+        }
+        Ok(answer)
+    }
+
+    /// A control call from the socket: run it here, or on the paired host it names.
+    pub(super) async fn control(self: &Arc<Self>, method: &str, mut p: Value) -> RpcResult {
+        match take_host(&mut p)? {
+            Some(host) => self.remote_control(&host, method, p).await,
+            None => self.run_control(method, p).await,
+        }
+    }
+
+    async fn run_control(self: &Arc<Self>, method: &str, p: Value) -> RpcResult {
+        match method {
+            "spawn" => self.spawn_worker(params(p)?),
+            "dispatch" => self.dispatch_task(params(p)?),
+            "status" => self.status(params(p)?),
+            "tasks" => self.tasks(params(p)?),
+            "watch" => self.watch(params(p)?).await,
+            "steer" => self.steer(params(p)?),
+            "approve" => self.approve(params(p)?),
+            "cancel" => self.cancel(params(p)?),
+            "kill" => self.kill_worker(params(p)?),
+            other => Err(RpcError::method_not_found(other)),
+        }
+    }
+
+    /// Run a control call on the paired host `host`. This daemon vouches for the caller, so a
+    /// local endpoint must be live; the other side adds the host to its name.
+    async fn remote_control(&self, host: &str, method: &str, mut p: Value) -> RpcResult {
+        if p.is_null() {
+            p = json!({});
+        }
+        match p["as"].as_str() {
+            Some(HUMAN) => {}
+            Some(caller) => self.check_caller(&self.store(), caller)?,
+            None if READS.contains(&method) => p["as"] = json!(HUMAN),
+            None => return Err(RpcError::invalid_params("as is required")),
+        }
+        if self.store().host(host).map_err(store_err)?.is_none() {
+            return Err(RpcError::app(
+                "unknown_host",
+                format!("{host} is not a paired host (comos hosts)"),
+            ));
+        }
+        let req = json!({ "op": "control", "method": method, "params": p });
+        // A watch blocks over there for up to MAX_WAIT_S.
+        let timeout = Duration::from_secs(MAX_WAIT_S + 15);
+        let mut v = self.ask_host(host, &req, timeout).await?;
+        let mut answer = v["result"].take();
+        qualify(method, &mut answer, host);
+        Ok(answer)
+    }
+
+    /// Send `host` one request now and return its answer; a refusal becomes an error.
+    async fn ask_host(&self, host: &str, req: &Value, timeout: Duration) -> RpcResult {
+        let conn = self
+            .mesh
+            .connection(host)
+            .ok_or_else(|| RpcError::app("host_unreachable", format!("{host} is not connected")))?;
+        let v = tokio::time::timeout(timeout, comos_mesh::request(&conn, req))
+            .await
+            .map_err(|_| RpcError::app("host_unreachable", format!("{host} did not answer")))?
+            .map_err(|e| RpcError::app("host_unreachable", e.to_string()))?;
+        if v["ok"] != json!(true) {
+            return Err(RpcError::app(
+                v["reason"].as_str().unwrap_or("refused"),
+                v["message"].as_str().unwrap_or("").to_owned(),
+            ));
+        }
+        Ok(v)
     }
 
     /// An envelope from a paired host, for this machine.
@@ -394,7 +612,13 @@ impl Daemon {
         }
         let host = self
             .store()
-            .pair_host(&p.label, &fp, p.addr.as_deref(), OffsetDateTime::now_utc())
+            .pair_host(
+                &p.label,
+                &fp,
+                p.addr.as_deref(),
+                p.control,
+                OffsetDateTime::now_utc(),
+            )
             .map_err(|e| RpcError::app("pair_failed", e.to_string()))?;
         {
             let mut t = self.mesh.trust.write().unwrap_or_else(|p| p.into_inner());
@@ -405,7 +629,15 @@ impl Daemon {
         if host.addr.is_some() {
             self.start_dialing(p.label.clone());
         }
-        eprintln!("comosd: paired host {}", p.label);
+        eprintln!(
+            "comosd: paired host {}{}",
+            p.label,
+            if p.control {
+                " (may control workers)"
+            } else {
+                ""
+            }
+        );
         to_value(host)
     }
 
@@ -432,6 +664,7 @@ impl Daemon {
                 let queued = self.store().outbox(&h.label).map(|q| q.len()).unwrap_or(0);
                 json!({
                     "label": h.label, "fingerprint": h.fingerprint, "addr": h.addr,
+                    "control": h.control,
                     "paired_at": h.paired_at.unix_timestamp(), "connected": connected, "queued": queued,
                 })
             })
@@ -455,21 +688,8 @@ impl Daemon {
         kind: Option<AgentKind>,
         project: Option<&str>,
     ) -> RpcResult {
-        let conn = self
-            .mesh
-            .connection(host)
-            .ok_or_else(|| RpcError::app("host_unreachable", format!("{host} is not connected")))?;
         let req = json!({ "op": "peers", "kind": kind, "project": project });
-        let v = tokio::time::timeout(Duration::from_secs(15), comos_mesh::request(&conn, &req))
-            .await
-            .map_err(|_| RpcError::app("host_unreachable", format!("{host} did not answer")))?
-            .map_err(|e| RpcError::app("host_unreachable", e.to_string()))?;
-        if v["ok"] != json!(true) {
-            return Err(RpcError::app(
-                v["reason"].as_str().unwrap_or("refused"),
-                v["message"].as_str().unwrap_or("").to_owned(),
-            ));
-        }
+        let v = self.ask_host(host, &req, Duration::from_secs(15)).await?;
         let mut peers = v["peers"].as_array().cloned().unwrap_or_default();
         for p in &mut peers {
             if let Some(name) = p["name"].as_str() {

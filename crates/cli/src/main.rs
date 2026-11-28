@@ -63,6 +63,10 @@ enum Cmd {
         /// Where to dial it (ip:port). Leave out for a host that dials in, such as one behind NAT.
         #[arg(long)]
         addr: Option<String>,
+        /// Let this host control the workers on this machine. Pairing again without it
+        /// takes that away.
+        #[arg(long)]
+        control: bool,
     },
     /// Forget a paired host and drop what is queued for it.
     Unpair { label: String },
@@ -77,16 +81,19 @@ enum Cmd {
     Spawn {
         #[arg(long)]
         kind: AgentKind,
-        /// Working directory; defaults to the current one.
+        /// Working directory; defaults to the current one. Required with --host.
         #[arg(long)]
         cwd: Option<String>,
+        /// Start it on this paired host, which must have paired this machine with --control.
+        #[arg(long)]
+        host: Option<String>,
         /// deep, standard or fast.
         #[arg(long)]
         tier: Option<String>,
         #[arg(long)]
         model: Option<String>,
     },
-    /// Give a worker a task.
+    /// Give a worker (<worker>@<host> on a paired host) a task.
     Dispatch {
         worker: String,
         prompt: String,
@@ -97,14 +104,26 @@ enum Cmd {
         wall_s: Option<u64>,
     },
     /// Workers and their state.
-    Status,
+    Status {
+        /// On this paired host.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Recent tasks and their results.
     Tasks {
         #[arg(long, default_value_t = 50)]
         limit: u32,
+        /// On this paired host.
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Follow a task's events until it finishes.
-    Watch { task: String },
+    Watch {
+        task: String,
+        /// The paired host the task runs on.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Answer a worker's permission request.
     Approve {
         request_id: String,
@@ -114,9 +133,17 @@ enum Cmd {
         deny: bool,
         #[arg(long)]
         note: Option<String>,
+        /// The paired host of the worker that asked.
+        #[arg(long)]
+        host: Option<String>,
     },
     /// Cancel a task.
-    Cancel { task: String },
+    Cancel {
+        task: String,
+        /// The paired host the task runs on.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Stop a worker.
     Kill { worker: String },
     /// List the agent kinds ComOS knows.
@@ -225,6 +252,7 @@ async fn run(cmd: Cmd) -> ExitCode {
             label,
             fingerprint,
             addr,
+            control,
         } => {
             if let Err(e) = start_daemon(&paths).await {
                 return fail(e);
@@ -233,7 +261,7 @@ async fn run(cmd: Cmd) -> ExitCode {
                 Client::new(paths)
                     .call(
                         "pair",
-                        json!({ "label": label, "fingerprint": fingerprint, "addr": addr }),
+                        json!({ "label": label, "fingerprint": fingerprint, "addr": addr, "control": control }),
                     )
                     .await,
             )
@@ -250,16 +278,18 @@ async fn run(cmd: Cmd) -> ExitCode {
         Cmd::Spawn {
             kind,
             cwd,
+            host,
             tier,
             model,
         } => {
+            // This machine's current directory means nothing on another host.
             let cwd = cwd.or_else(|| {
                 std::env::current_dir()
                     .ok()
+                    .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p =
-                json!({ "as": "human", "kind": kind, "cwd": cwd, "tier": tier, "model": model });
+            let p = json!({ "as": "human", "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model });
             print(Client::new(paths).call("spawn", p).await)
         }
         Cmd::Dispatch {
@@ -271,29 +301,36 @@ async fn run(cmd: Cmd) -> ExitCode {
             let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "wall_s": wall_s });
             print(Client::new(paths).call("dispatch", p).await)
         }
-        Cmd::Status => print(Client::new(paths).call("status", json!({})).await),
-        Cmd::Tasks { limit } => print(
+        Cmd::Status { host } => print(
             Client::new(paths)
-                .call("tasks", json!({ "limit": limit }))
+                .call("status", json!({ "host": host }))
                 .await,
         ),
-        Cmd::Watch { task } => watch(Client::new(paths), task).await,
+        Cmd::Tasks { limit, host } => print(
+            Client::new(paths)
+                .call("tasks", json!({ "limit": limit, "host": host }))
+                .await,
+        ),
+        Cmd::Watch { task, host } => watch(Client::new(paths), task, host).await,
         Cmd::Approve {
             request_id,
             allow,
             deny,
             note,
+            host,
         } => {
             if allow == deny {
                 return fail("pass exactly one of --allow or --deny");
             }
-            let p =
-                json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note });
+            let p = json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note, "host": host });
             print(Client::new(paths).call("approve", p).await)
         }
-        Cmd::Cancel { task } => print(
+        Cmd::Cancel { task, host } => print(
             Client::new(paths)
-                .call("cancel", json!({ "as": "human", "task": task }))
+                .call(
+                    "cancel",
+                    json!({ "as": "human", "task": task, "host": host }),
+                )
                 .await,
         ),
         Cmd::Kill { worker } => print(
@@ -306,13 +343,13 @@ async fn run(cmd: Cmd) -> ExitCode {
 }
 
 /// Print each event of a task as one line until the task finishes.
-async fn watch(client: Client, task: String) -> ExitCode {
+async fn watch(client: Client, task: String, host: Option<String>) -> ExitCode {
     let mut since = 0i64;
     loop {
         let r = match client
             .call(
                 "watch",
-                json!({ "task": task, "since": since, "timeout_s": 50 }),
+                json!({ "task": task, "since": since, "timeout_s": 50, "host": host }),
             )
             .await
         {
