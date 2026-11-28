@@ -410,6 +410,14 @@ fn is_allowed_system_path(raw: &str, home: Option<&Path>) -> bool {
         home_base.join(".cargo"),
         home_base.join(".rustup"),
     ];
+    // The standard streams and the null device are where output goes, not files a command
+    // reaches into.
+    if matches!(
+        norm.to_str(),
+        Some("/dev/null" | "/dev/stdin" | "/dev/stdout" | "/dev/stderr")
+    ) {
+        return true;
+    }
     allowed.iter().any(|prefix| norm.starts_with(prefix))
 }
 
@@ -467,6 +475,13 @@ mod tests {
 
     fn assert_ask(d: Decision) {
         assert!(matches!(d, Decision::Ask(_)), "expected Ask, got {d:?}");
+    }
+
+    #[test]
+    fn output_to_the_null_device_is_not_a_path_outside() {
+        assert_allow(eval_bash("cargo tree -p comos 2>/dev/null | head"));
+        assert_allow(eval_bash("ls >/dev/stderr"));
+        assert_ask(eval_bash("cat /dev/disk0"));
     }
 
     /// agy names each call after what it does; these are the shapes from a real run (2026-11-28).
