@@ -829,6 +829,80 @@ mod tests {
         s.delete_worker(&worker.name).expect("delete worker");
         assert!(s.workers().expect("workers").is_empty());
     }
+
+    #[test]
+    fn migrates_worker_table_without_worktree_columns() {
+        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        {
+            let conn = Connection::open(&path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE workers (
+                    name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    supervisor TEXT NOT NULL,
+                    session TEXT,
+                    started_at TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy workers table");
+            conn.execute(
+                "INSERT INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    "claude.project.w1",
+                    "claude",
+                    "project",
+                    "/tmp/project",
+                    "claude-haiku-5-5",
+                    Option::<String>::None,
+                    "human",
+                    Some("sess-old"),
+                    ts(now()).expect("ts"),
+                ],
+            )
+            .expect("insert legacy worker");
+        }
+
+        let store = Store::open(&path).expect("open and migrate");
+        let existing = store.workers().expect("read migrated workers");
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].name, "claude.project.w1");
+        assert_eq!(existing[0].worktree, None);
+        assert_eq!(existing[0].branch, None);
+
+        let wt_worker = Worker {
+            name: "claude.project.w2".into(),
+            kind: AgentKind::Claude,
+            project: "project".into(),
+            cwd: "/tmp/project/.comos/worktrees/claude.project.w2".into(),
+            model: Some("claude-haiku-5-5".into()),
+            effort: None,
+            supervisor: "human".into(),
+            session: None,
+            worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
+            branch: Some("comos/claude.project.w2".into()),
+            started_at: now(),
+        };
+        store.insert_worker(&wt_worker).expect("insert wt worker");
+        drop(store);
+
+        let reopened = Store::open(&path).expect("reopen migrated store");
+        let all = reopened.workers().expect("read all workers");
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[1].worktree.as_deref(),
+            Some("/tmp/project/.comos/worktrees/claude.project.w2")
+        );
+        assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
     use comos_proto::{Address, MessageKind};
 
     fn now() -> OffsetDateTime {

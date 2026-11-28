@@ -108,7 +108,8 @@ comos status
 comos kill codex.myproject.w1
 ```
 
-Worker worktrees go under `<repo>/.comos/worktrees`; add `.comos/` to your repository's `.gitignore`.
+Pass `--worktree` (or `worktree: true` in `comos_spawn`) to start a worker on its own branch.
+Worktrees go under `<repo>/.comos/worktrees`, so add `.comos/` to your repository's `.gitignore`.
 
 ## Across machines
 

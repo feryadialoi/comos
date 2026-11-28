@@ -130,10 +130,18 @@ fn outcome_state(o: Outcome) -> &'static str {
 fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError> {
     let root = std::process::Command::new("git")
         .args(["-C", cwd, "rev-parse", "--show-toplevel"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
         .map_err(|e| RpcError::app("worktree_failed", format!("cannot run git: {e}")))?;
     if !root.status.success() {
-        let message = String::from_utf8_lossy(&root.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&root.stderr).trim().to_owned();
+        let message = if stderr.is_empty() {
+            format!("git rev-parse failed with status {}", root.status)
+        } else {
+            stderr
+        };
         return Err(RpcError::app(
             "worktree_failed",
             format!("cwd {cwd} is not in a git repository: {message}"),
@@ -147,17 +155,34 @@ fn create_worktree(cwd: &str, worker: &str) -> Result<(String, String), RpcError
     let parent = path.parent().ok_or_else(|| {
         RpcError::app("worktree_failed", "worktree path has no parent directory")
     })?;
-    std::fs::create_dir_all(parent)
-        .map_err(|e| RpcError::app("worktree_failed", format!("cannot create worktree parent: {e}")))?;
+    std::fs::create_dir_all(parent).map_err(|e| {
+        RpcError::app(
+            "worktree_failed",
+            format!("cannot create worktree parent: {e}"),
+        )
+    })?;
     let branch = format!("comos/{worker}");
     let output = std::process::Command::new("git")
         .args(["-C", &root, "worktree", "add"])
         .arg(&path)
         .args(["-b", &branch])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
         .output()
-        .map_err(|e| RpcError::app("worktree_failed", format!("cannot run git worktree add: {e}")))?;
+        .map_err(|e| {
+            RpcError::app(
+                "worktree_failed",
+                format!("cannot run git worktree add: {e}"),
+            )
+        })?;
     if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let message = if stderr.is_empty() {
+            format!("git worktree add failed with status {}", output.status)
+        } else {
+            stderr
+        };
         return Err(RpcError::app("worktree_failed", message));
     }
     Ok((path.display().to_string(), branch))
@@ -328,8 +353,6 @@ impl Daemon {
             program: self.cfg.program(row.kind),
             cwd: row.cwd.clone().into(),
             model: row.model.clone(),
-            worktree: row.worktree.clone(),
-            branch: row.branch.clone(),
             effort: row.effort.clone(),
             resume,
             mcp: attach.then(|| Mcp {
@@ -354,6 +377,8 @@ impl Daemon {
             cwd: row.cwd.clone(),
             model: row.model.clone(),
             effort: row.effort.clone(),
+            worktree: row.worktree.clone(),
+            branch: row.branch.clone(),
             supervisor: row.supervisor.clone(),
             state: "starting",
             current_task: None,
