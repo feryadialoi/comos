@@ -123,6 +123,9 @@ pub struct Host {
     /// Where to dial it. `None` for a host that only dials in (behind NAT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    /// Whether this host may control the workers on this machine (DESIGN.md section 9.6).
+    #[serde(default)]
+    pub control: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub paired_at: OffsetDateTime,
 }
@@ -176,7 +179,8 @@ CREATE TABLE IF NOT EXISTS hosts (
     label       TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL UNIQUE,
     addr        TEXT,
-    paired_at   TEXT NOT NULL
+    paired_at   TEXT NOT NULL,
+    control     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS outbox (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,6 +189,23 @@ CREATE TABLE IF NOT EXISTS outbox (
     envelope TEXT NOT NULL
 );
 ";
+
+/// Add the columns a table gained after it first shipped: `CREATE TABLE IF NOT EXISTS` leaves
+/// an older table as it is.
+fn migrate(conn: &Connection) -> Result<()> {
+    let has_control: bool = conn.query_row(
+        "SELECT COUNT(*) FROM pragma_table_info('hosts') WHERE name = 'control'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_control {
+        conn.execute(
+            "ALTER TABLE hosts ADD COLUMN control INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 fn ts(t: OffsetDateTime) -> Result<String> {
     t.format(&Rfc3339)
@@ -239,6 +260,7 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
@@ -529,12 +551,14 @@ impl Store {
             .optional()?)
     }
 
-    /// Pair a host, or update its fingerprint and address. A fingerprint names one host only.
+    /// Pair a host, or update its fingerprint, address and control flag. A fingerprint names one
+    /// host only.
     pub fn pair_host(
         &self,
         label: &str,
         fingerprint: &str,
         addr: Option<&str>,
+        control: bool,
         now: OffsetDateTime,
     ) -> Result<Host> {
         let other: Option<String> = self
@@ -551,9 +575,11 @@ impl Store {
             )));
         }
         self.conn.execute(
-            "INSERT INTO hosts (label, fingerprint, addr, paired_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(label) DO UPDATE SET fingerprint = ?2, addr = ?3, paired_at = ?4",
-            params![label, fingerprint, addr, ts(now)?],
+            "INSERT INTO hosts (label, fingerprint, addr, paired_at, control)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(label) DO UPDATE SET
+                fingerprint = ?2, addr = ?3, paired_at = ?4, control = ?5",
+            params![label, fingerprint, addr, ts(now)?, control],
         )?;
         self.host(label)?
             .ok_or_else(|| StoreError::Invalid(format!("host {label} vanished")))
@@ -574,15 +600,16 @@ impl Store {
     }
 
     pub fn hosts(&self) -> Result<Vec<Host>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT label, fingerprint, addr, paired_at FROM hosts ORDER BY label")?;
+        let mut st = self.conn.prepare(
+            "SELECT label, fingerprint, addr, paired_at, control FROM hosts ORDER BY label",
+        )?;
         let rows = st.query_map([], |r| {
             Ok(Host {
                 label: r.get(0)?,
                 fingerprint: r.get(1)?,
                 addr: r.get(2)?,
                 paired_at: parse_ts(&r.get::<_, String>(3)?)?,
+                control: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -941,15 +968,34 @@ mod tests {
     }
 
     #[test]
+    fn old_hosts_table_gains_the_control_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE hosts (label TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE,
+                addr TEXT, paired_at TEXT NOT NULL);
+             INSERT INTO hosts VALUES ('vps', 'ff', NULL, '2026-11-27T00:00:00Z');",
+        )
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let h = s.host("vps").expect("q").expect("kept");
+        assert!(!h.control, "an old pairing gets no control");
+    }
+
+    #[test]
     fn hosts_pair_unpair_and_outbox_order() {
         let s = Store::open_in_memory().expect("open");
         let now = OffsetDateTime::now_utc();
         let fp = "a".repeat(64);
-        s.pair_host("vps", &fp, Some("1.2.3.4:7443"), now)
+        let h = s
+            .pair_host("vps", &fp, Some("1.2.3.4:7443"), true, now)
             .expect("pair");
-        assert!(s.pair_host("other", &fp, None, now).is_err());
-        let h = s.pair_host("vps", &fp, None, now).expect("re-pair");
-        assert_eq!(h.addr, None);
+        assert!(h.control);
+        assert!(s.pair_host("other", &fp, None, false, now).is_err());
+        let h = s.pair_host("vps", &fp, None, false, now).expect("re-pair");
+        assert_eq!((h.addr, h.control), (None, false));
         let a = Envelope::new(
             "claude.x.1".parse().expect("a"),
             "pi@@vps".parse().expect("a"),

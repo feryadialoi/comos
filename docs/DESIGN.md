@@ -429,10 +429,19 @@ event for a `human` approval or a human-supervised task, with the event as JSON 
 macOS notification, a Discord bridge such as AgentOS). `comos approvals` lists open requests.
 
 **Control across machines, opt-in per host.** A paired host may use the control plane only if
-`comos pair <label> ... --control` (or `comos pair --control <label>` later) marks it. Then
-`comos_spawn` takes `host`, and worker names `<worker>@<host>` work in every control tool; the
-calls travel over the mesh and supervisor mail comes back as ordinary tells. Without the flag
-the host is refused with `control_not_allowed`, as before.
+the machine that hosts the workers marks it: `comos pair <label> <fingerprint> [--addr ...]
+--control` there means "this host may control my workers". Pairing again without `--control`
+takes that away, and `comos hosts` shows the flag. Then `comos_spawn` takes `host` (with a
+`cwd` on that machine, which is required), worker names `<worker>@<host>` work in every control
+tool, and the tools that name a task or a `request_id` take `host`; the CLI has the same
+`--host`. The calls travel over the mesh and supervisor mail comes back as ordinary tells.
+Without the flag the host is refused with `control_not_allowed`.
+
+The receiving daemon names the caller `<endpoint>@<from-host>`, taking the host from the
+certificate the connection proved, never from the params. So a remote supervisor controls only
+its own workers, and cannot answer `human` approvals. `status`, `tasks` and `watch` show a
+remote host only what its own callers supervise. A control call is not queued: if the host is
+not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
 
 ## 10. Loop and cost safety
 
@@ -457,7 +466,10 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
   SHA-256 fingerprint, paired on both machines with `comos pair`. No CA and no hostname checks:
   the fingerprint is the only thing trusted. No listener until a host is paired, and only if
   `[mesh] listen` is set. A paired host can message and wake agents here, with the same limits
-  and wake prompt as a local peer; it cannot use the control plane (spawn, dispatch, approve).
+  and wake prompt as a local peer. It cannot use the control plane (spawn, dispatch, approve)
+  unless this machine paired it with `--control` (section 9.6, off by default and cleared by
+  pairing again without it). Give it only to a host you would give a shell here: it can start
+  agents in any directory and approve their permission requests.
 
 ## 12. Wire protocol
 
@@ -472,16 +484,15 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | Piece | As built |
 |---|---|
 | Identity | `$COMOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `comos hosts` shows its fingerprint |
-| Pairing | `comos pair <label> <fingerprint> [--addr ip:port]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
+| Pairing | `comos pair <label> <fingerprint> [--addr ip:port] [--control]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
 | Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
-| Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `ping` |
+| Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `control {method, params}` -> `{ok, result}` (section 9.6); `ping` |
 | Routing | An address with a host goes to the outbox. The receiver sets `from` to its own label for the sender, drops the host from `to`, then routes it as a local send (live, else wake for an ask). Only direct peers; no relaying |
 | Delivery | At-least-once: an envelope leaves the `outbox` table only when the peer answered for it; a dropped connection keeps it for the next one. The receiver dedupes by id. A refusal (no live endpoint for a tell, hop limit, expired) comes back to the local sender as an `error` message on the thread |
 | Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$COMOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
 | Shutdown | SIGTERM or Ctrl-C closes the mesh connections, so peers see the host go at once rather than at the idle timeout |
 
-Not built yet: relaying through a third host, the control plane across hosts, aliases, file
-attachments across hosts.
+Not built yet: relaying through a third host, aliases, file attachments across hosts.
 
 ## 13. Crates
 

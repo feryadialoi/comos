@@ -70,6 +70,11 @@ A worker is a persistent agent you drive across several tasks.
 5. `comos_steer` to redirect a running task, `comos_cancel` to stop it (the worker stays up),
    `comos_kill` to stop the worker, `comos_status` to see all of them.
 
+On a paired host that allows it, `comos_spawn` takes `host` and a `cwd` on that machine. Name its
+workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_steer`, `comos_approve`,
+`comos_cancel` and `comos_status`. `control_not_allowed` means that machine has not opted in:
+tell your user.
+
 ## Etiquette and limits
 
 - Do not ask an agent to ask you back on the same thread; chains of wakes are capped.

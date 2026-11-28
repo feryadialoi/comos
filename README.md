@@ -124,6 +124,19 @@ comos hosts                                    # vps: connected
 comos peers --host vps
 ```
 
+A paired host can message and wake agents, but not control workers. To allow that, pair it with
+`--control` on the machine that runs the workers (pairing again without it takes it away):
+
+```sh
+# on the VPS: the Mac may control my workers
+comos pair mac <mac fingerprint> --control
+
+# on the Mac (--cwd is a directory on the VPS)
+comos spawn --host vps --kind claude --tier fast --cwd /home/me/work   # -> claude.work.w1@vps
+comos dispatch claude.work.w1@vps "run the tests"
+comos watch <task> --host vps
+```
+
 On a server, run the daemon as a service so it survives reboots, for example a systemd user unit
 running `comos daemon` with your login `PATH`, so it can start the agent CLIs.
 

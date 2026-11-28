@@ -42,7 +42,7 @@ pub(super) struct WorkerInfo {
 }
 
 /// The caller acting through the CLI, outside any agent session.
-const HUMAN: &str = "human";
+pub(super) const HUMAN: &str = "human";
 
 #[derive(Deserialize)]
 pub(super) struct SpawnParams {
@@ -137,9 +137,11 @@ impl Daemon {
         self.notify.notify_waiters();
     }
 
-    /// The live endpoint making the call, or `None` for the human at the CLI.
+    /// The live local endpoint making the call, or `None` for the human at the CLI and for a
+    /// caller on a paired host (`<endpoint>@<host>`, which `on_control` sets), as neither has
+    /// an endpoint here.
     fn actor(&self, caller: &str) -> Result<Option<comos_store::Endpoint>, RpcError> {
-        if caller == HUMAN {
+        if caller == HUMAN || caller.contains('@') {
             return Ok(None);
         }
         let store = self.store();
@@ -389,6 +391,32 @@ impl Daemon {
                 );
             }
         }
+    }
+
+    /// Put `env` in the inbox of `supervisor`: stored here, or for `<endpoint>@<host>` sent
+    /// over the mesh like any other tell. phase6/mail calls this for the `tell` a worker sends
+    /// its supervisor on thread = task id. A human supervisor, local or remote, gets no mail.
+    #[allow(dead_code)] // until phase6/mail calls it
+    pub(super) fn mail_supervisor(self: &Arc<Self>, supervisor: &str, mut env: Envelope) {
+        let (name, host) = match supervisor.split_once('@') {
+            Some((name, host)) => (name, Some(host)),
+            None => (supervisor, None),
+        };
+        if name == HUMAN {
+            return;
+        }
+        env.to = Address::Endpoint {
+            name: name.to_owned(),
+            host: host.map(str::to_owned),
+        };
+        let sent = match host {
+            Some(h) => self.forward(h, &env),
+            None => self.store().insert(&env, name).map(drop).map_err(store_err),
+        };
+        if let Err(e) = sent {
+            eprintln!("comosd: could not mail {supervisor}: {}", e.message);
+        }
+        self.notify.notify_waiters();
     }
 
     /// Start the next queued task if the worker is ready and idle.

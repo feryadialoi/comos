@@ -308,15 +308,7 @@ impl Daemon {
             }
             "log" => self.log(params(req.params)?),
             "nudge" => self.nudge(params(req.params)?).await,
-            "spawn" => self.spawn_worker(params(req.params)?),
-            "dispatch" => self.dispatch_task(params(req.params)?),
-            "status" => self.status(params(req.params)?),
-            "tasks" => self.tasks(params(req.params)?),
-            "watch" => self.watch(params(req.params)?).await,
-            "steer" => self.steer(params(req.params)?),
-            "approve" => self.approve(params(req.params)?),
-            "cancel" => self.cancel(params(req.params)?),
-            "kill" => self.kill_worker(params(req.params)?),
+            method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             other => Err(RpcError::method_not_found(other)),
         }
     }
