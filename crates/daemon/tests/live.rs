@@ -31,7 +31,7 @@ async fn start_with(config: &str) -> Env {
     std::fs::write(paths.config(), config).expect("config");
     let p = paths.clone();
     let daemon = tokio::spawn(async move {
-        comos_daemon::serve(p).await.expect("serve");
+        comos_daemon::serve(p, None).await.expect("serve");
     });
     let client = Client::new(paths.clone());
     for _ in 0..100 {
@@ -244,7 +244,7 @@ async fn reply_only_by_the_addressee_and_within_hop_limit() {
 #[tokio::test]
 async fn second_daemon_refuses_the_same_home() {
     let env = start().await;
-    let err = comos_daemon::serve(env.paths.clone())
+    let err = comos_daemon::serve(env.paths.clone(), None)
         .await
         .expect_err("must refuse");
     assert!(err.to_string().contains("already holds"), "{err}");

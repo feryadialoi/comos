@@ -23,7 +23,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Run comosd in the foreground. `comos mcp` starts it on demand.
-    Daemon,
+    Daemon {
+        /// Exit cleanly after this many seconds with no connections, live workers, or running
+        /// wakes (0 disables). Omit when running by hand or under a service manager.
+        #[arg(long, value_name = "SECONDS")]
+        idle_exit: Option<u64>,
+    },
     /// Stdio MCP server for one agent session. Register it in each agent's MCP config.
     Mcp {
         /// Which agent runs this server.
@@ -217,10 +222,13 @@ async fn run(cmd: Cmd) -> ExitCode {
         Err(e) => return fail(e),
     };
     match cmd {
-        Cmd::Daemon => match comos_daemon::serve(paths).await {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => fail(e),
-        },
+        Cmd::Daemon { idle_exit } => {
+            let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
+            match comos_daemon::serve(paths, idle_exit).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => fail(e),
+            }
+        }
         Cmd::Mcp { kind, project } => {
             let cwd = std::env::current_dir().ok();
             let project = project

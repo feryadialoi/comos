@@ -1,6 +1,9 @@
-//! `$COMOS_HOME/config.toml`. Every field is optional; DESIGN.md sections 9.5 and 10.
+//! `$COMOS_HOME/config.toml`. Every field is optional; DESIGN.md sections 9.5, 9.8 and 10.
 //!
 //! ```toml
+//! [daemon]              # DESIGN.md section 9.8
+//! idle_exit_s = 600     # stop an auto-started daemon after this many idle seconds (0 disables)
+//!
 //! [wake]
 //! enabled = true        # wake an idle agent for an `ask` (never for a `tell`)
 //! attach_mcp = true     # give woken claude/codex/opencode turns the comos tools
@@ -146,9 +149,25 @@ pub(crate) fn default_hold_rules_with_home(home: Option<&str>) -> Vec<String> {
     ]
 }
 
+/// Daemon settings (DESIGN.md section 9.8).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// Seconds an auto-started daemon stays up with no connections, live workers, or running
+    /// wakes. 0 disables idle exit.
+    pub idle_exit_s: u64,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        DaemonConfig { idle_exit_s: 600 }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub daemon: DaemonConfig,
     pub mesh: MeshConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,
@@ -297,5 +316,15 @@ mod tests {
             toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
         assert_eq!(custom.policy.hold, vec!["custom-rule"]);
         assert!(toml::from_str::<Config>("[policy]\nunknown = []\n").is_err());
+    }
+
+    #[test]
+    fn daemon_config_defaults_and_override() {
+        assert_eq!(Config::default().daemon.idle_exit_s, 600);
+        let custom: Config = toml::from_str("[daemon]\nidle_exit_s = 15\n").expect("parse");
+        assert_eq!(custom.daemon.idle_exit_s, 15);
+        let disabled: Config = toml::from_str("[daemon]\nidle_exit_s = 0\n").expect("parse");
+        assert_eq!(disabled.daemon.idle_exit_s, 0);
+        assert!(toml::from_str::<Config>("[daemon]\nunknown = 1\n").is_err());
     }
 }

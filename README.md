@@ -48,7 +48,9 @@ picks agents. Restart running agent sessions afterwards. Codex asks you once to 
 hooks.
 
 The first `comos mcp` an agent starts also starts the daemon (state in `~/.comos`, or
-`COMOS_HOME`).
+`COMOS_HOME`). An auto-started daemon exits after 600 s with no connections, live workers or
+running wakes (`[daemon] idle_exit_s` in `config.toml`, 0 disables); a daemon started directly
+with `comos daemon` stays up until stopped.
 
 ## Use
 
