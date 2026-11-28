@@ -1,9 +1,11 @@
 //! Idle exit for auto-started daemons (DESIGN.md section 9.8).
 //! Real `comos daemon` processes, real unix sockets, real shell scripts, no mocks.
 
+mod common;
+
 use std::fs::File;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,22 +19,6 @@ impl Drop for ChildGuard {
         if let Ok(None) = self.0.try_wait() {
             let _ = self.0.kill();
             let _ = self.0.wait();
-        }
-    }
-}
-
-/// Stops a background daemon started in `home` if it still holds `comosd.lock`.
-struct HomeDaemonGuard(PathBuf);
-
-impl Drop for HomeDaemonGuard {
-    fn drop(&mut self) {
-        if daemon_holds_lock(&self.0)
-            && let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock"))
-        {
-            let pid = pid.trim();
-            if !pid.is_empty() {
-                let _ = Command::new("kill").arg(pid).status();
-            }
         }
     }
 }
@@ -173,7 +159,7 @@ async fn auto_started_daemon_uses_config_idle_exit_s() {
     )
     .expect("config");
 
-    let _guard = HomeDaemonGuard(home.clone());
+    let _guard = common::DaemonGuard::new(&home);
     let paths = Paths::new(&home);
     let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
     comos_daemon::ensure_running(&paths, exe)

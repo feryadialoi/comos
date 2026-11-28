@@ -5,7 +5,7 @@ mod common;
 
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -14,16 +14,6 @@ use comos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 use time::format_description::well_known::Rfc3339;
 use time::{OffsetDateTime, UtcOffset};
-
-struct DaemonGuard(PathBuf);
-
-impl Drop for DaemonGuard {
-    fn drop(&mut self) {
-        if let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock")) {
-            let _ = Command::new("kill").arg(pid.trim()).status();
-        }
-    }
-}
 
 struct ChildGuard(Child);
 
@@ -112,7 +102,7 @@ fn events_shows_and_follows_what_workers_do() {
     let cwd = dir.path().join("proj");
     std::fs::create_dir_all(&home).expect("create home");
     std::fs::create_dir_all(&cwd).expect("create cwd");
-    let _guard = DaemonGuard(home.clone());
+    let _guard = common::DaemonGuard::new(&home);
 
     let script = dir.path().join("worker.sh");
     let body = SCRIPT.replace("@CWD@", cwd.to_str().expect("utf8"));
