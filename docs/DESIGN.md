@@ -1,4 +1,4 @@
-# ComOS design (draft v0)
+# ComOS design
 
 Status: draft, 2026-11-28. Phases 0 to 6 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, live nudges through each agent's hooks, and event-driven supervision (supervisor mail, worktrees, done checks, usage, restart survival, handover, an approval policy).
 
@@ -11,14 +11,14 @@ permissions.
 An orchestration and control mesh for coding agents. Any agent can act as supervisor of any
 other: spawn it, hand it a task, watch its progress, steer it mid-turn, answer its permission
 prompts, and stop it. Plain messaging (send, ask, reply) is the base layer under that.
-One machine first, across machines later.
+On one machine, and across paired machines (section 12.1).
 
 Two planes:
 
 | Plane | Verbs | Section |
 |---|---|---|
 | Message | `send`, `ask`, `reply`, `inbox`, `wait` | 5 to 8 |
-| Control | `spawn`, `dispatch`, `status`, `watch`, `steer`, `approve`, `cancel`, `kill` | 9 |
+| Control | `spawn`, `dispatch`, `status`, `watch`, `steer`, `approve`, `cancel`, `handover`, `kill` | 9 |
 
 Agents in scope, every pair in both directions:
 
@@ -62,11 +62,13 @@ Both talk to one local daemon, `comosd`, which owns the mailboxes.
 
 | Component | What it is | Owns |
 |---|---|---|
-| `comosd` | Per-machine daemon, tokio, `~/.comos/comosd.sock` (mode 0600) | Endpoint registry, mailboxes, threads, delivery state, wake queue |
-| `comos mcp` | Stdio MCP server, one process per agent session, stateless | Registering the session as an endpoint, exposing tools |
-| adapters | Rust trait `Adapter` with one impl per agent kind | Building the headless command, parsing its stream output into a reply |
-| `comos` CLI | Same binary: `comos daemon`, `comos peers`, `comos send`, `comos log` | Human inspection and manual sends |
-| store | SQLite (WAL) under `~/.comos/comos.db` | Durable mailbox so a daemon restart loses nothing |
+| `comosd` | Per-machine daemon, tokio, `~/.comos/comosd.sock` (mode 0600) | Endpoint registry, mailboxes, threads, delivery, wake queue, workers, approval policy, event log, mesh |
+| `comos mcp` | Stdio MCP server, one process per agent session | Registering the session as an endpoint (again by itself after a daemon restart), exposing tools |
+| adapters | Rust trait `Adapter` with one impl per agent kind | Building the headless command for a wake, parsing its output into a reply |
+| workers | One driver per CLI's control protocol (section 9.1) | Persistent workers as one `Command` in / `Event` out model |
+| `comos` CLI | Same binary: `comos daemon`, `peers`, `log`, `spawn`, `dispatch`, `events`, `approve`, `pair` and the rest (`comos --help`) | Human inspection and supervision |
+| hooks and integrations | `comos hook`, the Pi extension, the OpenCode plugin, the comos skill | Live nudges (section 8), teaching agents to use ComOS |
+| store | SQLite (WAL) under `~/.comos/comos.db` | Mailboxes, workers, tasks and events, so a daemon restart loses nothing |
 
 One binary, `comos`, with subcommands. `comosd` is `comos daemon`.
 
@@ -75,7 +77,7 @@ One binary, `comos`, with subcommands. `comosd` is `comos daemon`.
 An **endpoint** is one agent session. It registers as:
 
 ```
-<name>   = claude.comos.1          # kind.project.n, auto-assigned, renamable
+<name>   = claude.comos.1          # kind.project.n, auto-assigned
 kind     = claude
 session  = 01a21b27-...            # the agent's own session id, used for resume
 project  = /Users/feryadi/Project/comos
@@ -90,7 +92,7 @@ Address forms a sender can use:
 | `claude.comos.1` | that exact session |
 | `codex@comos` | a live codex session in project comos, else wake a new one there |
 | `pi` | any live pi session, else wake a new one in the sender's project |
-| `reviewer` | an alias the user set with `comos alias reviewer codex@comos` |
+| `reviewer` | an alias (planned, not built: `comos alias reviewer codex@comos`) |
 | `opencode.x.2@vps` | that session on the paired host `vps` |
 | `codex@comos@vps` | a live codex in project comos on `vps`, else wake one there |
 | `pi@@vps` | any live pi on `vps`, else wake one in that host's mesh workdir |
@@ -121,7 +123,8 @@ One shape for every message, local or remote. Defined in `crates/proto`.
 - `tell`: no reply expected.
 - `ask`: sender wants a `reply` on the same thread.
 - `error`: the daemon or adapter could not deliver or the woken turn failed.
-- Attachments are file paths plus sha256, never inline bytes. Cross-host transfer of files is not built.
+- Attachments are file paths plus sha256, never inline bytes. The envelope carries them, but no
+  tool sets them yet, and cross-host transfer of files is not built.
 
 ## 6. Delivery
 
@@ -191,14 +194,16 @@ be called again. This keeps every tool call under MCP client timeouts (Claude Co
 
 ## 7. MCP tools exposed by `comos mcp`
 
+Message plane (the control tools are in section 9.4):
+
 | Tool | Args | Returns |
 |---|---|---|
-| `comos_whoami` | | own endpoint name |
-| `comos_peers` | `kind?`, `project?` | live and wakeable endpoints |
-| `comos_send` | `to`, `text`, `attachments?` | message id (`tell`) |
-| `comos_ask` | `to`, `text`, `attachments?` | thread id |
-| `comos_wait` | `thread`, `timeout_s` (max 50) | replies so far, or `pending` |
-| `comos_inbox` | `unread_only?` | messages addressed to this endpoint |
+| `comos_whoami` | | own endpoint name, kind and project |
+| `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
+| `comos_send` | `to`, `text`, `tier?`, `model?` | message id (`tell`) |
+| `comos_ask` | `to`, `text`, `tier?`, `model?` | thread id |
+| `comos_wait` | `thread?`, `timeout_s` (max 50) | unread messages (on that thread), or `pending` |
+| `comos_inbox` | | unread messages, marked read |
 | `comos_reply` | `message_id`, `text` | message id |
 
 ## 8. Live nudges
@@ -282,11 +287,13 @@ Findings from the real runs:
   them with `--permission-prompt-tool stdio`.
 - agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
   worker has the comos tools without any user config. pi still needs `pi mcp add` (phase 2).
-- Workers live in the daemon. When comosd restarts, unfinished tasks are marked failed.
+- Workers are stored and resumed with their sessions after a daemon restart (section 9.6).
 
-Not built yet from this section: `worktree` per task, `budget.turns`, `done_when`, the
-`worker_default` approvals mode, and the rule that a supervisor cannot grant more than its own
-permission mode allows (comosd does not know the supervisor's mode). `wall_s` is built.
+Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
+check (`check`) in place of `done_when`, an approval policy, and handover. Dropped: the
+`turns` budget (`wall_s` bounds a task). Not built: the `worker_default` approvals mode, and the
+rule that a supervisor cannot grant more than its own permission mode allows (comosd does not
+know the supervisor's mode).
 
 ### 9.2 Worker lifecycle
 
@@ -294,60 +301,73 @@ permission mode allows (comosd does not know the supervisor's mode). `wall_s` is
             spawn                 dispatch(task)
   (none) ─────────► idle ─────────────────────► busy ──┐
                      ▲                            │  ▲  │ steer(text): extra input mid-turn
-                     │        turn ends           │  └──┘
-                     └────────────────────────────┤
-                                                  │ needs permission
-                                                  ▼
-                                           awaiting_approval ──approve/deny──► busy
-  cancel: busy → idle (turn aborted, session kept)
-  kill:   any  → gone (process ended, session file kept for resume)
+                     │   turn ends, check passes  │  └──┘
+                     ├──────── or fails ──────────┤
+                     │                            │ turn ends done, task has a check
+                     │                            ▼
+                     └──────────────────────── checking
+                                                  ▲
+                         busy ── needs permission ┴─► awaiting_approval ──approve/deny──► busy
+                                                      (or answered by the policy at once)
+  cancel: busy → idle (turn aborted, session kept); ignored for 30 s → the worker is killed
+  kill:   any  → gone (process group ended; worktree and session kept)
+  exit:   any  → exited (stays down after a daemon restart)
+  daemon restart: idle and busy workers come back with their sessions; a running task fails,
+                  queued tasks run again
 ```
 
-Every transition is an event on the worker's event stream, stored in SQLite, so a supervisor
-that reconnects can replay what it missed.
+Every transition is an event in the store, so a supervisor that reconnects can replay what it
+missed (`comos_watch`, `comos events`).
 
 ### 9.3 Task
 
-A dispatch is a task, not a bare message:
+A dispatch is a task, not a bare message. As stored:
 
 ```json
 {
-  "task": "0193...",
-  "worker": "codex.comos.2",
+  "id": "0193...",
+  "worker": "codex.comos.w2",
   "supervisor": "claude.comos.1",
   "prompt": "Add rusqlite store crate per docs/DESIGN.md section 13",
-  "cwd": "/Users/feryadi/Project/comos",
-  "worktree": "auto",          // auto | none | <path>: git worktree per task so workers never share a dirty tree
-  "approvals": "supervisor",   // supervisor | human | worker_default
-  "budget": { "wall_s": 900, "turns": 20 },
-  "done_when": "cargo test -p comos-store passes"
+  "approvals": "supervisor",          // supervisor | human
+  "policy": "worktree",               // or null: every request goes to the approver
+  "check": "cargo test -p comos-store",
+  "state": "done",                    // queued, running, awaiting_approval, checking, done, cancelled, failed
+  "result": "final text, or the check's output when it failed",
+  "usage": { "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost_usd": null },
+  "handoff": null,                    // the note a cancel with wrap-up left
+  "handed_from": null                 // the task this one took over
 }
 ```
 
-`approvals` decides who answers a worker's permission prompt:
+`wall_s` on the dispatch bounds the task. The worker's directory (a worktree when spawned with
+`worktree: true`) belongs to the worker, not the task (section 9.6).
 
-- `supervisor`: the prompt arrives in the supervisor's inbox as a `control.approval` message;
-  it answers with `comos_approve`. Default.
-- `human`: the prompt goes to the human (terminal notification, later Discord via AgentOS).
-- `worker_default`: the worker's own permission mode decides, ComOS stays out of it.
+`approvals` decides who answers a worker's permission request the policy does not answer:
 
-A supervisor can never grant more than its own permission mode allows; a Claude session in
-`acceptEdits` cannot approve a worker's `rm -rf`.
+- `supervisor`: the request arrives in the supervisor's inbox as a `tell` on thread = task id,
+  with the tool, the detail, why the policy held it, and a `request_id` for `comos_approve`.
+  Default.
+- `human`: only `comos approve` on the CLI can answer; the `[notify]` command tells the human.
 
 ### 9.4 Control tools in `comos mcp`
 
+Each also takes `host` to act on a paired host that allows it (section 9.6).
+
 | Tool | Args | Returns |
 |---|---|---|
-| `comos_spawn` | `kind`, `cwd`, `name?`, `model?` | worker name |
-| `comos_dispatch` | `worker`, `prompt`, task fields | task id |
-| `comos_status` | `worker?` | state, current task, last event, tokens and time used |
-| `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, text, approvals) |
-| `comos_steer` | `task`, `text` | ok, or `unsupported` for kinds without mid-turn input |
+| `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?` | the worker |
+| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?`, `approvals?`, `wall_s?` | task id; mail on thread = task id when it ends or needs approval |
+| `comos_status` | `worker?` | state, current task, queue, model, worktree and branch, summed usage |
+| `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, approvals, check, turn end) |
+| `comos_steer` | `task`, `text` | ok; in place for codex and pi, by interrupt for the rest |
 | `comos_approve` | `request_id`, `allow`, `note?` | ok |
-| `comos_cancel` | `task` | ok |
+| `comos_cancel` | `task`, `wrap_up?` | ok |
+| `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
 | `comos_kill` | `worker` | ok |
 
-`comos status` and `comos watch` exist on the CLI too, so the human sees the same view.
+On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
+`approve`, `cancel`, `handover`, `kill`, acting as `human`.
 
 ### 9.5 Model selection
 
@@ -519,8 +539,11 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 
 ## 12. Wire protocol
 
-- `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket.
-  Methods: `register`, `heartbeat`, `send`, `inbox`, `wait`, `ack`, `peers`.
+- `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket. Each call
+  names its caller in `as`. Methods: `ping`, `register` (its connection stays open while the
+  endpoint is live), `peers`, `send`, `reply`, `wait`, `inbox`, `log`, `nudge`, `hosts`, `pair`,
+  `unpair`, `approvals`, `events`, and the control methods `spawn`, `dispatch`, `status`, `tasks`,
+  `watch`, `steer`, `approve`, `cancel`, `handover`, `kill`.
 - `comosd` to `comosd`: the same envelopes, one QUIC stream per request, JSON response back.
   See 12.1.
 - A2A (Google Agent2Agent) gateway is optional later, mapping `ask` to an A2A task. Not v0.
@@ -544,21 +567,25 @@ Not built yet: relaying through a third host, aliases, file attachments across h
 
 ```
 crates/
-  proto/     envelope, address, kinds, limits. No IO.
-  store/     SQLite mailbox
-  daemon/    comosd: socket server, router, wake queue
-  adapters/  Adapter trait + claude, codex, agy, opencode, pi
+  proto/     envelope, address, kinds, tiers, limits. No IO.
+  store/     SQLite: endpoints, mailboxes, hosts and outbox, workers, tasks, events
+  daemon/    comosd: socket server, router, wake queue, workers, policy, nudges, mesh, config
+  adapters/  Adapter trait + claude, codex, agy, opencode, pi (headless wakes)
   workers/   persistent workers over each CLI's control protocol
   mesh/      comosd to comosd over QUIC, pinned certificates
   mcp/       stdio MCP server
-  cli/       the comos binary, wires everything (`comos hook` for live nudges)
+  cli/       the comos binary (`comos hook` for live nudges, `comos events` for the feed)
 integrations/
   pi/        pi extension for live nudges
   opencode/  opencode plugin for live nudges
+  skill/     the comos skill, installed for every agent
+install.sh   installer and agent setup
 ```
 
-Dependencies planned: tokio, serde, serde_json, uuid (v7), time, rusqlite (bundled), rmcp,
-clap, tracing, thiserror. quinn, rustls (ring) and rcgen for the mesh.
+Main dependencies: tokio, serde, serde_json, uuid (v7), time, rusqlite (bundled), clap,
+thiserror, regex; quinn, rustls (ring) and rcgen for the mesh; rustix for process groups;
+terminal_size and unicode-width for `comos events`. The MCP server speaks the protocol directly,
+with no MCP library.
 
 ## 14. Phases and what done means
 
@@ -582,6 +609,6 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 2 | Woken session | resume when an endpoint name is given, fresh when only a kind is given |
 | 3 | Codex | Codex CLI on this Mac (Homebrew cask, upgraded 0.125.0 to 0.172.0 on 2026-11-27, logged in) |
 | 4 | Mesh transport | QUIC (`quinn`) with self-signed certs pinned by key fingerprint, paired with `comos pair` |
-| 5 | Repo | public `feryadialoi/comos`, like chartos and planos (not created yet) |
+| 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
 | 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |

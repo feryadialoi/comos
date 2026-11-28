@@ -25,6 +25,21 @@ const KINDS: [&str; 8] = [
 /// The longest badge, `check failed`.
 const BADGE_WIDTH: usize = 12;
 
+/// Worker names up to this long keep the detail column aligned, such as `claude.myproject.w1`.
+const WORKER_WIDTH: usize = 20;
+
+/// Each agent kind's mark and color (256-color palette), so a busy feed reads at a glance.
+fn agent(worker: &str) -> (&'static str, Color) {
+    match worker.split('.').next().unwrap_or("") {
+        "claude" => ("✻", Color::Kind(209)),
+        "codex" => ("◆", Color::Kind(114)),
+        "agy" => ("▲", Color::Kind(75)),
+        "opencode" => ("◇", Color::Kind(141)),
+        "pi" => ("π", Color::Kind(220)),
+        _ => ("•", Color::Plain),
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Color {
     Plain,
@@ -32,16 +47,19 @@ enum Color {
     Amber,
     Red,
     Dim,
+    /// A 256-color palette entry.
+    Kind(u8),
 }
 
 impl Color {
     fn paint(self, text: &str, on: bool) -> String {
         let code = match self {
             Color::Plain => return text.to_owned(),
-            Color::Green => "32",
-            Color::Amber => "33",
-            Color::Red => "31",
-            Color::Dim => "2",
+            Color::Green => "32".to_owned(),
+            Color::Amber => "33".to_owned(),
+            Color::Red => "31".to_owned(),
+            Color::Dim => "2".to_owned(),
+            Color::Kind(n) => format!("38;5;{n}"),
         };
         if on && !text.is_empty() {
             format!("\x1b[{code}m{text}\x1b[0m")
@@ -77,6 +95,10 @@ impl Style {
 /// Print the recent events, and with `follow` every new one until interrupted.
 pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool) -> ExitCode {
     let mut since: Option<i64> = None;
+    let style = Style::detect();
+    if follow && !raw && style.color {
+        println!("{}", header(&style));
+    }
     loop {
         let timeout_s = if since.is_some() { 50 } else { 0 };
         let params =
@@ -108,6 +130,41 @@ pub async fn run(client: Client, follow: bool, worker: Option<String>, raw: bool
     }
 }
 
+/// The card a terminal sees above a followed feed: what is shown, and each kind's mark.
+fn header(style: &Style) -> String {
+    let title = " ComOS events · following ";
+    let marks: Vec<String> = ["claude", "codex", "agy", "opencode", "pi"]
+        .iter()
+        .map(|kind| {
+            let (mark, color) = agent(kind);
+            format!("{} {kind}", color.paint(mark, true))
+        })
+        .collect();
+    let legend = marks.join("   ");
+    // Each mark is one column wide, so the legend is as wide as its plain text.
+    let legend_width = "✻ claude   ◆ codex   ▲ agy   ◇ opencode   π pi".chars().count();
+    let width = style.width.unwrap_or(80).min(80);
+    let dim = |t: &str| Color::Dim.paint(t, true);
+    if width < legend_width + 4 {
+        return dim(title.trim());
+    }
+    let inner = width - 2;
+    let top = format!(
+        "{}{}{}",
+        dim("╭─"),
+        title,
+        dim(&format!("{}╮", "─".repeat(inner - title.chars().count() - 1)))
+    );
+    let mid = format!(
+        "{} {legend}{} {}",
+        dim("│"),
+        " ".repeat(inner - legend_width - 2),
+        dim("│")
+    );
+    let bottom = dim(&format!("╰{}╯", "─".repeat(inner)));
+    format!("{top}\n{mid}\n{bottom}")
+}
+
 /// When the event happened, as local `HH:MM:SS`; marked `Z` if the offset cannot be read.
 fn local_time(event: &Value) -> String {
     let Some(at) = event["at"]
@@ -132,13 +189,15 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
     let kind = event["kind"].as_str().unwrap_or("");
     let (badge, color, detail) = describe(kind, &event["data"]);
     let worker = event["worker"].as_str().unwrap_or("");
+    let (mark, kind_color) = agent(worker);
     let mut left = style.width.unwrap_or(usize::MAX);
     // The cut is made on the plain text, piece by piece, so no color code is ever split.
     let mut line = String::new();
     for (text, color) in [
         (time.to_owned(), Color::Dim),
         (format!("  {badge:<BADGE_WIDTH$}"), color),
-        (format!("  {}", one_line(worker)), Color::Plain),
+        (format!("  {mark} "), kind_color),
+        (format!("{:<WORKER_WIDTH$}", one_line(worker)), Color::Plain),
         (format!("  {}", one_line(&detail)), Color::Plain),
     ] {
         let (text, used, whole) = fit(&text, left);
@@ -298,7 +357,36 @@ mod tests {
     }
 
     #[test]
-    fn color_marks_time_and_badge_only() {
+    fn header_card_lines_line_up_at_any_width() {
+        let plain = |t: &str| {
+            let mut out = String::new();
+            let mut esc = false;
+            for c in t.chars() {
+                match (esc, c) {
+                    (false, '\x1b') => esc = true,
+                    (true, 'm') => esc = false,
+                    (false, c) => out.push(c),
+                    _ => {}
+                }
+            }
+            out
+        };
+        for width in [Some(30), Some(60), Some(110), None] {
+            let card = plain(&header(&Style { color: true, width }));
+            let widths: Vec<usize> = card.lines().map(|l| l.chars().count()).collect();
+            if width.is_some_and(|w| w < 50) {
+                // Too narrow for the card: a title line that fits.
+                assert_eq!(card, "ComOS events · following");
+                continue;
+            }
+            assert_eq!(widths.len(), 3, "{card}");
+            assert!(widths[0] <= width.unwrap_or(80), "{card}");
+            assert!(widths.iter().all(|w| *w == widths[0]), "{width:?}: {widths:?}\n{card}");
+        }
+    }
+
+    #[test]
+    fn color_marks_time_badge_and_agent_kind_only() {
         let style = Style {
             color: true,
             width: None,
@@ -313,7 +401,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "\x1b[2m10:11:12\x1b[0m\x1b[32m  done        \x1b[0m  pi.proj.w1  ok"
+            "\x1b[2m10:11:12\x1b[0m\x1b[32m  done        \x1b[0m\x1b[38;5;220m  π \x1b[0mpi.proj.w1            ok"
         );
     }
 

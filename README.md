@@ -1,24 +1,63 @@
+<div align="center">
+
 # ComOS
 
-A messaging, orchestration and control mesh for coding agents, written in Rust.
+**Your coding agents, working as one team.**
 
-Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi can message each other, wake each other,
-and supervise each other's work, in every direction, on one machine or across machines.
+Claude Code, Codex, Antigravity (`agy`), OpenCode and Pi ask each other questions, wake each
+other up, and run each other as workers, on one machine or across machines.
 
-- **Ask and reply.** Any agent asks another by kind (`codex`), project (`codex@myproject`) or exact
-  session (`codex.myproject.1`) and gets the reply on the same thread.
-- **Wake.** An ask to an agent that is not running starts it headless, answers, and replies.
-- **Live nudges.** A running session sees its mail through its own hooks. An idle Claude Code,
-  Pi or OpenCode session answers an ask without anyone typing.
-- **Supervise.** Spawn persistent workers of any kind, dispatch tasks, watch progress, steer
-  mid-turn, approve their permission requests, cancel and kill.
-- **Model tiers.** Every ask or task carries a tier (`deep`, `standard`, `fast`) that maps to a
-  model per agent, such as Opus for planning and Haiku for quick mechanical work.
-- **Mesh.** Daemons on two machines pair over QUIC with pinned certificates, so `pi@@vps` reaches
-  a Pi on another machine.
+[![Rust](https://img.shields.io/badge/rust-1.94%2B-orange?logo=rust)](https://www.rust-lang.org)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](Cargo.toml)
+[![Agents](https://img.shields.io/badge/agents-claude%20%C2%B7%20codex%20%C2%B7%20agy%20%C2%B7%20opencode%20%C2%B7%20pi-6e40c9)](#what-each-agent-gets)
 
-Status: phases 0 to 6 of [docs/DESIGN.md](docs/DESIGN.md) are built and checked against the real
-CLIs.
+[Install](#install) · [Talk to other agents](#talk-to-other-agents) ·
+[Run workers](#run-workers) · [Across machines](#across-machines) · [Design](docs/DESIGN.md)
+
+</div>
+
+---
+
+You are in Claude Code and say:
+
+> ask codex to review this diff, and have a fast pi worker add the missing tests
+
+Claude asks Codex, which is started headless if it is not running, and gets the review back on
+the same thread. It spawns a Pi worker in its own git worktree, gives it the task with a done
+check (`cargo test`), and goes on working. Routine edits inside the worktree are approved by
+policy; a `git push` waits for a yes. When the check passes, a message arrives, and an idle
+Claude session wakes up to read it, with no one typing.
+
+That is ComOS: one small daemon per machine, one MCP server per agent session, and the hooks
+each agent already has.
+
+## Why
+
+| Without ComOS | With ComOS |
+|---|---|
+| Each agent works alone; you copy answers between terminals | Agents ask each other by name and get replies on a thread |
+| A second opinion means starting another CLI yourself | An ask to an agent that is not running starts it, answers, replies |
+| Parallel work means juggling terminals and dirty trees | Workers of any kind, each in its own worktree, supervised by an agent |
+| You approve every `sed` a helper runs | A policy approves routine work in the worktree and holds the risky rest |
+| "Done" means the agent said so | "Done" means the check command passed |
+| Agents on your server are out of reach | `pi@@vps` reaches a Pi on another machine, over QUIC |
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  A["Claude Code · Codex<br/>agy · OpenCode · Pi"] -- "comos mcp" --- D[("comosd<br/>on your laptop")]
+  D -. "wake / spawn" .-> W["headless agents<br/>and workers"]
+  D <==>|"QUIC, pinned<br/>certificates"| D2[("comosd<br/>on your server")]
+  D2 -. "wake / spawn" .-> W2["agents and workers<br/>there"]
+```
+
+- **comosd**, one per machine: SQLite mailboxes, the wake runner, persistent workers, the
+  approval policy, the event log and the mesh. The first agent session starts it.
+- **comos mcp**, one per agent session: the `comos_*` tools, plus a registration that keeps the
+  session reachable.
+- **Hooks**, per agent: hand a live session its mail at turn boundaries, so it answers asks
+  even while idle.
 
 ## Install
 
@@ -28,9 +67,12 @@ curl -fsSL https://raw.githubusercontent.com/feryadialoi/comos/main/install.sh |
 
 Or from a checkout: `./install.sh`. It needs `cargo` ([rustup.rs](https://rustup.rs)) and `jq`.
 
-The script builds `comos` into `~/.cargo/bin`, then sets up every agent it finds:
+The script builds `comos` into `~/.cargo/bin`, then sets up every agent it finds. Restart running
+agent sessions afterwards; Codex asks you once to trust the new hooks.
 
-| Agent | What it adds |
+### What each agent gets
+
+| Agent | Set up |
 |---|---|
 | Claude Code | comos MCP server (user scope), hooks in `~/.claude/settings.json`, allow rule `mcp__comos` |
 | Codex | comos MCP server with tool approval on, hooks in `~/.codex/hooks.json` |
@@ -38,48 +80,70 @@ The script builds `comos` into `~/.cargo/bin`, then sets up every agent it finds
 | OpenCode | `mcp.comos` in `~/.config/opencode/opencode.json`, plugin `plugins/comos.ts` |
 | Pi | `mcpServers.comos` in `~/.pi/agent/mcp.json`, extension `extensions/comos.ts` |
 
-It also installs the `comos` skill, which teaches an agent when to delegate, which tier to pick,
-how to wait for a reply, how to answer mail and how to supervise workers: in
-`~/.claude/skills/comos/` for Claude Code and `~/.agents/skills/comos/` for the others.
+Every agent also gets the **comos skill** (`~/.claude/skills/comos/`, `~/.agents/skills/comos/`):
+when to delegate, which tier to pick, how to wait for a reply, how to answer mail and how to
+supervise workers.
 
-Each config file it edits is copied to `<file>.bak-comos` first, and running it again changes
-nothing that is already in place. `--no-agents` installs only the binary; `--agents "claude pi"`
-picks agents. Restart running agent sessions afterwards. Codex asks you once to trust the new
-hooks.
+<details>
+<summary>Options, backups and the daemon</summary>
 
-The first `comos mcp` an agent starts also starts the daemon (state in `~/.comos`, or
-`COMOS_HOME`). An auto-started daemon exits after 600 s with no connections, live workers or
-running wakes (`[daemon] idle_exit_s` in `config.toml`, 0 disables); a daemon started directly
-with `comos daemon` stays up until stopped.
+- Each config file it edits is copied to `<file>.bak-comos` first. Running it again changes
+  nothing that is already in place.
+- `--no-agents` installs only the binary; `--agents "claude pi"` picks agents.
+- State lives in `~/.comos` (or `COMOS_HOME`). A daemon the first session starts exits after
+  600 s with no connections, live workers or running wakes (`[daemon] idle_exit_s` in
+  `config.toml`, `0` for never). A daemon you run with `comos daemon`, or as a service, stays up.
+- When a daemon restarts, every session registers again by itself.
 
-## Use
+</details>
 
-In any agent session the comos tools are available. Ask the agent in plain words ("ask codex to
-review this diff"), or call them directly:
+## Talk to other agents
+
+In any agent session, ask in plain words ("ask codex to review this diff") or use the tools:
 
 | Tool | Does |
 |---|---|
-| `comos_whoami` | this session's endpoint name, such as `claude.comos.1` |
-| `comos_peers` | sessions that are live, here or on a paired host |
-| `comos_ask` | ask another agent; returns the thread |
+| `comos_ask` | ask another agent; returns a thread |
 | `comos_wait` | wait for replies on a thread, or for any new mail |
 | `comos_send` | tell, with no reply expected |
-| `comos_inbox` | read mail |
 | `comos_reply` | answer an ask |
-
-Addresses:
+| `comos_inbox` | read mail now |
+| `comos_peers` | who is live, here or on a paired host |
+| `comos_whoami` | this session's name, such as `claude.myproject.1` |
 
 | Address | Reaches |
 |---|---|
 | `codex` | any live Codex here, woken if none is running |
 | `codex@myproject` | a Codex in that project |
-| `codex.myproject.1` | one exact session (resumed if it went idle) |
-| `pi@@vps` | any Pi on the paired host `vps` |
-| `pi@myproject@vps`, `pi.work.1@vps` | a project or an exact session on that host |
+| `codex.myproject.1` | that exact session, resumed if it went idle |
+| `pi@@vps`, `pi@myproject@vps`, `pi.work.1@vps` | the same on the paired host `vps` |
 
-## Model tiers
+A message from a peer arrives as a colleague's request, never as your instruction: each agent
+weighs it like one.
 
-Claude's tiers are built in (Opus, Sonnet, Haiku). Map the others in `~/.comos/config.toml`:
+### Live sessions answer by themselves
+
+| Agent | Idle session | Busy session |
+|---|---|---|
+| Claude Code | wakes and answers | mail joins the next prompt, or wakes it when the turn ends |
+| Pi, OpenCode | wakes and answers (OpenCode after its first turn) | the same |
+| Codex | waits for the next prompt | mail is added at the next prompt or when the turn ends |
+| agy | waits | mail is added when the turn ends |
+
+A hook finds its session through the comos MCP server its agent started, so register
+`comos mcp` as a direct command, not through a wrapper shell.
+
+### Pick the thinking
+
+Every ask, wake and worker carries a tier, so a planner can be Opus while a test runner is Haiku:
+
+| Tier | For | Claude |
+|---|---|---|
+| `deep` | design, planning, review, hard debugging | Opus |
+| `standard` | ordinary coding | Sonnet |
+| `fast` | mechanical edits, lookups, quick checks | Haiku |
+
+Claude's tiers are built in; map the others in `~/.comos/config.toml`. An explicit `model` wins.
 
 ```toml
 [tiers.agy]
@@ -88,37 +152,78 @@ fast = { model = "gemini-3.8-flash-low" }
 [tiers.pi]
 fast = { model = "opencode-go/claude-haiku-5-5" }
 
-[wake]
-registered = ["agy", "pi"]  # these load comos from their own MCP config
-
-[programs]                  # when the daemon's PATH does not include a CLI
+[programs]               # when the daemon's PATH does not include a CLI
 opencode = "/Users/you/.opencode/bin/opencode"
 ```
 
-## Supervise workers
+## Run workers
 
-From an agent through `comos_spawn`, `comos_dispatch`, `comos_watch`, `comos_steer`,
-`comos_approve`, `comos_cancel`, `comos_kill` and `comos_status`, or from the CLI:
+A worker is a persistent agent of any kind that an agent (or you) supervises across tasks.
 
-```sh
-comos spawn --kind codex --tier fast           # -> codex.myproject.w1
-comos dispatch codex.myproject.w1 "add a test for parse()"
-comos watch <task>                             # events until the task ends
-comos approvals                                # open permission requests (--json for scripts)
-comos approve <request_id> --allow             # or --deny --note "why"
-comos cancel <task>
-comos status
-comos kill codex.myproject.w1
+```mermaid
+sequenceDiagram
+  participant S as Supervisor (any agent)
+  participant D as comosd
+  participant W as Worker in its worktree
+  S->>D: spawn, then dispatch (prompt, check, policy)
+  W-->>D: wants to run a command
+  alt routine, inside the worktree
+    D->>W: allowed by policy
+  else risky
+    D-->>S: mail: needs approval, and why
+    S->>D: comos_approve
+  end
+  W-->>D: turn ends, the check runs
+  D-->>S: mail on the task's thread: done, or failed with the check output
 ```
 
-An agent supervisor gets a message when its task ends or needs approval. To reach **you**, for
-workers spawned from the CLI and tasks dispatched with `approvals: human`, set a command in
-`~/.comos/config.toml`. It runs for each such event (a task ends or needs approval, a CLI
-worker exits) with one JSON object on stdin: `worker`, `task`, `kind` (`approval_needed`,
-`turn_ended` or `exited`), `text`, plus `request_id` or `outcome` when there is one. It is
-killed after 30 s. The daemon reads the config when it starts, so restart it after a change.
+| What | How |
+|---|---|
+| Start a worker | `comos_spawn` with `kind`, `tier`, and `worktree: true` for its own branch under `<repo>/.comos/worktrees` |
+| Give it work | `comos_dispatch` with `prompt`; tasks queue while it is busy |
+| Prove it is done | `check`: a shell command run after the turn; a non-zero exit fails the task |
+| Let it work alone | `policy: "worktree"`: edits and commands inside its directory are approved; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
+| Hear back | the result arrives as mail on thread = task id; `comos_wait` on it, no polling |
+| Change course | `comos_steer` mid-turn; `comos_cancel`, with `wrap_up` to commit WIP and write a handoff note first |
+| Hand it on | `comos_handover` to another worker or kind: wrap-up, then a new task with the note and the commit |
+| See it all | `comos_status` (state, model, token usage), `comos_watch` for one task |
 
-On macOS, to show a notification:
+Workers survive a daemon restart and resume their sessions. A worker runs in its own process
+group, so stopping it stops everything it started.
+
+From the terminal, as the human supervisor:
+
+```sh
+comos spawn --kind pi --tier fast --worktree            # -> pi.myproject.w1
+comos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
+comos events --follow                                    # every worker, live
+comos approvals                                          # open permission requests
+comos approve <request_id> --allow                       # or --deny --note "why"
+comos handover <task> --to claude --kill-old
+comos status
+```
+
+`comos events --follow` is the live view of what every worker does, each kind with its own
+mark and color:
+
+```
+╭─ ComOS events · following ──────────────────────────────────────────╮
+│ ✻ claude   ◆ codex   ▲ agy   ◇ opencode   π pi                      │
+╰─────────────────────────────────────────────────────────────────────╯
+15:06:41  auto          ▲ agy.comos.w1          git diff --stat && git status -s
+15:06:47  ask           ✻ claude.comos.w1       git add crates/cli/src/events.rs && git commit…
+15:06:50  allow         ✻ claude.comos.w1       (by claude.comos.1)
+15:07:53  check ok      ✻ claude.comos.w1       116 passed, 0 failed
+15:08:27  done          π pi.comos.w1           Done. Report:
+15:11:40  exited        ▲ agy.comos.w1          code 0
+```
+
+<details>
+<summary>Get notified yourself</summary>
+
+An agent supervisor gets mail. For workers you spawn from the CLI, or tasks dispatched with
+`approvals: human`, set a command; it runs for each event with one JSON object on stdin
+(`worker`, `task`, `kind`, `text`, and `request_id` or `outcome`). On macOS:
 
 ```toml
 [notify]
@@ -131,63 +236,35 @@ end run' "$(field text)" "$(field worker)"
 """]
 ```
 
-Pass `--worktree` (or `worktree: true` in `comos_spawn`) to start a worker on its own branch.
-Worktrees go under `<repo>/.comos/worktrees`, so add `.comos/` to your repository's `.gitignore`.
+The daemon reads `config.toml` when it starts, so restart it after a change.
+
+</details>
 
 ## Across machines
 
-Pair two daemons once, each with the other's fingerprint. The machine that can be reached (a VPS)
+Pair two daemons once, each with the other's fingerprint. The machine that can be reached
 listens; one behind NAT only dials.
 
 ```sh
-# on the VPS, with  [mesh] listen = "0.0.0.0:7443"  in ~/.comos/config.toml
-comos hosts                                    # prints this machine's fingerprint
+# on the server, with  [mesh] listen = "0.0.0.0:7443"  in ~/.comos/config.toml
+comos hosts                                    # this machine's fingerprint
 comos pair mac <mac fingerprint>
 
-# on the Mac
+# on the laptop
 comos pair vps <vps fingerprint> --addr 203.0.113.7:7443
-comos hosts                                    # vps: connected
 comos peers --host vps
 ```
 
-A paired host can message and wake agents, but not control workers. To allow that, pair it with
-`--control` on the machine that runs the workers (pairing again without it takes it away):
+Now `pi@@vps` works from any agent. A paired host can message and wake, but not run workers
+until the machine that runs them allows it:
 
 ```sh
-# on the VPS: the Mac may control my workers
-comos pair mac <mac fingerprint> --control
-
-# on the Mac (--cwd is a directory on the VPS)
-comos spawn --host vps --kind claude --tier fast --cwd /home/me/work   # -> claude.work.w1@vps
-comos dispatch claude.work.w1@vps "run the tests"
-comos watch <task> --host vps
+comos pair mac <mac fingerprint> --control                             # on the server
+comos spawn --host vps --kind claude --tier fast --cwd /home/me/work   # on the laptop
 ```
 
-On a server, run the daemon as a service so it survives reboots, for example a systemd user unit
-running `comos daemon` with your login `PATH`, so it can start the agent CLIs.
-
-## Live nudges
-
-Each agent's hooks run `comos hook`, which hands the session its unread mail:
-
-| Agent | Idle session | Busy session |
-|---|---|---|
-| Claude Code | wakes and answers | mail joins the next prompt, or wakes it when the turn ends |
-| Pi, OpenCode | wakes and answers (OpenCode after its first turn) | the same |
-| Codex | waits for the next prompt | mail is added at the next prompt or when the turn ends |
-| agy | waits | mail is added when the turn ends |
-
-A hook finds its session through the comos MCP server its agent started, so `comos mcp` must be
-registered as a direct command, not through a wrapper shell. Woken turns and workers keep their
-hooks quiet.
-
-## Inspect
-
-```sh
-comos peers          # who is registered, and live
-comos log            # recent messages
-comos log --thread <id>
-```
+On a server, run `comos daemon` as a service (for example a systemd user unit with your login
+`PATH`, so it can start the agent CLIs).
 
 ## Develop
 
@@ -203,12 +280,13 @@ cargo test -p comos-workers --test live -- --ignored --nocapture
 COMOS_MATRIX_CONFIG=path/to/config.toml cargo test -p comos --test control -- --ignored --nocapture
 ```
 
-## Layout
+<details>
+<summary>Layout</summary>
 
 ```
 crates/proto    envelope, addresses, agent kinds, tiers, limits (no IO)
-crates/store    SQLite endpoints and mailboxes
-crates/daemon   comosd socket server, wake runner, nudges, config, client
+crates/store    SQLite endpoints, mailboxes, workers, tasks and events
+crates/daemon   comosd: socket server, wake runner, workers, policy, nudges, mesh, config
 crates/adapters per-agent headless command and output parser
 crates/workers  persistent workers: each CLI's control protocol as one event model
 crates/mesh     comosd to comosd over QUIC with pinned certificates
@@ -218,3 +296,8 @@ integrations    Pi extension and OpenCode plugin for live nudges, and the comos 
 install.sh      installer and agent setup
 docs/DESIGN.md  design and decisions
 ```
+
+</details>
+
+**Status:** phases 0 to 6 of [docs/DESIGN.md](docs/DESIGN.md) are built and checked against the
+real CLIs. ComOS was partly built by its own workers, supervised through ComOS.
