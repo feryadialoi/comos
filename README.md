@@ -45,16 +45,14 @@ each agent already has.
 ## How it fits together
 
 ```mermaid
-flowchart LR
+flowchart TB
   subgraph mac["Your laptop"]
-    direction TB
-    C["Claude Code"] --- M1["comos mcp"]
-    X["Codex"] --- M2["comos mcp"]
-    A["agy · OpenCode · Pi"] --- M3["comos mcp"]
-    M1 & M2 & M3 --- D[("comosd<br/>mailboxes · workers<br/>policy · events")]
-    D -. wake / spawn .-> W["headless agents<br/>and workers"]
+    direction LR
+    A["Claude Code · Codex<br/>agy · OpenCode · Pi"] -- "comos mcp<br/>(one per session)" --- D[("comosd<br/>mailboxes · workers<br/>policy · events")]
+    D -. "wake / spawn" .-> W["headless agents<br/>and workers"]
   end
   subgraph vps["Your server"]
+    direction LR
     D2[("comosd")] -.-> W2["agents and workers"]
   end
   D <==>|"QUIC, pinned certificates"| D2
@@ -172,19 +170,16 @@ A worker is a persistent agent of any kind that an agent (or you) supervises acr
 sequenceDiagram
   participant S as Supervisor (any agent)
   participant D as comosd
-  participant W as Worker (worktree)
-  S->>D: comos_spawn kind, tier, worktree
-  S->>D: comos_dispatch prompt, check, policy
-  D->>W: prompt
+  participant W as Worker in its worktree
+  S->>D: spawn, then dispatch (prompt, check, policy)
   W-->>D: wants to run a command
   alt routine, inside the worktree
     D->>W: allowed by policy
   else risky
-    D-->>S: mail: needs approval (and why)
+    D-->>S: mail: needs approval, and why
     S->>D: comos_approve
   end
-  W-->>D: turn ends
-  D->>D: run the check
+  W-->>D: turn ends, the check runs
   D-->>S: mail on the task's thread: done, or failed with the check output
 ```
 
