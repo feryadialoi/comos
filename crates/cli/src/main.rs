@@ -100,6 +100,9 @@ enum Cmd {
         /// supervisor (default) or human.
         #[arg(long)]
         approvals: Option<String>,
+        /// Automatic approval policy (worktree).
+        #[arg(long)]
+        policy: Option<String>,
         #[arg(long)]
         wall_s: Option<u64>,
     },
@@ -302,9 +305,10 @@ async fn run(cmd: Cmd) -> ExitCode {
             worker,
             prompt,
             approvals,
+            policy,
             wall_s,
         } => {
-            let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "wall_s": wall_s });
+            let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(

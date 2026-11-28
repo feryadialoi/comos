@@ -12,6 +12,7 @@ comos-proto.workspace = true
 comos-store.workspace = true
 comos-workers.workspace = true
 comos-mesh.workspace = true
+regex = "1"
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

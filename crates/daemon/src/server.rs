@@ -20,6 +20,7 @@ use uuid::Uuid;
 mod control;
 mod mesh;
 mod nudge;
+mod policy;
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -58,6 +59,8 @@ struct Daemon {
     mesh: mesh::MeshState,
     /// Which endpoint a hook belongs to, and the armed idle watches (DESIGN.md section 8).
     nudges: nudge::NudgeState,
+    /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
+    policy_hold: Vec<regex::Regex>,
 }
 
 /// What a wake needs, decided while the store lock is held.
@@ -102,6 +105,8 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
     }
 
     let cfg = Config::load(&paths.config()).map_err(ServeError::Config)?;
+    let policy_hold = policy::compile_hold(&cfg.policy.hold)
+        .map_err(|e| ServeError::Config(format!("policy.hold: {e}")))?;
     let exe = std::env::current_exe()?;
     let store = Store::open(&paths.db())?;
     let stale = store.mark_all_idle()?;
@@ -129,6 +134,7 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         workers: Mutex::new(HashMap::new()),
         mesh,
         nudges: nudge::NudgeState::default(),
+        policy_hold,
     });
     daemon.start_mesh()?;
 

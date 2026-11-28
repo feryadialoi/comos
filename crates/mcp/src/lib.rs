@@ -380,6 +380,7 @@ fn tools() -> Value {
                     "worker": worker,
                     "prompt": { "type": "string" },
                     "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers the worker's permission requests. Default supervisor: you, with comos_approve. opencode and pi workers never ask for approval: they follow their own permission config." },
+                    "policy": { "type": "string", "enum": ["worktree"], "description": "Automatic approval policy. worktree lets the daemon allow file edits inside the worker directory and safe shell commands without asking." },
                     "wall_s": { "type": "integer", "description": "Cancel the task after this many seconds." },
                 },
                 "required": ["worker", "prompt"],
