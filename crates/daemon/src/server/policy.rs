@@ -365,7 +365,7 @@ fn abs_path_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?:^|[\s'"`=:<>({,;|&])((?:/|~(?:/|$)|\$HOME(?:/|$)|\$\{HOME\}(?:/|$))[^\s'"`=:<>({),;|&]*)"#,
+            r#"(?:^|[\s'"`=:<>({,;|&])((?:/|~(?:/|$)|\$HOME(?:/|$)|\$\{HOME\}(?:/|$))[^\s'"`=:<>({),;|&\\]*)"#,
         )
         .expect("valid abs path regex")
     })
@@ -729,6 +729,8 @@ mod tests {
         assert_allow(eval_bash("sed -i '' 's/^use a::{B, c};$/use a::c;/' src/draw.rs"));
         assert_allow(eval_bash("sed -i .bak 's/^x$/y/' src/draw.rs"));
         assert_allow(eval_bash("sed -i 's/^x$/y/' src/draw.rs"));
+        // An escaped newline in code ends the path: `/dev/null\n` is the null device.
+        assert_allow(eval_bash("python3 - <<'EOF'\ns = s.replace('exec cat >/dev/null\\n', '')\nEOF"));
     }
 
     #[test]
