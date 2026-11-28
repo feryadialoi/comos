@@ -126,6 +126,16 @@ pub(super) struct WatchParams {
 }
 
 #[derive(Deserialize)]
+pub(super) struct EventsParams {
+    /// The cursor of an earlier answer; without it, the latest events.
+    since: Option<i64>,
+    worker: Option<String>,
+    kinds: Vec<String>,
+    #[serde(default)]
+    timeout_s: u64,
+}
+
+#[derive(Deserialize)]
 pub(super) struct SteerParams {
     #[serde(rename = "as")]
     caller: String,
@@ -745,7 +755,7 @@ impl Daemon {
                                     Some(task),
                                     name,
                                     "approval_auto",
-                                    json!({ "tool": tool, "detail": detail, "rule": rule }),
+                                    json!({ "tool": tool, "detail": detail, "rule": rule, "cwd": cwd }),
                                 );
                                 return;
                             }
@@ -754,6 +764,7 @@ impl Daemon {
                     }
                 }
                 let public = Uuid::now_v7().to_string();
+                let mut cwd = None;
                 if let Some(w) = self.workers().get_mut(name) {
                     w.approvals.insert(
                         public.clone(),
@@ -765,6 +776,7 @@ impl Daemon {
                         },
                     );
                     w.info.state = "awaiting_approval";
+                    cwd = Some(w.info.cwd.clone());
                 }
                 let (approvals, supervisor) = task_row
                     .map(|t| (t.approvals, t.supervisor))
@@ -779,7 +791,7 @@ impl Daemon {
                     Some(task),
                     name,
                     "approval_needed",
-                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor, "held_by_policy": held }),
+                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor, "held_by_policy": held, "cwd": cwd }),
                 );
             }
             Event::TurnEnded {
@@ -1188,6 +1200,30 @@ impl Daemon {
         }
     }
 
+    /// Events across all workers and tasks, blocking like `watch` until there is one.
+    pub(super) async fn events(&self, p: EventsParams) -> RpcResult {
+        let deadline = Instant::now() + Duration::from_secs(p.timeout_s.min(MAX_WAIT_S));
+        // How many a call without a cursor shows, and how many one with a cursor takes.
+        let limit = if p.since.is_none() { 50 } else { 200 };
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let events = self
+                .store()
+                .all_events(p.since, p.worker.as_deref(), &p.kinds, limit)
+                .map_err(store_err)?;
+            if !events.is_empty() || Instant::now() >= deadline {
+                let cursor = events.last().map(|e| e.seq).or(p.since).unwrap_or(0);
+                return Ok(json!({ "events": events, "cursor": cursor }));
+            }
+            tokio::select! {
+                _ = &mut notified => {}
+                _ = tokio::time::sleep_until(deadline) => {}
+            }
+        }
+    }
+
     /// The worker slot's command channel, after checking the caller supervises it.
     fn controlled(
         &self,
@@ -1238,10 +1274,11 @@ impl Daemon {
                     a.task,
                     w.info.supervisor.clone(),
                     w.commands.clone(),
+                    json!({ "tool": a.tool, "detail": a.detail, "cwd": w.info.cwd }),
                 )
             })
         });
-        let (worker, request, task, supervisor, commands) = found.ok_or_else(|| {
+        let (worker, request, task, supervisor, commands, asked) = found.ok_or_else(|| {
             RpcError::app(
                 "unknown_request",
                 format!("no open approval {}", p.request_id),
@@ -1269,12 +1306,13 @@ impl Daemon {
         let _ = self
             .store()
             .set_task_state(task, "running", None, OffsetDateTime::now_utc());
-        self.event(
-            Some(task),
-            &worker,
-            "approval_answered",
-            json!({ "request_id": p.request_id, "allow": p.allow, "by": p.caller, "note": p.note }),
-        );
+        // What was asked goes with the answer, so one event says what was allowed.
+        let mut data = asked;
+        data["request_id"] = json!(p.request_id);
+        data["allow"] = json!(p.allow);
+        data["by"] = json!(p.caller);
+        data["note"] = json!(p.note);
+        self.event(Some(task), &worker, "approval_answered", data);
         Ok(json!({ "ok": true }))
     }
 

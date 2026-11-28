@@ -1,5 +1,6 @@
 //! The `comos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod events;
 mod hook;
 
 use std::process::ExitCode;
@@ -132,6 +133,18 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// What the workers did, across all tasks: approvals, task ends, checks and exits.
+    Events {
+        /// Keep printing new events as they come.
+        #[arg(long)]
+        follow: bool,
+        /// Only this worker's events.
+        #[arg(long)]
+        worker: Option<String>,
+        /// Print each event as one line of JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Follow a task's events until it finishes.
     Watch {
         task: String,
@@ -199,10 +212,20 @@ fn main() -> ExitCode {
             }
             Err(e) => fail(e),
         },
-        cmd => match tokio::runtime::Runtime::new() {
+        cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd)),
             Err(e) => fail(e),
         },
+    }
+}
+
+fn runtime(cmd: &Cmd) -> std::io::Result<tokio::runtime::Runtime> {
+    match cmd {
+        // The local time offset can only be read safely while the process has one thread.
+        Cmd::Events { .. } => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build(),
+        _ => tokio::runtime::Runtime::new(),
     }
 }
 
@@ -345,6 +368,11 @@ async fn run(cmd: Cmd) -> ExitCode {
                 .call("tasks", json!({ "limit": limit, "host": host }))
                 .await,
         ),
+        Cmd::Events {
+            follow,
+            worker,
+            json,
+        } => events::run(Client::new(paths), follow, worker, json).await,
         Cmd::Watch { task, host } => watch(Client::new(paths), task, host).await,
         Cmd::Approvals { json: as_json } => {
             let r = Client::new(paths).call("approvals", json!({})).await;
