@@ -393,12 +393,15 @@ fn without_scripts(cmd: &str) -> String {
     // The next word is a value to drop (after -e and the like) or to keep (an option's value).
     let mut drop_next = false;
     let mut keep_next = false;
+    // macOS `sed -i ''` (or `-i .bak`): the next word is a backup suffix, not the script.
+    let mut maybe_suffix = false;
     for word in shell_words(cmd) {
         let Word::Text(w) = word else {
             program = None;
             script_taken = false;
             drop_next = false;
             keep_next = false;
+            maybe_suffix = false;
             continue;
         };
         let Some(prog) = program.clone() else {
@@ -409,6 +412,13 @@ fn without_scripts(cmd: &str) -> String {
             kept.push(w);
             continue;
         };
+        if maybe_suffix {
+            maybe_suffix = false;
+            if w.is_empty() || w.starts_with('.') {
+                kept.push(w);
+                continue;
+            }
+        }
         if drop_next {
             drop_next = false;
             script_taken = true;
@@ -428,6 +438,11 @@ fn without_scripts(cmd: &str) -> String {
         };
         if script_flag {
             drop_next = true;
+            continue;
+        }
+        if matches!(prog.as_str(), "sed" | "gsed") && w == "-i" {
+            maybe_suffix = true;
+            kept.push(w);
             continue;
         }
         let takes_value = match prog.as_str() {
@@ -710,6 +725,10 @@ mod tests {
         assert_ask(eval_bash("sed -n '/^x/p' /etc/passwd"));
         assert_ask(eval_bash("grep -e foo /Users/tester/Project/comos/src/lib.rs"));
         assert_ask(eval_bash("cd docs && sed -i '' 's/a/b/' /etc/hosts"));
+        // macOS sed -i takes a backup suffix, often empty; the script follows it.
+        assert_allow(eval_bash("sed -i '' 's/^use a::{B, c};$/use a::c;/' src/draw.rs"));
+        assert_allow(eval_bash("sed -i .bak 's/^x$/y/' src/draw.rs"));
+        assert_allow(eval_bash("sed -i 's/^x$/y/' src/draw.rs"));
     }
 
     #[test]
