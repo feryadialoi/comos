@@ -492,7 +492,9 @@ worker's approvals itself: it allows a file edit inside the worker's directory a
 that matches no `hold` rule and names no path outside the directory (besides read-only system
 paths); everything else goes to the supervisor as before. `hold` rules are regexes in
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
-`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. Each automatic answer is an
+`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
+`/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
+(decided 2026-11-28): workers keep test homes and notes there. Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
