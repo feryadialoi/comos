@@ -105,6 +105,10 @@ fn toml_str(v: &str) -> String {
 }
 
 impl Protocol for Codex {
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn args(&self) -> Vec<String> {
         let mut a = Vec::new();
         if let Some(m) = &self.mcp {
@@ -290,7 +294,10 @@ impl Protocol for Codex {
         }
         match cmd {
             Command::Prompt(t) => self.start_turn(t, out),
-            Command::Cancel => self.interrupt(out),
+            Command::Cancel => {
+                self.turn.after = None;
+                self.interrupt(out);
+            }
             Command::Steer(t) => match (self.turn.busy, self.active_turn.clone()) {
                 (true, Some(turn)) => {
                     let tid = self.thread.clone().unwrap_or_default();

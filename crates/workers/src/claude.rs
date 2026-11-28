@@ -76,6 +76,10 @@ fn deny(id: &str, why: &str) -> Value {
 }
 
 impl Protocol for Claude {
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn args(&self) -> Vec<String> {
         let mut a: Vec<String> = [
             "-p",
@@ -205,7 +209,10 @@ impl Protocol for Claude {
         }
         match cmd {
             Command::Prompt(t) => self.user(t, out),
-            Command::Cancel => self.interrupt(out),
+            Command::Cancel => {
+                self.turn.after = None;
+                self.interrupt(out);
+            }
             Command::Steer(t) if self.turn.busy => {
                 self.turn.after = Some(t);
                 self.interrupt(out);

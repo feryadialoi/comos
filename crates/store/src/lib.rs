@@ -80,6 +80,7 @@ pub struct Worker {
     pub session: Option<String>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
+    pub exited: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
 }
@@ -182,7 +183,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
  model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
- worktree TEXT, branch TEXT
+ worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -272,13 +273,20 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64])?;
         Ok(())
     }
     pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
         self.conn.execute(
             "UPDATE workers SET session=COALESCE(?2, session) WHERE name=?1",
             params![name, session],
+        )?;
+        Ok(())
+    }
+    pub fn set_worker_exited(&self, name: &str, exited: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET exited = ?2 WHERE name = ?1",
+            params![name, exited as i64],
         )?;
         Ok(())
     }
@@ -310,6 +318,7 @@ impl Store {
                     started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
                     worktree: r.get("worktree")?,
                     branch: r.get("branch")?,
+                    exited: r.get::<_, i64>("exited")? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -779,6 +788,12 @@ fn ensure_worker_columns(conn: &Connection) -> Result<()> {
     if !columns.iter().any(|c| c == "branch") {
         conn.execute("ALTER TABLE workers ADD COLUMN branch TEXT", [])?;
     }
+    if !columns.iter().any(|c| c == "exited") {
+        conn.execute(
+            "ALTER TABLE workers ADD COLUMN exited INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
     Ok(())
 }
 
@@ -811,6 +826,7 @@ mod tests {
             session: None,
             worktree: None,
             branch: None,
+            exited: false,
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -826,6 +842,11 @@ mod tests {
             s.workers().expect("workers")[0].session.as_deref(),
             Some("session-1")
         );
+        s.set_worker_exited(&worker.name, true)
+            .expect("mark exited");
+        assert!(s.workers().expect("workers")[0].exited);
+        s.insert_worker(&worker).expect("respawn clears exited");
+        assert!(!s.workers().expect("workers")[0].exited);
         s.delete_worker(&worker.name).expect("delete worker");
         assert!(s.workers().expect("workers").is_empty());
     }
@@ -873,6 +894,7 @@ mod tests {
         assert_eq!(existing[0].name, "claude.project.w1");
         assert_eq!(existing[0].worktree, None);
         assert_eq!(existing[0].branch, None);
+        assert!(!existing[0].exited);
 
         let wt_worker = Worker {
             name: "claude.project.w2".into(),
@@ -885,9 +907,13 @@ mod tests {
             session: None,
             worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
             branch: Some("comos/claude.project.w2".into()),
+            exited: false,
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");
+        store
+            .set_worker_exited(&wt_worker.name, true)
+            .expect("mark wt worker exited");
         drop(store);
 
         let reopened = Store::open(&path).expect("reopen migrated store");
@@ -898,6 +924,7 @@ mod tests {
             Some("/tmp/project/.comos/worktrees/claude.project.w2")
         );
         assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
+        assert!(all[1].exited);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));

@@ -49,6 +49,10 @@ impl Pi {
 }
 
 impl Protocol for Pi {
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn args(&self) -> Vec<String> {
         let mut a = vec!["--mode".to_owned(), "rpc".to_owned()];
         if let Some(s) = &self.resume {
@@ -144,10 +148,13 @@ impl Protocol for Pi {
         match cmd {
             Command::Prompt(t) => self.prompt(t, out),
             Command::Cancel if self.turn.busy => {
+                self.turn.after = None;
                 self.turn.cancelling = true;
                 self.send(json!({ "type": "abort" }), out);
             }
-            Command::Cancel => {}
+            Command::Cancel => {
+                self.turn.after = None;
+            }
             Command::Steer(t) if self.turn.busy => {
                 self.send(json!({ "type": "steer", "message": t }), out);
                 out.event(Event::Note {

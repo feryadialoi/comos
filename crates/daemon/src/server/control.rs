@@ -47,6 +47,9 @@ pub(super) struct WorkerInfo {
 /// The caller acting through the CLI, outside any agent session.
 const HUMAN: &str = "human";
 
+/// Seconds to wait for a CLI to honor `Command::Cancel` before failing the task and killing the worker.
+const CANCEL_ESCALATE_S: u64 = 30;
+
 #[derive(Deserialize)]
 pub(super) struct SpawnParams {
     #[serde(rename = "as")]
@@ -282,6 +285,7 @@ impl Daemon {
             session: None,
             worktree,
             branch,
+            exited: false,
             started_at: now,
         };
         self.store().insert_worker(&row).map_err(store_err)?;
@@ -297,30 +301,37 @@ impl Daemon {
 
     pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
         for row in rows {
+            if row.exited {
+                continue;
+            }
             match self.launch_worker(&row, row.session.clone()) {
-                Ok(_) if row.supervisor != HUMAN => {
-                    let env = Envelope::new(
-                        Address::Endpoint {
-                            name: row.name.clone(),
-                            host: None,
-                        },
-                        Address::Endpoint {
-                            name: row.supervisor.clone(),
-                            host: None,
-                        },
-                        MessageKind::Tell,
-                        format!("Worker {} resumed after daemon restart", row.name),
-                    );
-                    if let Err(e) = self.deliver_local(&env, None) {
-                        eprintln!(
-                            "comosd: could not notify {} that {} resumed: {e}",
-                            row.supervisor, row.name
-                        );
-                    }
-                }
-                Ok(_) => {}
+                Ok(_) => self.resumed_notice(&row),
                 Err(e) => eprintln!("comosd: could not restore worker {}: {e:?}", row.name),
             }
+        }
+    }
+
+    fn resumed_notice(self: &Arc<Self>, row: &comos_store::Worker) {
+        if row.supervisor == HUMAN {
+            return;
+        }
+        let env = Envelope::new(
+            Address::Endpoint {
+                name: row.name.clone(),
+                host: None,
+            },
+            Address::Endpoint {
+                name: row.supervisor.clone(),
+                host: None,
+            },
+            MessageKind::Tell,
+            format!("Worker {} resumed after daemon restart", row.name),
+        );
+        if let Err(e) = self.deliver_local(&env, None) {
+            eprintln!(
+                "comosd: could not notify {} that {} resumed: {e}",
+                row.supervisor, row.name
+            );
         }
     }
 
@@ -535,6 +546,7 @@ impl Daemon {
                     );
                 }
                 eprintln!("comosd: {why}");
+                let _ = self.store().set_worker_exited(name, true);
                 self.event(
                     None,
                     name,
@@ -776,7 +788,7 @@ impl Daemon {
         Ok(json!({ "ok": true }))
     }
 
-    pub(super) fn cancel(&self, p: TaskParams) -> RpcResult {
+    pub(super) fn cancel(self: &Arc<Self>, p: TaskParams) -> RpcResult {
         self.actor(&p.caller)?;
         let task = self.task_row(p.task)?;
         let commands = self.controlled(&task.worker, &p.caller)?;
@@ -815,6 +827,39 @@ impl Daemon {
             "cancel_requested",
             json!({ "by": p.caller }),
         );
+        let d = self.clone();
+        let worker = task.worker.clone();
+        let task_id = task.id;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(CANCEL_ESCALATE_S)).await;
+            let kill = {
+                let mut workers = d.workers();
+                match workers.get_mut(&worker) {
+                    Some(w) if w.info.current_task == Some(task_id) => {
+                        w.info.current_task = None;
+                        w.approvals.clear();
+                        w.kill.take()
+                    }
+                    _ => return,
+                }
+            };
+            let why = "cancel not honored";
+            let _ = d.store().set_task_state(
+                task_id,
+                "failed",
+                Some(why),
+                OffsetDateTime::now_utc(),
+            );
+            d.event(
+                Some(task_id),
+                &worker,
+                "turn_ended",
+                json!({ "outcome": "failed", "text": why }),
+            );
+            if let Some(k) = kill {
+                let _ = k.send(());
+            }
+        });
         Ok(json!({ "ok": true, "state": "cancelling" }))
     }
 

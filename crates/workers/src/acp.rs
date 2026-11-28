@@ -243,6 +243,10 @@ impl Protocol for Acp {
         vec!["acp".into()]
     }
 
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn on_start(&mut self, out: &mut Out) {
         self.request(
             "initialize",
@@ -334,7 +338,10 @@ impl Protocol for Acp {
         }
         match cmd {
             Command::Prompt(t) => self.prompt(t, out),
-            Command::Cancel => self.cancel(out),
+            Command::Cancel => {
+                self.turn.after = None;
+                self.cancel(out);
+            }
             Command::Steer(t) if self.turn.busy => {
                 self.turn.after = Some(t);
                 self.cancel(out);

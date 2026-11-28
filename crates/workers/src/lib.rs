@@ -19,12 +19,16 @@ mod pi;
 
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::Duration;
 
 use comos_proto::AgentKind;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
+
+const KILL_CANCEL_WAIT: Duration = Duration::from_secs(10);
+const KILL_TERM_WAIT: Duration = Duration::from_secs(5);
 
 /// The comos MCP server to attach to the worker, so it can talk to other agents.
 #[derive(Debug, Clone)]
@@ -115,6 +119,10 @@ pub trait Protocol: Send {
     fn env(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// Whether a turn is currently running in the worker process.
+    fn is_busy(&self) -> bool {
+        false
+    }
     fn on_start(&mut self, out: &mut Out);
     fn on_line(&mut self, line: Value, out: &mut Out);
     fn on_command(&mut self, cmd: Command, out: &mut Out);
@@ -186,10 +194,50 @@ pub struct Handle {
     pub kill: tokio::sync::oneshot::Sender<()>,
 }
 
+#[cfg(unix)]
+fn pgid_pid(pgid: Option<u32>) -> Option<rustix::process::Pid> {
+    pgid.and_then(|p| i32::try_from(p).ok())
+        .and_then(rustix::process::Pid::from_raw)
+}
+
+#[cfg(unix)]
+fn kill_group(pgid: Option<u32>, sig: rustix::process::Signal) {
+    if let Some(pid) = pgid_pid(pgid) {
+        let _ = rustix::process::kill_process_group(pid, sig);
+    }
+}
+
+#[cfg(unix)]
+fn group_alive(pgid: Option<u32>) -> bool {
+    pgid_pid(pgid).is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
+}
+
+async fn flush_out(
+    out: &mut Out,
+    stdin: &mut Option<tokio::process::ChildStdin>,
+    ev_tx: &mpsc::UnboundedSender<Event>,
+) {
+    if let Some(w_in) = stdin.as_mut() {
+        for w in out.writes.drain(..) {
+            let mut buf = serde_json::to_vec(&w).unwrap_or_default();
+            buf.push(b'\n');
+            if w_in.write_all(&buf).await.is_err() {
+                break;
+            }
+        }
+        let _ = w_in.flush().await;
+    } else {
+        out.writes.clear();
+    }
+    for e in out.events.drain(..) {
+        let _ = ev_tx.send(e);
+    }
+}
+
 pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
-    let mut child = tokio::process::Command::new(&spec.program)
-        .args(proto.args())
+    let mut cmd = tokio::process::Command::new(&spec.program);
+    cmd.args(proto.args())
         .envs(proto.env())
         .current_dir(&spec.cwd)
         .env("PWD", &spec.cwd)
@@ -198,12 +246,17 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| std::io::Error::other("no stdin"))?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn()?;
+    let pgid = child.id();
+    let mut stdin = Some(
+        child
+            .stdin
+            .take()
+            .ok_or_else(|| std::io::Error::other("no stdin"))?,
+    );
     let stdout = child
         .stdout
         .take()
@@ -237,18 +290,9 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
         let mut out = Out::default();
         proto.on_start(&mut out);
         let mut commands_open = true;
+        let mut killed = false;
         loop {
-            for w in out.writes.drain(..) {
-                let mut buf = serde_json::to_vec(&w).unwrap_or_default();
-                buf.push(b'\n');
-                if stdin.write_all(&buf).await.is_err() {
-                    break;
-                }
-            }
-            let _ = stdin.flush().await;
-            for e in out.events.drain(..) {
-                let _ = ev_tx.send(e);
-            }
+            flush_out(&mut out, &mut stdin, &ev_tx).await;
             tokio::select! {
                 line = lines.next_line() => match line {
                     Ok(Some(l)) => {
@@ -262,12 +306,87 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
                     Some(c) => proto.on_command(c, &mut out),
                     None => commands_open = false,
                 },
-                _ = &mut kill_rx => break,
+                _ = &mut kill_rx => {
+                    killed = true;
+                    break;
+                }
             }
         }
-        let _ = child.start_kill();
-        let status = child.wait().await.ok();
-        let stderr = stderr_task.await.unwrap_or_default();
+        if killed && proto.is_busy() {
+            proto.on_command(Command::Cancel, &mut out);
+            flush_out(&mut out, &mut stdin, &ev_tx).await;
+            let cancel_deadline = tokio::time::Instant::now() + KILL_CANCEL_WAIT;
+            while proto.is_busy() {
+                match tokio::time::timeout_at(cancel_deadline, lines.next_line()).await {
+                    Ok(Ok(Some(l))) => {
+                        if let Ok(v) = serde_json::from_str::<Value>(l.trim()) {
+                            proto.on_line(v, &mut out);
+                            flush_out(&mut out, &mut stdin, &ev_tx).await;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+        }
+        drop(stdin);
+        let term_deadline = tokio::time::Instant::now() + KILL_TERM_WAIT;
+        let status = if killed {
+            #[cfg(unix)]
+            kill_group(pgid, rustix::process::Signal::TERM);
+            #[cfg(not(unix))]
+            let _ = child.start_kill();
+            let status = match tokio::time::timeout_at(term_deadline, child.wait()).await {
+                Ok(res) => res.ok(),
+                Err(_) => {
+                    #[cfg(unix)]
+                    kill_group(pgid, rustix::process::Signal::KILL);
+                    let _ = child.start_kill();
+                    child.wait().await.ok()
+                }
+            };
+            #[cfg(unix)]
+            {
+                while group_alive(pgid) {
+                    if tokio::time::Instant::now() >= term_deadline {
+                        kill_group(pgid, rustix::process::Signal::KILL);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            status
+        } else {
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+                Ok(res) => {
+                    #[cfg(unix)]
+                    kill_group(pgid, rustix::process::Signal::TERM);
+                    res.ok()
+                }
+                Err(_) => {
+                    #[cfg(unix)]
+                    kill_group(pgid, rustix::process::Signal::TERM);
+                    #[cfg(not(unix))]
+                    let _ = child.start_kill();
+                    match tokio::time::timeout(KILL_TERM_WAIT, child.wait()).await {
+                        Ok(res) => res.ok(),
+                        Err(_) => {
+                            #[cfg(unix)]
+                            kill_group(pgid, rustix::process::Signal::KILL);
+                            let _ = child.start_kill();
+                            child.wait().await.ok()
+                        }
+                    }
+                }
+            }
+        };
+        let stderr = match tokio::time::timeout(Duration::from_secs(2), stderr_task).await {
+            Ok(Ok(s)) => s,
+            _ => {
+                #[cfg(unix)]
+                kill_group(pgid, rustix::process::Signal::KILL);
+                String::new()
+            }
+        };
         let _ = ev_tx.send(Event::Exited {
             code: status.and_then(|s| s.code()),
             stderr,
