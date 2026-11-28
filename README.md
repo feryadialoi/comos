@@ -45,17 +45,11 @@ each agent already has.
 ## How it fits together
 
 ```mermaid
-flowchart TB
-  subgraph mac["Your laptop"]
-    direction LR
-    A["Claude Code · Codex<br/>agy · OpenCode · Pi"] -- "comos mcp<br/>(one per session)" --- D[("comosd<br/>mailboxes · workers<br/>policy · events")]
-    D -. "wake / spawn" .-> W["headless agents<br/>and workers"]
-  end
-  subgraph vps["Your server"]
-    direction LR
-    D2[("comosd")] -.-> W2["agents and workers"]
-  end
-  D <==>|"QUIC, pinned certificates"| D2
+flowchart LR
+  A["Claude Code · Codex<br/>agy · OpenCode · Pi"] -- "comos mcp" --- D[("comosd<br/>on your laptop")]
+  D -. "wake / spawn" .-> W["headless agents<br/>and workers"]
+  D <==>|"QUIC, pinned<br/>certificates"| D2[("comosd<br/>on your server")]
+  D2 -. "wake / spawn" .-> W2["agents and workers<br/>there"]
 ```
 
 - **comosd**, one per machine: SQLite mailboxes, the wake runner, persistent workers, the
