@@ -37,7 +37,14 @@ async fn next_end(
             .ok()??;
         log.push(format!("{ev:?}"));
         match ev {
-            Event::TurnEnded { outcome, text } => return Some((outcome, text)),
+            Event::TurnEnded {
+                outcome,
+                text,
+                usage,
+            } => {
+                eprintln!("captured real turn end: outcome={outcome:?} usage={usage:?}");
+                return Some((outcome, text));
+            }
             Event::ApprovalNeeded { request, .. } if approve => {
                 let _ = h.commands.send(Command::Answer {
                     request,
@@ -60,6 +67,7 @@ async fn exercise(kind: AgentKind, root: std::path::PathBuf) -> Result<String, S
         cwd: cwd.clone(),
         model: model(kind),
         effort: None,
+        resume: None,
         mcp: None,
     })
     .map_err(|e| e.to_string())?;
@@ -142,4 +150,96 @@ async fn every_driver_against_its_real_cli() {
         }
     }
     assert_eq!(failed, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs real agent CLIs and spends tokens"]
+async fn resume_keeps_context_for_each_real_cli() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let kinds: Vec<AgentKind> = match std::env::var("COMOS_WORKER_KINDS") {
+        Ok(v) if !v.is_empty() => v.split(',').map(|k| k.parse().expect("kind")).collect(),
+        _ => AgentKind::ALL.to_vec(),
+    };
+    for kind in kinds {
+        let cwd = dir.path().join(kind.as_str());
+        std::fs::create_dir_all(&cwd).expect("create worker cwd");
+        let spec = |resume| Spec {
+            kind,
+            program: kind.as_str().into(),
+            cwd: cwd.clone(),
+            model: model(kind),
+            effort: None,
+            resume,
+            mcp: None,
+        };
+        let mut first = spawn(&spec(None)).expect("spawn");
+        let mut session = None;
+        let mut ended = false;
+        let mut log = Vec::new();
+        first
+            .commands
+            .send(Command::Prompt(
+                "Remember the word plum. Reply only OK.".into(),
+            ))
+            .expect("send fact prompt");
+        while let Some(ev) = timeout(Duration::from_secs(240), first.events.recv())
+            .await
+            .expect("initial turn timeout")
+        {
+            log.push(format!("{ev:?}"));
+            match ev {
+                Event::Ready { session: Some(s) } => session = Some(s),
+                Event::TurnEnded {
+                    outcome: Outcome::Done,
+                    ..
+                } => {
+                    ended = true;
+                    break;
+                }
+                Event::Exited { .. } => break,
+                _ => {}
+            }
+        }
+        assert!(ended, "{kind} initial prompt failed: {log:?}");
+        let session =
+            session.unwrap_or_else(|| panic!("{kind} did not report a session id: {log:?}"));
+        let _ = first.kill.send(());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut resumed = spawn(&spec(Some(session.clone())))
+            .unwrap_or_else(|e| panic!("{kind} resume spawn: {e}"));
+        let mut saw_ready = false;
+        resumed
+            .commands
+            .send(Command::Prompt(
+                "What word did I ask you to remember? Reply with only that word.".into(),
+            ))
+            .expect("send recall prompt");
+        let mut answer = None;
+        while let Some(ev) = timeout(Duration::from_secs(240), resumed.events.recv())
+            .await
+            .expect("resumed turn timeout")
+        {
+            match ev {
+                Event::Ready { session: Some(s) } => {
+                    assert_eq!(s, session);
+                    saw_ready = true;
+                }
+                Event::TurnEnded { outcome, text, .. } => {
+                    answer = Some((outcome, text));
+                    break;
+                }
+                Event::Exited { stderr, .. } => panic!("{kind} exited: {stderr}"),
+                _ => {}
+            }
+        }
+        let (outcome, answer) = answer.expect("resumed turn");
+        assert!(saw_ready, "{kind} did not report resumed session");
+        assert_eq!(outcome, Outcome::Done, "{kind}: {answer}");
+        assert!(
+            answer.to_lowercase().contains("plum"),
+            "{kind} forgot context: {answer}"
+        );
+        let _ = resumed.kill.send(());
+        eprintln!("[ok] {kind}: resumed {session} and recalled plum");
+    }
 }

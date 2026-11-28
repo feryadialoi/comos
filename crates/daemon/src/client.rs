@@ -92,9 +92,31 @@ impl Client {
 
 /// A registered endpoint. The endpoint stays live while this value (its connection) exists.
 pub struct Presence {
-    _conn: Conn,
+    /// Holds the connection open and reads it until comosd closes it.
+    watch: tokio::task::JoinHandle<()>,
+    closed: Option<tokio::sync::oneshot::Receiver<()>>,
     pub endpoint: Value,
     pub name: String,
+}
+
+impl Presence {
+    /// Resolves when comosd closes the connection (it stopped or restarted). Only the first
+    /// caller gets it.
+    pub fn take_closed(&mut self) -> Option<tokio::sync::oneshot::Receiver<()>> {
+        self.closed.take()
+    }
+
+    /// Whether someone already took [`Presence::take_closed`].
+    pub fn is_watched(&self) -> bool {
+        self.closed.is_none()
+    }
+}
+
+impl Drop for Presence {
+    fn drop(&mut self) {
+        // Ends the connection, which tells comosd this endpoint went away.
+        self.watch.abort();
+    }
 }
 
 impl Presence {
@@ -106,8 +128,17 @@ impl Presence {
             .and_then(Value::as_str)
             .ok_or_else(|| ClientError::Protocol("register returned no name".into()))?
             .to_owned();
+        let (tx, closed) = tokio::sync::oneshot::channel();
+        let watch = tokio::spawn(async move {
+            // Own the whole connection: dropping its write half would close it for comosd.
+            let mut conn = conn;
+            // comosd sends nothing more on this connection; the read ends when it goes away.
+            while let Ok(Some(_)) = conn.lines.next_line().await {}
+            let _ = tx.send(());
+        });
         Ok(Presence {
-            _conn: conn,
+            watch,
+            closed: Some(closed),
             endpoint,
             name,
         })

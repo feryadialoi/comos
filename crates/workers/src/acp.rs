@@ -11,7 +11,7 @@ use std::collections::{HashMap, VecDeque};
 use comos_proto::AgentKind;
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -19,12 +19,15 @@ enum Pending {
     NewSession,
     SetModel,
     Prompt,
+    LoadSession,
 }
 
 pub struct Acp {
     kind: AgentKind,
     cwd: String,
     model: Option<String>,
+    resume: Option<String>,
+    can_load: bool,
     mcp: Option<crate::Mcp>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -34,6 +37,10 @@ pub struct Acp {
     turn: Turn,
     /// Permission request id (as text) -> (JSON-RPC id, options offered).
     perms: HashMap<String, (Value, Vec<Value>)>,
+    /// Session cost in USD from `usage_update` (cumulative in ACP), and how much of it
+    /// earlier turns already took.
+    session_cost: Option<f64>,
+    billed: f64,
 }
 
 impl Acp {
@@ -42,6 +49,8 @@ impl Acp {
             kind: spec.kind,
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
+            resume: spec.resume.clone(),
+            can_load: false,
             mcp: spec.mcp.clone(),
             next_id: 0,
             pending: HashMap::new(),
@@ -50,6 +59,8 @@ impl Acp {
             backlog: VecDeque::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            session_cost: None,
+            billed: 0.0,
         }
     }
 
@@ -80,6 +91,22 @@ impl Acp {
             Pending::Prompt,
             out,
         );
+    }
+
+    /// The usage in a `session/prompt` response: per turn, thoughts counted apart from output.
+    fn turn_usage(&mut self, response: &Value) -> Option<Usage> {
+        let u = response.pointer("/result/usage")?;
+        let cost_usd = self.session_cost.map(|total| {
+            let turn = (total - self.billed).max(0.0);
+            self.billed = self.billed.max(total);
+            turn
+        });
+        Some(Usage {
+            input_tokens: count(u, "inputTokens"),
+            output_tokens: count(u, "outputTokens") + count(u, "thoughtTokens"),
+            cached_tokens: count(u, "cachedReadTokens") + count(u, "cachedWriteTokens"),
+            cost_usd,
+        })
     }
 
     fn cancel(&mut self, out: &mut Out) {
@@ -117,12 +144,39 @@ impl Acp {
                     None => json!([]),
                 };
                 let cwd = self.cwd.clone();
-                self.request(
-                    "session/new",
-                    json!({ "cwd": cwd, "mcpServers": servers }),
-                    Pending::NewSession,
-                    out,
-                );
+                self.can_load = msg
+                    .pointer("/result/agentCapabilities/loadSession")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if let Some(session) = self.resume.clone() {
+                    if self.can_load {
+                        self.request(
+                            "session/load",
+                            json!({"sessionId": session, "cwd": cwd, "mcpServers": servers}),
+                            Pending::LoadSession,
+                            out,
+                        );
+                    } else {
+                        out.event(Event::Note {
+                            text:
+                                "ACP agent does not support loadSession; prior context was not kept"
+                                    .into(),
+                        });
+                        self.request(
+                            "session/new",
+                            json!({"cwd": cwd, "mcpServers": servers}),
+                            Pending::NewSession,
+                            out,
+                        );
+                    }
+                } else {
+                    self.request(
+                        "session/new",
+                        json!({"cwd": cwd, "mcpServers": servers}),
+                        Pending::NewSession,
+                        out,
+                    );
+                }
             }
             Pending::NewSession => {
                 if let Some(e) = error {
@@ -149,6 +203,35 @@ impl Acp {
                     None => self.become_ready(out),
                 }
             }
+            Pending::LoadSession => {
+                if let Some(e) = error {
+                    out.event(Event::Note {
+                        text: format!("session/load failed: {e}"),
+                    });
+                    return;
+                }
+                self.session = self.resume.clone();
+                let sid = self.session.clone().unwrap_or_default();
+                if let Some(m) = self.model.clone() {
+                    if self.kind == AgentKind::Opencode {
+                        self.request(
+                            "session/set_config_option",
+                            json!({"sessionId": sid, "configId": "model", "value": m}),
+                            Pending::SetModel,
+                            out,
+                        );
+                    } else {
+                        self.request(
+                            "session/set_model",
+                            json!({"sessionId": sid, "modelId": m}),
+                            Pending::SetModel,
+                            out,
+                        );
+                    }
+                } else {
+                    self.become_ready(out);
+                }
+            }
             Pending::SetModel => {
                 if let Some(e) = error {
                     out.event(Event::Note {
@@ -169,7 +252,8 @@ impl Acp {
                     Some(e) if text.is_empty() => e,
                     _ => text,
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                let usage = self.turn_usage(msg);
+                if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.prompt(next, out);
                 }
             }
@@ -180,6 +264,10 @@ impl Acp {
 impl Protocol for Acp {
     fn args(&self) -> Vec<String> {
         vec!["acp".into()]
+    }
+
+    fn is_busy(&self) -> bool {
+        self.turn.busy
     }
 
     fn on_start(&mut self, out: &mut Out) {
@@ -248,6 +336,11 @@ impl Protocol for Acp {
                             self.turn.text.push_str(t);
                         }
                     }
+                    Some("usage_update") => {
+                        if str_at(&u, "/cost/currency") == Some("USD") {
+                            self.session_cost = u.pointer("/cost/amount").and_then(Value::as_f64);
+                        }
+                    }
                     Some("tool_call") => out.event(Event::Tool {
                         name: str_at(&u, "/title")
                             .or_else(|| str_at(&u, "/name"))
@@ -273,7 +366,10 @@ impl Protocol for Acp {
         }
         match cmd {
             Command::Prompt(t) => self.prompt(t, out),
-            Command::Cancel => self.cancel(out),
+            Command::Cancel => {
+                self.turn.after = None;
+                self.cancel(out);
+            }
             Command::Steer(t) if self.turn.busy => {
                 self.turn.after = Some(t);
                 self.cancel(out);
@@ -310,7 +406,7 @@ impl Protocol for Acp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
 
     fn handshake(kind: AgentKind) -> Vec<Step> {
         vec![
@@ -377,11 +473,13 @@ mod tests {
             vec![
                 &Event::TurnEnded {
                     outcome: Outcome::Done,
-                    text: "done".into()
+                    text: "done".into(),
+                    usage: None,
                 },
                 &Event::TurnEnded {
                     outcome: Outcome::Cancelled,
-                    text: String::new()
+                    text: String::new(),
+                    usage: None,
                 },
             ]
         );
@@ -420,5 +518,73 @@ mod tests {
             servers["env"],
             json!([{ "name": "COMOS_HOME", "value": "/h" }])
         );
+    }
+
+    fn two_captured_turns(kind: AgentKind, jsonl: &str) -> Vec<Option<Usage>> {
+        let mut p = Acp::new(&spec(kind));
+        let mut steps = handshake(kind);
+        for line in captured(jsonl) {
+            // The captured responses answer requests 4 and 5, the first two prompts.
+            if line.get("id").is_some() {
+                steps.push(Step::Line(line));
+                steps.push(Step::Cmd(Command::Prompt("next".into())));
+            } else {
+                steps.push(Step::Line(line));
+            }
+        }
+        steps.insert(3, Step::Cmd(Command::Prompt("first".into())));
+        usages(&run(&mut p, steps).1)
+    }
+
+    #[test]
+    fn usage_from_captured_agy_responses() {
+        assert_eq!(
+            two_captured_turns(
+                AgentKind::Agy,
+                include_str!("../tests/fixtures/agy-usage.jsonl")
+            ),
+            [
+                Some(usage(14_015, 37, 9_814, None)),
+                Some(usage(2_107, 1, 9_931, None)),
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_from_captured_opencode_responses_with_thoughts_and_cost() {
+        assert_eq!(
+            two_captured_turns(
+                AgentKind::Opencode,
+                include_str!("../tests/fixtures/opencode-usage.jsonl")
+            ),
+            [
+                Some(usage(4, 61 + 109, 36_633, Some(0.0))),
+                Some(usage(4, 5, 20_367, Some(0.0))),
+            ]
+        );
+    }
+
+    #[test]
+    fn resumes_when_supported_and_notes_context_loss_when_not() {
+        for (capabilities, expected) in [
+            (json!({"loadSession": true}), "session/load"),
+            (json!({}), "session/new"),
+        ] {
+            let mut s = spec(AgentKind::Agy);
+            s.resume = Some("S-old".into());
+            let mut p = Acp::new(&s);
+            let (writes, events) = run(
+                &mut p,
+                vec![Step::Line(
+                    json!({"jsonrpc":"2.0","id":1,"result":{"agentCapabilities":capabilities}}),
+                )],
+            );
+            assert_eq!(writes[1]["method"], json!(expected));
+            if expected == "session/new" {
+                assert!(events.iter().any(
+                    |e| matches!(e, Event::Note { text } if text.contains("context was not kept"))
+                ));
+            }
+        }
     }
 }

@@ -1,0 +1,301 @@
+//! Worktree per worker (DESIGN.md section 9.6): real daemon, real git, no mocks.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use comos_daemon::client::ClientError;
+use comos_daemon::{Client, Paths};
+use serde_json::json;
+
+struct DaemonGuard(PathBuf);
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        if self.0.join("comosd.lock").exists() {
+            let _ = std::fs::read_to_string(self.0.join("comosd.lock"))
+                .ok()
+                .map(|pid| Command::new("kill").arg(pid.trim()).status());
+        }
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} in {} failed: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).expect("create repo dir");
+    git(dir, &["init"]);
+    git(dir, &["config", "user.name", "ComOS Test"]);
+    git(dir, &["config", "user.email", "test@example.com"]);
+    std::fs::write(dir.join("hello.txt"), "hello\n").expect("write hello.txt");
+    git(dir, &["add", "hello.txt"]);
+    git(dir, &["commit", "-m", "initial commit"]);
+}
+
+#[test]
+fn spawn_worktree_refused_outside_git_repo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
+    let _guard = DaemonGuard(home.clone());
+
+    let plain = dir.path().join("not-a-repo");
+    std::fs::create_dir_all(&plain).expect("create plain dir");
+
+    let paths = Paths::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("start daemon");
+    let client = Client::new(paths.clone());
+
+    let err = rt
+        .block_on(client.call(
+            "spawn",
+            json!({
+                "as": "human",
+                "kind": "claude",
+                "cwd": plain,
+                "tier": "fast",
+                "worktree": true,
+            }),
+        ))
+        .expect_err("spawn outside git repo must fail");
+    match err {
+        ClientError::Rpc(rpc) => {
+            assert_eq!(rpc.reason(), Some("worktree_failed"), "{rpc:?}");
+            assert!(
+                rpc.message.to_lowercase().contains("not a git repository"),
+                "expected git stderr in error message, got: {}",
+                rpc.message
+            );
+        }
+        other => panic!("expected RpcError, got {other:?}"),
+    }
+
+    // Also verify the CLI `--worktree` flag forwards to the daemon and reports the error.
+    let cli = Command::new(exe)
+        .args(["spawn", "--kind", "claude", "--tier", "fast", "--worktree"])
+        .arg("--cwd")
+        .arg(&plain)
+        .env("COMOS_HOME", &home)
+        .output()
+        .expect("run comos spawn");
+    assert!(!cli.status.success(), "CLI spawn outside git repo must fail");
+    let stderr = String::from_utf8_lossy(&cli.stderr);
+    assert!(
+        stderr.to_lowercase().contains("not a git repository"),
+        "expected git stderr from CLI, got: {stderr}"
+    );
+
+    // Also verify refusal when the target branch already exists in a git repo.
+    let repo = dir.path().join("existing");
+    init_git_repo(&repo);
+    git(&repo, &["branch", "comos/claude.existing.w1"]);
+    let err = rt
+        .block_on(client.call(
+            "spawn",
+            json!({
+                "as": "human",
+                "kind": "claude",
+                "cwd": repo,
+                "tier": "fast",
+                "worktree": true,
+            }),
+        ))
+        .expect_err("spawn with existing branch must fail");
+    match err {
+        ClientError::Rpc(rpc) => {
+            assert_eq!(rpc.reason(), Some("worktree_failed"), "{rpc:?}");
+            assert!(
+                rpc.message.to_lowercase().contains("already exists"),
+                "expected git stderr in error message, got: {}",
+                rpc.message
+            );
+        }
+        other => panic!("expected RpcError, got {other:?}"),
+    }
+
+    common::stop_daemon(&home);
+}
+
+#[test]
+#[ignore = "starts a real fast Claude worker and spends tokens"]
+fn spawn_worktree_creates_directory_and_branch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
+    let _guard = DaemonGuard(home.clone());
+
+    let repo = dir.path().join("myrepo");
+    init_git_repo(&repo);
+    let top = PathBuf::from(git(&repo, &["rev-parse", "--show-toplevel"]));
+
+    let paths = Paths::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("start daemon");
+    let client = Client::new(paths.clone());
+
+    let spawned = rt
+        .block_on(client.call(
+            "spawn",
+            json!({
+                "as": "human",
+                "kind": "claude",
+                "cwd": repo,
+                "tier": "fast",
+                "worktree": true,
+            }),
+        ))
+        .expect("spawn worker in worktree");
+    let name = spawned["name"].as_str().expect("worker name").to_owned();
+    assert_eq!(name, "claude.myrepo.w1", "{spawned}");
+
+    let expected_path = top.join(".comos").join("worktrees").join(&name);
+    let expected_branch = format!("comos/{name}");
+    assert_eq!(
+        spawned["worktree"],
+        json!(expected_path.display().to_string()),
+        "{spawned}"
+    );
+    assert_eq!(
+        spawned["cwd"],
+        json!(expected_path.display().to_string()),
+        "{spawned}"
+    );
+    assert_eq!(spawned["branch"], json!(expected_branch), "{spawned}");
+
+    assert!(
+        expected_path.is_dir(),
+        "worktree directory missing: {}",
+        expected_path.display()
+    );
+    assert!(
+        expected_path.join("hello.txt").is_file(),
+        "worktree did not check out repo files"
+    );
+    let rev = git(
+        &repo,
+        &["rev-parse", "--verify", &format!("refs/heads/{expected_branch}")],
+    );
+    assert!(!rev.is_empty(), "branch {expected_branch} missing");
+
+    let status = rt
+        .block_on(client.call("status", json!({ "worker": name })))
+        .expect("worker status");
+    assert_eq!(
+        status[0]["worktree"],
+        json!(expected_path.display().to_string()),
+        "{status}"
+    );
+    assert_eq!(status[0]["branch"], json!(expected_branch), "{status}");
+
+    // Verify the real Claude worker initializes and completes a turn inside the worktree.
+    let dispatched = rt
+        .block_on(client.call(
+            "dispatch",
+            json!({
+                "as": "human",
+                "worker": name,
+                "prompt": "Reply with only OK.",
+            }),
+        ))
+        .expect("dispatch turn");
+    let task = dispatched["task"].clone();
+    let mut watched = rt
+        .block_on(client.call("watch", json!({ "task": task, "since": 0, "timeout_s": 50 })))
+        .expect("watch turn");
+    while !matches!(
+        watched["task"]["state"].as_str(),
+        Some("done" | "failed" | "cancelled")
+    ) {
+        watched = rt
+            .block_on(client.call(
+                "watch",
+                json!({ "task": task, "since": watched["cursor"], "timeout_s": 50 }),
+            ))
+            .expect("watch turn completion");
+    }
+    assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
+
+    // Restarting the daemon resumes the worker in the same worktree directory.
+    common::stop_daemon(&home);
+    let stop_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while rt.block_on(client.call("ping", json!(null))).is_ok() {
+        assert!(
+            std::time::Instant::now() < stop_deadline,
+            "daemon did not stop after SIGTERM"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("restart daemon");
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let restored = loop {
+        let s = rt
+            .block_on(client.call("status", json!({ "worker": name })))
+            .expect("restored status");
+        if s[0]["state"] == json!("idle") {
+            break s;
+        }
+        assert_ne!(
+            s[0]["state"],
+            json!("exited"),
+            "restored worker exited: {s}"
+        );
+        assert!(
+            std::time::Instant::now() < ready_deadline,
+            "restored worker did not become idle: {s}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert_eq!(restored[0]["name"], json!(name), "{restored}");
+    assert_eq!(
+        restored[0]["cwd"],
+        json!(expected_path.display().to_string()),
+        "{restored}"
+    );
+    assert_eq!(
+        restored[0]["worktree"],
+        json!(expected_path.display().to_string()),
+        "{restored}"
+    );
+    assert_eq!(restored[0]["branch"], json!(expected_branch), "{restored}");
+
+    // Killing the worker leaves the worktree and branch in place.
+    rt.block_on(client.call("kill", json!({ "as": "human", "worker": name })))
+        .expect("kill worker");
+    assert!(
+        expected_path.is_dir(),
+        "kill must leave worktree directory in place"
+    );
+    let rev_after = git(
+        &repo,
+        &["rev-parse", "--verify", &format!("refs/heads/{expected_branch}")],
+    );
+    assert_eq!(rev, rev_after, "kill must leave branch in place");
+
+    common::stop_daemon(&home);
+}

@@ -1,6 +1,6 @@
 # ComOS design (draft v0)
 
-Status: draft, 2026-11-27. Phases 0 to 5 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, and live nudges through each agent's hooks.
+Status: draft, 2026-11-28. Phases 0 to 6 are built and verified: wire types, SQLite store, comosd, `comos mcp`, live delivery, waking idle agents of all five kinds, the control plane (persistent workers of all five kinds), the mesh between machines over QUIC, live nudges through each agent's hooks, and event-driven supervision (supervisor mail, worktrees, done checks, usage, restart survival, handover, an approval policy).
 
 Name: Com for communication and command. OS because the control plane is OS-shaped: spawn is
 fork/exec, dispatch is scheduling, mailboxes are IPC, steer/cancel/kill are signals, approve is
@@ -392,6 +392,102 @@ Rules:
 Whether the daemon should also pick the tier itself from the prompt (for example by asking Jev
 to classify it) is decision 6 below. v1 takes the tier from the caller.
 
+### 9.6 Phase 6: event-driven supervision
+
+Phase 3 left the supervisor polling: worker events went only to the event log, so it looped on
+`comos_watch`. Phase 6 makes supervision event-driven and closes the task fields 9.3 promised.
+
+**Supervisor mail.** When a task ends (`turn_ended`, any outcome), a worker asks for approval
+(`approval_needed`) or a worker exits, the daemon puts a `tell` in the supervisor's inbox, from
+the worker's name, on thread = the task id. So the phase 5 nudges wake an idle supervisor, and
+`comos_wait` with `thread` set to the task id blocks until that task needs the supervisor. The
+body is one line of state plus the detail (final text, the tool and `request_id`, or the exit
+reason). A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
+
+**Worktree per worker.** `comos_spawn` takes `worktree: true`. The daemon runs
+`git worktree add <repo>/.comos/worktrees/<worker> -b comos/<worker>` from the git repo that holds
+`cwd` and starts the worker there, so parallel workers never share a dirty tree. Per worker, not
+per task as 9.3 sketched: a worker is one long-lived process with one working directory, and its
+session context belongs to that tree. `comos_status` shows the path and branch. `comos_kill`
+leaves the worktree and branch in place so no work is lost; the supervisor merges or removes it.
+
+**Usage and done check.** Every `turn_ended` carries `usage` when the CLI reports it (input,
+output and cached tokens, cost in USD when given), stored on the task and summed per worker in
+`comos_status`. `comos_dispatch` takes `check`, a shell command run in the worker's directory
+after a turn that ends `done`; a non-zero exit makes the task `failed` with the command's output
+tail as the result, so done means the check passed, not only that the worker said so. The
+`turns` budget from 9.3 is dropped: a task is one turn (plus steers), and `wall_s` bounds it.
+
+**Workers survive a daemon restart.** Workers are rows in the store (kind, cwd, model, effort,
+supervisor, session, worktree). On start the daemon spawns each one again, resuming its session
+(claude `--resume`, codex `thread/resume`, ACP `session/load`, pi its session file), and the
+supervisor gets a `tell` that it came back. A task that was running is `failed` ("daemon
+restarted"); queued tasks run again. `comos_kill` removes the row.
+
+**Human approvals reach the human.** `[notify] command = ["..."]` in `config.toml` runs on every
+event for a `human` approval or a human-supervised task, with the event as JSON on stdin (a
+macOS notification, a Discord bridge such as AgentOS). `comos approvals` lists open requests.
+
+**Control across machines, opt-in per host.** A paired host may use the control plane only if
+the machine that hosts the workers marks it: `comos pair <label> <fingerprint> [--addr ...]
+--control` there means "this host may control my workers". Pairing again without `--control`
+takes that away, and `comos hosts` shows the flag. Then `comos_spawn` takes `host` (with a
+`cwd` on that machine, which is required), worker names `<worker>@<host>` work in every control
+tool, and the tools that name a task or a `request_id` take `host`; the CLI has the same
+`--host`. The calls travel over the mesh and supervisor mail comes back as ordinary tells.
+Without the flag the host is refused with `control_not_allowed`.
+
+The receiving daemon names the caller `<endpoint>@<from-host>`, taking the host from the
+certificate the connection proved, never from the params. So a remote supervisor controls only
+its own workers, and cannot answer `human` approvals. `status`, `tasks` and `watch` show a
+remote host only what its own callers supervise. A control call is not queued: if the host is
+not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
+
+### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
+
+Found while supervising the phase 6 workers with ComOS itself.
+
+**Kill the whole tree, gracefully.** A worker runs in its own process group (`process_group(0)`),
+so a kill reaches what it started (test daemons, `cargo test`, their own workers), not only the
+CLI. `comos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
+the group, and SIGKILL after 5 s more.
+
+**A cancel the CLI ignores escalates.** If a cancelled turn has not ended 30 s after the
+interrupt, the task fails with "cancel not honored" and the worker is killed as above.
+
+**A crashed worker stays down.** The persisted worker row records `exited`; a restart resumes only
+workers that were up. `comos_kill` still removes the row.
+
+**Cancel with wrap-up, and handover.** `comos_cancel` takes `wrap_up: true`. The worker is first
+steered with "stop now: commit your work in progress as a WIP commit and write a handoff note
+(what is done, what you tried, what is next)", gets up to 120 s, and is then interrupted. Its
+final text is stored on the task as `handoff`. `comos_handover { task, to, kill_old? }` does the
+whole takeover in one call: cancel with wrap-up, then dispatch to `to` (a kind, which spawns a
+worker in the same directory, or an existing worker name) a task with the original prompt, the
+handoff note and the WIP commit, linked by `handed_from`, and kill the old worker when `kill_old`
+is true.
+
+**Approval policy.** `comos_dispatch` takes `policy: "worktree"`. The daemon then answers the
+worker's approvals itself: it allows a file edit inside the worker's directory and a shell command
+that matches no `hold` rule and names no path outside the directory (besides read-only system
+paths); everything else goes to the supervisor as before. `hold` rules are regexes in
+`[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
+`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. Each automatic answer is an
+`approval_auto` event with the rule that decided it, so the supervisor can audit it.
+
+**A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
+event travels over the mesh and that host runs its own `[notify]` command.
+
+### 9.8 Open drafts
+
+Found while building and checking phase 6, not built yet:
+
+- `comos events --follow`: one live feed across workers (approvals, automatic answers, task
+  ends, exits), so a human can watch a supervisor's work without a script of their own.
+- A daemon started by `comos mcp` stops after a while with no connections and no workers, so a
+  daemon left on a temporary `COMOS_HOME` (a test, a CLI run with an inherited home) ends.
+- Test daemons stop through a drop guard, so a panicking test cannot leave one running.
+
 ## 10. Loop and cost safety
 
 Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
@@ -415,7 +511,10 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
   SHA-256 fingerprint, paired on both machines with `comos pair`. No CA and no hostname checks:
   the fingerprint is the only thing trusted. No listener until a host is paired, and only if
   `[mesh] listen` is set. A paired host can message and wake agents here, with the same limits
-  and wake prompt as a local peer; it cannot use the control plane (spawn, dispatch, approve).
+  and wake prompt as a local peer. It cannot use the control plane (spawn, dispatch, approve)
+  unless this machine paired it with `--control` (section 9.6, off by default and cleared by
+  pairing again without it). Give it only to a host you would give a shell here: it can start
+  agents in any directory and approve their permission requests.
 
 ## 12. Wire protocol
 
@@ -430,16 +529,15 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | Piece | As built |
 |---|---|
 | Identity | `$COMOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `comos hosts` shows its fingerprint |
-| Pairing | `comos pair <label> <fingerprint> [--addr ip:port]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
+| Pairing | `comos pair <label> <fingerprint> [--addr ip:port] [--control]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
 | Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
-| Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `ping` |
+| Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `control {method, params}` -> `{ok, result}` (section 9.6); `ping` |
 | Routing | An address with a host goes to the outbox. The receiver sets `from` to its own label for the sender, drops the host from `to`, then routes it as a local send (live, else wake for an ask). Only direct peers; no relaying |
 | Delivery | At-least-once: an envelope leaves the `outbox` table only when the peer answered for it; a dropped connection keeps it for the next one. The receiver dedupes by id. A refusal (no live endpoint for a tell, hop limit, expired) comes back to the local sender as an `error` message on the thread |
 | Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$COMOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
 | Shutdown | SIGTERM or Ctrl-C closes the mesh connections, so peers see the host go at once rather than at the idle timeout |
 
-Not built yet: relaying through a third host, the control plane across hosts, aliases, file
-attachments across hosts.
+Not built yet: relaying through a third host, aliases, file attachments across hosts.
 
 ## 13. Crates
 
@@ -471,6 +569,7 @@ clap, tracing, thiserror. quinn, rustls (ring) and rcgen for the mesh.
 | 3 | control plane: persistent workers, dispatch, watch, steer, approve, cancel, tiers | an Opus supervisor dispatches to a Haiku worker of each kind, approves one permission prompt, cancels one task. Done 2026-11-27: Claude Code on `claude-opus-5-5`, using only the comos tools, ran all five fast-tier workers to done, approved codex's `touch`, cancelled a claude task and killed every worker; checked from the daemon's task and event records |
 | 4 | mesh over QUIC | claude on the Mac asks pi on the VPS and gets the reply. Done 2026-11-27: `claude -p` (Haiku) on the Mac, using only the comos tools, asked `pi@@vps`; the VPS woke pi on its fast tier (`opencode-go/claude-haiku-5-5`) and the reply `391` came back from `pi.work.2@vps` on the same thread. The reverse also passed: claude on the VPS asked `claude@@mac`, which has no listener (NAT), over the connection the Mac dialed |
 | 5 | hooks for live nudges per agent | a live session answers an ask without the user typing. Done 2026-11-27: `claude -p` (Haiku), using only the comos tools, asked `claude@live`, an idle interactive Claude Code session started beside a live pi session in the same terminal; its `asyncRewake` hook woke it and the reply `210` came back from `claude.live.1` with no typing. Live pi and opencode sessions also answered asks while idle, and Codex and agy answered asks that arrived mid-turn through their Stop hooks |
+| 6 | event-driven supervision (9.6) and lifecycle, handover, approval policy (9.7) | a supervisor runs real workers using only phase 6 features. Done 2026-11-28 on the installed build: opencode and pi workers, each in its own git worktree, ran tasks with done checks under `policy: worktree`; every result reached the supervisor as mail on the task's thread (`comos_wait`, no `comos_watch` polling); pi's task was handed over to agy with a handoff note and agy's check passed; usage was recorded for opencode, pi and agy; after a daemon restart both workers resumed their sessions (opencode recalled its earlier change), the killed pi stayed down, no worker process was orphaned, and agy's shell call was answered by the policy (`approval_auto`). Built by ComOS workers (claude, codex, agy) supervised through ComOS |
 
 ## 15. Decisions
 

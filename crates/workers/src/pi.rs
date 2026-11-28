@@ -8,7 +8,17 @@
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, compact, str_at};
+use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at};
+
+/// Pi puts the usage of one model call on each assistant `message_end`.
+fn call_usage(u: &Value) -> Usage {
+    Usage {
+        input_tokens: count(u, "input"),
+        output_tokens: count(u, "output"),
+        cached_tokens: count(u, "cacheRead") + count(u, "cacheWrite"),
+        cost_usd: u.pointer("/cost/total").and_then(Value::as_f64),
+    }
+}
 
 pub struct Pi {
     model: Option<String>,
@@ -17,6 +27,8 @@ pub struct Pi {
     turn: Turn,
     next: u64,
     error: Option<String>,
+    resume: Option<String>,
+    session: Option<String>,
 }
 
 impl Pi {
@@ -28,6 +40,8 @@ impl Pi {
             turn: Turn::default(),
             next: 0,
             error: None,
+            resume: spec.resume.clone(),
+            session: None,
         }
     }
 
@@ -45,8 +59,15 @@ impl Pi {
 }
 
 impl Protocol for Pi {
+    fn is_busy(&self) -> bool {
+        self.turn.busy
+    }
+
     fn args(&self) -> Vec<String> {
         let mut a = vec!["--mode".to_owned(), "rpc".to_owned()];
+        if let Some(s) = &self.resume {
+            a.extend(["--session-id".into(), s.clone()]);
+        }
         if let Some(m) = &self.model {
             let m = match &self.effort {
                 Some(e) if !m.contains(':') => format!("{m}:{e}"),
@@ -62,11 +83,17 @@ impl Protocol for Pi {
     }
 
     fn on_start(&mut self, out: &mut Out) {
-        out.event(Event::Ready { session: None });
+        self.send(json!({"type":"get_state"}), out);
     }
 
     fn on_line(&mut self, msg: Value, out: &mut Out) {
         match str_at(&msg, "/type") {
+            Some("response") if str_at(&msg, "/command") == Some("get_state") => {
+                self.session = str_at(&msg, "/data/sessionId").map(str::to_owned);
+                out.event(Event::Ready {
+                    session: self.session.clone(),
+                });
+            }
             Some("response") => {
                 if msg.get("success") == Some(&json!(false))
                     && str_at(&msg, "/command") == Some("prompt")
@@ -74,13 +101,16 @@ impl Protocol for Pi {
                     let e = str_at(&msg, "/error")
                         .unwrap_or("prompt rejected")
                         .to_owned();
-                    if let Some(next) = self.turn.end(Outcome::Failed, e, out) {
+                    if let Some(next) = self.turn.end(Outcome::Failed, e, None, out) {
                         self.prompt(next, out);
                     }
                 }
             }
             Some("message_end") if str_at(&msg, "/message/role") == Some("assistant") => {
                 let m = msg.get("message").cloned().unwrap_or(Value::Null);
+                if self.turn.busy {
+                    Usage::merge(&mut self.turn.usage, m.get("usage").map(call_usage));
+                }
                 if str_at(&m, "/stopReason") == Some("error") {
                     self.error = Some(str_at(&m, "/errorMessage").unwrap_or("error").to_owned());
                 }
@@ -110,7 +140,7 @@ impl Protocol for Pi {
                     (false, Some(e)) => (Outcome::Failed, e),
                     (false, None) => (Outcome::Done, std::mem::take(&mut self.turn.text)),
                 };
-                if let Some(next) = self.turn.end(outcome, text, out) {
+                if let Some(next) = self.turn.end(outcome, text, None, out) {
                     self.prompt(next, out);
                 }
             }
@@ -131,10 +161,13 @@ impl Protocol for Pi {
         match cmd {
             Command::Prompt(t) => self.prompt(t, out),
             Command::Cancel if self.turn.busy => {
+                self.turn.after = None;
                 self.turn.cancelling = true;
                 self.send(json!({ "type": "abort" }), out);
             }
-            Command::Cancel => {}
+            Command::Cancel => {
+                self.turn.after = None;
+            }
             Command::Steer(t) if self.turn.busy => {
                 self.send(json!({ "type": "steer", "message": t }), out);
                 out.event(Event::Note {
@@ -152,7 +185,7 @@ impl Protocol for Pi {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tests::{Step, run, spec};
+    use crate::tests::{Step, captured, run, spec, usage, usages};
     use comos_proto::AgentKind;
 
     #[test]
@@ -179,11 +212,11 @@ mod tests {
             .iter()
             .map(|w| w["type"].as_str().unwrap_or("").to_owned())
             .collect();
-        assert_eq!(types, ["prompt", "prompt", "steer", "abort"]);
+        assert_eq!(types, ["get_state", "prompt", "prompt", "steer", "abort"]);
         let ends: Vec<_> = events
             .iter()
             .filter_map(|e| match e {
-                Event::TurnEnded { outcome, text } => Some((*outcome, text.clone())),
+                Event::TurnEnded { outcome, text, .. } => Some((*outcome, text.clone())),
                 _ => None,
             })
             .collect();
@@ -215,7 +248,38 @@ mod tests {
         );
         assert!(events.contains(&Event::TurnEnded {
             outcome: Outcome::Failed,
-            text: "Refresh token expired".into()
+            text: "Refresh token expired".into(),
+            usage: None,
         }));
+    }
+
+    #[test]
+    fn usage_from_captured_message_end_lines_is_summed_per_turn() {
+        let mut p = Pi::new(&spec(AgentKind::Pi));
+        let lines = captured(include_str!("../tests/fixtures/pi-usage.jsonl"));
+        let settled = || Step::Line(json!({ "type": "agent_settled", "aborted": false }));
+        // The first turn made two model calls: the tool call, then the answer.
+        let got = usages(
+            &run(
+                &mut p,
+                vec![
+                    Step::Cmd(Command::Prompt("one".into())),
+                    Step::Line(lines[0].clone()),
+                    Step::Line(lines[1].clone()),
+                    settled(),
+                    Step::Cmd(Command::Prompt("two".into())),
+                    Step::Line(lines[2].clone()),
+                    settled(),
+                ],
+            )
+            .1,
+        );
+        assert_eq!(
+            got,
+            [
+                Some(usage(6, 53, 26_201, Some(0.0))),
+                Some(usage(4, 5, 13_147, Some(0.0))),
+            ]
+        );
     }
 }

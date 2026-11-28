@@ -59,13 +59,41 @@ pub struct Task {
     pub prompt: String,
     /// `supervisor` or `human`: who may answer the worker's permission requests.
     pub approvals: String,
+    /// Optional automatic approval policy, such as `worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
     /// queued, running, awaiting_approval, done, cancelled, failed
     pub state: String,
     pub result: Option<String>,
+    pub usage: Option<serde_json::Value>,
+    pub check: Option<String>,
+    /// The worker's final text after a cancel with wrap-up. DESIGN.md section 9.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff: Option<String>,
+    /// The task this one took over from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_from: Option<Uuid>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Worker {
+    pub name: String,
+    pub kind: AgentKind,
+    pub project: String,
+    pub cwd: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub supervisor: String,
+    pub session: Option<String>,
+    pub worktree: Option<String>,
+    pub branch: Option<String>,
+    pub exited: bool,
+    #[serde(with = "time::serde::rfc3339")]
+    pub started_at: OffsetDateTime,
 }
 
 impl Task {
@@ -96,8 +124,25 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         supervisor: row.get("supervisor")?,
         prompt: row.get("prompt")?,
         approvals: row.get("approvals")?,
+        policy: row.get("policy")?,
         state: row.get("state")?,
         result: row.get("result")?,
+        usage: row
+            .get::<_, Option<String>>("usage")?
+            .map(|s| serde_json::from_str(&s).unwrap_or(serde_json::Value::Null)),
+        check: row.get("check")?,
+        handoff: row.get("handoff")?,
+        handed_from: row
+            .get::<_, Option<String>>("handed_from")?
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?,
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -123,6 +168,9 @@ pub struct Host {
     /// Where to dial it. `None` for a host that only dials in (behind NAT).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub addr: Option<String>,
+    /// Whether this host may control the workers on this machine (DESIGN.md section 9.6).
+    #[serde(default)]
+    pub control: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub paired_at: OffsetDateTime,
 }
@@ -158,10 +206,20 @@ CREATE TABLE IF NOT EXISTS tasks (
     supervisor TEXT NOT NULL,
     prompt     TEXT NOT NULL,
     approvals  TEXT NOT NULL,
+    policy     TEXT,
     state      TEXT NOT NULL,
     result     TEXT,
+    usage      TEXT,
+    \"check\"    TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    handoff     TEXT,
+    handed_from TEXT
+);
+CREATE TABLE IF NOT EXISTS workers (
+ name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
+ model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
+ worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -176,7 +234,8 @@ CREATE TABLE IF NOT EXISTS hosts (
     label       TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL UNIQUE,
     addr        TEXT,
-    paired_at   TEXT NOT NULL
+    paired_at   TEXT NOT NULL,
+    control     INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS outbox (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -185,6 +244,30 @@ CREATE TABLE IF NOT EXISTS outbox (
     envelope TEXT NOT NULL
 );
 ";
+
+/// Add the columns a table gained after it first shipped: `CREATE TABLE IF NOT EXISTS` leaves
+/// an older table as it is.
+fn migrate(conn: &Connection) -> Result<()> {
+    let add = |table: &str, column: &str, ty: &str| -> Result<()> {
+        let present: bool = conn.query_row(
+            "SELECT COUNT(*) FROM pragma_table_info(?1) WHERE name = ?2",
+            params![table, column],
+            |r| r.get(0),
+        )?;
+        if !present {
+            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN \"{column}\" {ty}"), [])?;
+        }
+        Ok(())
+    };
+    add("hosts", "control", "INTEGER NOT NULL DEFAULT 0")?;
+    add("workers", "worktree", "TEXT")?;
+    add("workers", "branch", "TEXT")?;
+    add("workers", "exited", "INTEGER NOT NULL DEFAULT 0")?;
+    for column in ["policy", "usage", "check", "handoff", "handed_from"] {
+        add("tasks", column, "TEXT")?;
+    }
+    Ok(())
+}
 
 fn ts(t: OffsetDateTime) -> Result<String> {
     t.format(&Rfc3339)
@@ -239,13 +322,68 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA)?;
+        migrate(&conn)?;
         Ok(Store { conn })
+    }
+
+    pub fn insert_worker(&self, w: &Worker) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64])?;
+        Ok(())
+    }
+    pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET session=COALESCE(?2, session) WHERE name=?1",
+            params![name, session],
+        )?;
+        Ok(())
+    }
+    pub fn set_worker_exited(&self, name: &str, exited: bool) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET exited = ?2 WHERE name = ?1",
+            params![name, exited as i64],
+        )?;
+        Ok(())
+    }
+    pub fn delete_worker(&self, name: &str) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM workers WHERE name=?1", params![name])?;
+        Ok(())
+    }
+    pub fn workers(&self) -> Result<Vec<Worker>> {
+        let mut stmt = self.conn.prepare("SELECT * FROM workers ORDER BY name")?;
+        let rows = stmt
+            .query_map([], |r| {
+                let kind: String = r.get("kind")?;
+                Ok(Worker {
+                    name: r.get("name")?,
+                    kind: kind.parse().map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })?,
+                    project: r.get("project")?,
+                    cwd: r.get("cwd")?,
+                    model: r.get("model")?,
+                    effort: r.get("effort")?,
+                    supervisor: r.get("supervisor")?,
+                    session: r.get("session")?,
+                    started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
+                    worktree: r.get("worktree")?,
+                    branch: r.get("branch")?,
+                    exited: r.get::<_, i64>("exited")? != 0,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     /// On daemon start no connection is open yet, so no endpoint can be live.
@@ -354,21 +492,54 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 t.id.to_string(),
                 t.worker,
                 t.supervisor,
                 t.prompt,
                 t.approvals,
+                t.policy,
                 t.state,
                 t.result,
+                t.usage.as_ref().map(serde_json::Value::to_string),
+                t.check,
                 ts(t.created_at)?,
-                ts(t.updated_at)?
+                ts(t.updated_at)?,
+                t.handoff,
+                t.handed_from.map(|id| id.to_string())
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_task_handoff(&self, id: Uuid, handoff: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET handoff = ?2 WHERE id = ?1",
+            params![id.to_string(), handoff],
+        )?;
+        Ok(())
+    }
+
+    /// Whether an unfinished task is taking over from `id`.
+    pub fn has_successor(&self, id: Uuid) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks
+             WHERE handed_from = ?1 AND state NOT IN ('done', 'cancelled', 'failed')",
+            params![id.to_string()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Replace the prompt of an unfinished task; returns whether it did.
+    pub fn set_task_prompt(&self, id: Uuid, prompt: &str, now: OffsetDateTime) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE tasks SET prompt = ?2, updated_at = ?3
+             WHERE id = ?1 AND state NOT IN ('done', 'cancelled', 'failed')",
+            params![id.to_string(), prompt, ts(now)?],
+        )?;
+        Ok(n == 1)
     }
 
     /// Move a task to `state`. A finished task never moves again; returns whether it moved.
@@ -385,6 +556,14 @@ impl Store {
             params![id.to_string(), state, result, ts(now)?],
         )?;
         Ok(n == 1)
+    }
+
+    pub fn set_task_usage(&self, id: Uuid, usage: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET usage = ?2 WHERE id = ?1",
+            params![id.to_string(), usage.to_string()],
+        )?;
+        Ok(())
     }
 
     pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
@@ -410,11 +589,11 @@ impl Store {
         Ok(rows)
     }
 
-    /// Workers die with the daemon, so on start every unfinished task has failed.
+    /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
         Ok(self.conn.execute(
             "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
-             WHERE state NOT IN ('done', 'cancelled', 'failed')",
+             WHERE state IN ('running', 'awaiting_approval')",
             params![ts(now)?],
         )?)
     }
@@ -529,12 +708,14 @@ impl Store {
             .optional()?)
     }
 
-    /// Pair a host, or update its fingerprint and address. A fingerprint names one host only.
+    /// Pair a host, or update its fingerprint, address and control flag. A fingerprint names one
+    /// host only.
     pub fn pair_host(
         &self,
         label: &str,
         fingerprint: &str,
         addr: Option<&str>,
+        control: bool,
         now: OffsetDateTime,
     ) -> Result<Host> {
         let other: Option<String> = self
@@ -551,9 +732,11 @@ impl Store {
             )));
         }
         self.conn.execute(
-            "INSERT INTO hosts (label, fingerprint, addr, paired_at) VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(label) DO UPDATE SET fingerprint = ?2, addr = ?3, paired_at = ?4",
-            params![label, fingerprint, addr, ts(now)?],
+            "INSERT INTO hosts (label, fingerprint, addr, paired_at, control)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(label) DO UPDATE SET
+                fingerprint = ?2, addr = ?3, paired_at = ?4, control = ?5",
+            params![label, fingerprint, addr, ts(now)?, control],
         )?;
         self.host(label)?
             .ok_or_else(|| StoreError::Invalid(format!("host {label} vanished")))
@@ -574,15 +757,16 @@ impl Store {
     }
 
     pub fn hosts(&self) -> Result<Vec<Host>> {
-        let mut st = self
-            .conn
-            .prepare("SELECT label, fingerprint, addr, paired_at FROM hosts ORDER BY label")?;
+        let mut st = self.conn.prepare(
+            "SELECT label, fingerprint, addr, paired_at, control FROM hosts ORDER BY label",
+        )?;
         let rows = st.query_map([], |r| {
             Ok(Host {
                 label: r.get(0)?,
                 fingerprint: r.get(1)?,
                 addr: r.get(2)?,
                 paired_at: parse_ts(&r.get::<_, String>(3)?)?,
+                control: r.get(4)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -715,6 +899,125 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<(String, String, Option<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_rows_persist_session_and_delete_on_kill() {
+        let s = Store::open_in_memory().expect("open");
+        let worker = Worker {
+            name: "claude.project.w1".into(),
+            kind: AgentKind::Claude,
+            project: "project".into(),
+            cwd: "/tmp/project".into(),
+            model: Some("haiku".into()),
+            effort: None,
+            supervisor: "human".into(),
+            session: None,
+            worktree: None,
+            branch: None,
+            exited: false,
+            started_at: now(),
+        };
+        s.insert_worker(&worker).expect("insert worker");
+        s.worker_session(&worker.name, Some("session-1"))
+            .expect("set session");
+        assert_eq!(
+            s.workers().expect("workers")[0].session.as_deref(),
+            Some("session-1")
+        );
+        s.worker_session(&worker.name, None)
+            .expect("retain session");
+        assert_eq!(
+            s.workers().expect("workers")[0].session.as_deref(),
+            Some("session-1")
+        );
+        s.set_worker_exited(&worker.name, true)
+            .expect("mark exited");
+        assert!(s.workers().expect("workers")[0].exited);
+        s.insert_worker(&worker).expect("respawn clears exited");
+        assert!(!s.workers().expect("workers")[0].exited);
+        s.delete_worker(&worker.name).expect("delete worker");
+        assert!(s.workers().expect("workers").is_empty());
+    }
+
+    #[test]
+    fn migrates_worker_table_without_worktree_columns() {
+        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        {
+            let conn = Connection::open(&path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE workers (
+                    name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    cwd TEXT NOT NULL,
+                    model TEXT,
+                    effort TEXT,
+                    supervisor TEXT NOT NULL,
+                    session TEXT,
+                    started_at TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy workers table");
+            conn.execute(
+                "INSERT INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    "claude.project.w1",
+                    "claude",
+                    "project",
+                    "/tmp/project",
+                    "claude-haiku-5-5",
+                    Option::<String>::None,
+                    "human",
+                    Some("sess-old"),
+                    ts(now()).expect("ts"),
+                ],
+            )
+            .expect("insert legacy worker");
+        }
+
+        let store = Store::open(&path).expect("open and migrate");
+        let existing = store.workers().expect("read migrated workers");
+        assert_eq!(existing.len(), 1);
+        assert_eq!(existing[0].name, "claude.project.w1");
+        assert_eq!(existing[0].worktree, None);
+        assert_eq!(existing[0].branch, None);
+        assert!(!existing[0].exited);
+
+        let wt_worker = Worker {
+            name: "claude.project.w2".into(),
+            kind: AgentKind::Claude,
+            project: "project".into(),
+            cwd: "/tmp/project/.comos/worktrees/claude.project.w2".into(),
+            model: Some("claude-haiku-5-5".into()),
+            effort: None,
+            supervisor: "human".into(),
+            session: None,
+            worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
+            branch: Some("comos/claude.project.w2".into()),
+            exited: false,
+            started_at: now(),
+        };
+        store.insert_worker(&wt_worker).expect("insert wt worker");
+        store
+            .set_worker_exited(&wt_worker.name, true)
+            .expect("mark wt worker exited");
+        drop(store);
+
+        let reopened = Store::open(&path).expect("reopen migrated store");
+        let all = reopened.workers().expect("read all workers");
+        assert_eq!(all.len(), 2);
+        assert_eq!(
+            all[1].worktree.as_deref(),
+            Some("/tmp/project/.comos/worktrees/claude.project.w2")
+        );
+        assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
+        assert!(all[1].exited);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}-wal", path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", path.display()));
+    }
     use comos_proto::{Address, MessageKind};
 
     fn now() -> OffsetDateTime {
@@ -864,8 +1167,13 @@ mod tests {
             supervisor: "claude.x.1".into(),
             prompt: "p".into(),
             approvals: "supervisor".into(),
+            policy: Some("worktree".into()),
             state: "queued".into(),
             result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -881,8 +1189,12 @@ mod tests {
         );
         let got = s.task(t.id).expect("q").expect("task");
         assert_eq!(
-            (got.state.as_str(), got.result.as_deref()),
-            ("done", Some("ok"))
+            (
+                got.state.as_str(),
+                got.result.as_deref(),
+                got.policy.as_deref()
+            ),
+            ("done", Some("ok"), Some("worktree"))
         );
 
         let a = s
@@ -912,6 +1224,46 @@ mod tests {
     }
 
     #[test]
+    fn an_old_database_gains_the_task_columns_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let id = Uuid::now_v7();
+        {
+            // The tasks table as comosd made it before usage and the done check.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 state TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO tasks VALUES (?1, 'w', 's', 'p', 'human', 'done', 'r', ?2, ?2)",
+                params![id.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        for _ in 0..2 {
+            let s = Store::open(&path).expect("migrate");
+            let t = s.task(id).expect("task").expect("row");
+            assert_eq!((t.result.as_deref(), t.check), (Some("r"), None));
+        }
+        let s = Store::open(&path).expect("open");
+        let usage = serde_json::json!({ "input_tokens": 1 });
+        s.set_task_usage(id, &usage).expect("usage");
+        assert_eq!(s.task(id).expect("task").expect("row").usage, Some(usage));
+        let mut t = s.task(id).expect("task").expect("row");
+        t.id = Uuid::now_v7();
+        t.check = Some("true".into());
+        s.insert_task(&t).expect("insert");
+        assert_eq!(
+            s.task(t.id).expect("task").expect("row").check.as_deref(),
+            Some("true")
+        );
+    }
+
+    #[test]
     fn unfinished_tasks_fail_on_restart() {
         let s = Store::open_in_memory().expect("open");
         let mut t = Task {
@@ -920,8 +1272,13 @@ mod tests {
             supervisor: "s".into(),
             prompt: "p".into(),
             approvals: "supervisor".into(),
+            policy: None,
             state: "running".into(),
             result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -929,7 +1286,14 @@ mod tests {
         t.id = Uuid::now_v7();
         t.state = "done".into();
         s.insert_task(&t).expect("insert");
+        t.id = Uuid::now_v7();
+        t.state = "queued".into();
+        s.insert_task(&t).expect("queued");
         assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        assert_eq!(
+            s.task(t.id).expect("queued row").expect("queued").state,
+            "queued"
+        );
     }
 
     #[test]
@@ -941,15 +1305,90 @@ mod tests {
     }
 
     #[test]
+    fn old_hosts_table_gains_the_control_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE hosts (label TEXT PRIMARY KEY, fingerprint TEXT NOT NULL UNIQUE,
+                addr TEXT, paired_at TEXT NOT NULL);
+             INSERT INTO hosts VALUES ('vps', 'ff', NULL, '2026-11-27T00:00:00Z');",
+        )
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let h = s.host("vps").expect("q").expect("kept");
+        assert!(!h.control, "an old pairing gets no control");
+    }
+
+    #[test]
+    fn old_tasks_table_gains_the_handover_columns() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                state TEXT NOT NULL, result TEXT, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL);
+             INSERT INTO tasks VALUES ('01a21b40-a065-74c0-a26c-2d66e70b43b2', 'w', 's', 'p',
+                'supervisor', 'done', 'ok', '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');",
+        )
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let mut t = s.tasks(1).expect("q").remove(0);
+        assert_eq!((&t.handoff, t.handed_from), (&None, None));
+        let old = t.id;
+        s.set_task_handoff(old, "note").expect("handoff");
+        let got = s.task(old).expect("q").expect("task");
+        assert_eq!(got.handoff.as_deref(), Some("note"));
+        assert!(!s.set_task_prompt(old, "late", now()).expect("finished"));
+        t.id = Uuid::now_v7();
+        t.state = "queued".into();
+        t.handed_from = Some(old);
+        s.insert_task(&t).expect("insert");
+        assert!(s.set_task_prompt(t.id, "full", now()).expect("prompt"));
+        let got = s.task(t.id).expect("q").expect("task");
+        assert_eq!((got.prompt.as_str(), got.handed_from), ("full", Some(old)));
+        assert!(s.has_successor(old).expect("pending"));
+        s.set_task_state(t.id, "done", None, now()).expect("done");
+        assert!(!s.has_successor(old).expect("finished"));
+    }
+
+    #[test]
+    fn old_tasks_table_gains_the_policy_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        let id = Uuid::now_v7();
+        conn.execute_batch(&format!(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, worker TEXT NOT NULL, supervisor TEXT NOT NULL,
+                prompt TEXT NOT NULL, approvals TEXT NOT NULL, state TEXT NOT NULL,
+                result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks VALUES ('{id}', 'w', 's', 'p', 'supervisor', 'done', NULL,
+                '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');"
+        ))
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let got = s.task(id).expect("q").expect("kept");
+        assert_eq!(got.policy, None);
+    }
+
+    #[test]
     fn hosts_pair_unpair_and_outbox_order() {
         let s = Store::open_in_memory().expect("open");
         let now = OffsetDateTime::now_utc();
         let fp = "a".repeat(64);
-        s.pair_host("vps", &fp, Some("1.2.3.4:7443"), now)
+        let h = s
+            .pair_host("vps", &fp, Some("1.2.3.4:7443"), true, now)
             .expect("pair");
-        assert!(s.pair_host("other", &fp, None, now).is_err());
-        let h = s.pair_host("vps", &fp, None, now).expect("re-pair");
-        assert_eq!(h.addr, None);
+        assert!(h.control);
+        assert!(s.pair_host("other", &fp, None, false, now).is_err());
+        let h = s.pair_host("vps", &fp, None, false, now).expect("re-pair");
+        assert_eq!((h.addr, h.control), (None, false));
         let a = Envelope::new(
             "claude.x.1".parse().expect("a"),
             "pi@@vps".parse().expect("a"),

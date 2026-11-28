@@ -17,7 +17,7 @@ and supervise each other's work, in every direction, on one machine or across ma
 - **Mesh.** Daemons on two machines pair over QUIC with pinned certificates, so `pi@@vps` reaches
   a Pi on another machine.
 
-Status: phases 0 to 5 of [docs/DESIGN.md](docs/DESIGN.md) are built and checked against the real
+Status: phases 0 to 6 of [docs/DESIGN.md](docs/DESIGN.md) are built and checked against the real
 CLIs.
 
 ## Install
@@ -102,11 +102,35 @@ From an agent through `comos_spawn`, `comos_dispatch`, `comos_watch`, `comos_ste
 comos spawn --kind codex --tier fast           # -> codex.myproject.w1
 comos dispatch codex.myproject.w1 "add a test for parse()"
 comos watch <task>                             # events until the task ends
+comos approvals                                # open permission requests (--json for scripts)
 comos approve <request_id> --allow             # or --deny --note "why"
 comos cancel <task>
 comos status
 comos kill codex.myproject.w1
 ```
+
+An agent supervisor gets a message when its task ends or needs approval. To reach **you**, for
+workers spawned from the CLI and tasks dispatched with `approvals: human`, set a command in
+`~/.comos/config.toml`. It runs for each such event (a task ends or needs approval, a CLI
+worker exits) with one JSON object on stdin: `worker`, `task`, `kind` (`approval_needed`,
+`turn_ended` or `exited`), `text`, plus `request_id` or `outcome` when there is one. It is
+killed after 30 s. The daemon reads the config when it starts, so restart it after a change.
+
+On macOS, to show a notification:
+
+```toml
+[notify]
+command = ["/bin/sh", "-c", """
+event=$(cat)
+field() { printf %s "$event" | plutil -extract "$1" raw -o - -; }
+exec osascript -e 'on run argv
+  display notification (item 1 of argv) with title "ComOS" subtitle (item 2 of argv)
+end run' "$(field text)" "$(field worker)"
+"""]
+```
+
+Pass `--worktree` (or `worktree: true` in `comos_spawn`) to start a worker on its own branch.
+Worktrees go under `<repo>/.comos/worktrees`, so add `.comos/` to your repository's `.gitignore`.
 
 ## Across machines
 
@@ -122,6 +146,19 @@ comos pair mac <mac fingerprint>
 comos pair vps <vps fingerprint> --addr 203.0.113.7:7443
 comos hosts                                    # vps: connected
 comos peers --host vps
+```
+
+A paired host can message and wake agents, but not control workers. To allow that, pair it with
+`--control` on the machine that runs the workers (pairing again without it takes it away):
+
+```sh
+# on the VPS: the Mac may control my workers
+comos pair mac <mac fingerprint> --control
+
+# on the Mac (--cwd is a directory on the VPS)
+comos spawn --host vps --kind claude --tier fast --cwd /home/me/work   # -> claude.work.w1@vps
+comos dispatch claude.work.w1@vps "run the tests"
+comos watch <task> --host vps
 ```
 
 On a server, run the daemon as a service so it survives reboots, for example a systemd user unit

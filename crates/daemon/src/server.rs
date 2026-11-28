@@ -17,9 +17,11 @@ use tokio::sync::{Notify, Semaphore};
 use tokio::time::Instant;
 use uuid::Uuid;
 
+mod check;
 mod control;
 mod mesh;
 mod nudge;
+mod policy;
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -58,6 +60,8 @@ struct Daemon {
     mesh: mesh::MeshState,
     /// Which endpoint a hook belongs to, and the armed idle watches (DESIGN.md section 8).
     nudges: nudge::NudgeState,
+    /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
+    policy_hold: Vec<regex::Regex>,
 }
 
 /// What a wake needs, decided while the store lock is held.
@@ -102,13 +106,21 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
     }
 
     let cfg = Config::load(&paths.config()).map_err(ServeError::Config)?;
+    let policy_hold = policy::compile_hold(&cfg.policy.hold)
+        .map_err(|e| ServeError::Config(format!("policy.hold: {e}")))?;
     let exe = std::env::current_exe()?;
     let store = Store::open(&paths.db())?;
     let stale = store.mark_all_idle()?;
+    let persisted_workers = store.workers()?;
+    let queued_tasks = store
+        .tasks(10000)?
+        .into_iter()
+        .filter(|t| t.state == "queued")
+        .collect::<Vec<_>>();
     let lost = store.fail_unfinished_tasks(OffsetDateTime::now_utc())?;
     if lost > 0 {
         eprintln!(
-            "comosd: {lost} unfinished tasks failed: their workers ended with the last daemon"
+            "comosd: {lost} running tasks failed: their workers ended with the last daemon"
         );
     }
     eprintln!(
@@ -129,8 +141,11 @@ pub async fn serve(paths: Paths) -> Result<(), ServeError> {
         workers: Mutex::new(HashMap::new()),
         mesh,
         nudges: nudge::NudgeState::default(),
+        policy_hold,
     });
     daemon.start_mesh()?;
+    daemon.restore_workers(persisted_workers);
+    daemon.restore_queued(queued_tasks);
 
     let mut term =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -308,15 +323,8 @@ impl Daemon {
             }
             "log" => self.log(params(req.params)?),
             "nudge" => self.nudge(params(req.params)?).await,
-            "spawn" => self.spawn_worker(params(req.params)?),
-            "dispatch" => self.dispatch_task(params(req.params)?),
-            "status" => self.status(params(req.params)?),
-            "tasks" => self.tasks(params(req.params)?),
-            "watch" => self.watch(params(req.params)?).await,
-            "steer" => self.steer(params(req.params)?),
-            "approve" => self.approve(params(req.params)?),
-            "cancel" => self.cancel(params(req.params)?),
-            "kill" => self.kill_worker(params(req.params)?),
+            method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
+            "approvals" => self.approvals(),
             other => Err(RpcError::method_not_found(other)),
         }
     }

@@ -22,6 +22,18 @@
 //! [mesh]                # DESIGN.md section 12.1
 //! listen = "0.0.0.0:7443"   # accept paired hosts here; no listener until a host is paired
 //! workdir = "/home/me/work" # cwd for a bare kind woken by a remote ask (default $COMOS_HOME/work)
+//!
+//! [notify]              # DESIGN.md section 9.6: reach the human
+//! # Run for each event of a `human` approvals task or a human-supervised (CLI) worker: a task
+//! # ends, needs approval, or such a worker exits. The event is one JSON object on stdin:
+//! # worker, task, kind (approval_needed, turn_ended, exited), text, and request_id or outcome
+//! # when there is one. Killed after 30 s.
+//! command = ["/home/me/bin/comos-notify"]
+//!
+//! [policy]              # DESIGN.md section 9.7: approval policy hold rules
+//! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
+//! # supervisor instead of allowing automatically.
+//! hold = ["\\bgit\\s+push\\b"]
 //! ```
 
 use std::collections::HashMap;
@@ -77,9 +89,69 @@ pub struct MeshConfig {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NotifyConfig {
+    /// Program and arguments; empty means no notification.
+    pub command: Vec<String>,
+}
+
+/// Approval policy settings (DESIGN.md section 9.7).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PolicyConfig {
+    /// Regexes matched against shell commands; any match holds the request for the supervisor.
+    pub hold: Vec<String>,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        PolicyConfig {
+            hold: default_hold_rules(),
+        }
+    }
+}
+
+/// Default hold regexes for `[policy] hold` (DESIGN.md section 9.7).
+pub fn default_hold_rules() -> Vec<String> {
+    default_hold_rules_with_home(std::env::var("HOME").ok().as_deref())
+}
+
+pub(crate) fn default_hold_rules_with_home(home: Option<&str>) -> Vec<String> {
+    let comos_rule = match home.filter(|h| !h.is_empty()) {
+        Some(h) => {
+            let escaped = regex::escape(h.trim_end_matches('/'));
+            format!(
+                r#"(?:^|[\s;|&(=:'"])(?:~|\$HOME|\$\{{HOME\}}|{escaped})/\.comos(?:/|$|[\s;|&)'":])"#
+            )
+        }
+        None => {
+            r#"(?:^|[\s;|&(=:'"])(?:~|\$HOME|\$\{HOME\})/\.comos(?:/|$|[\s;|&)'":])"#.to_owned()
+        }
+    };
+    vec![
+        r"\bgit\s+(?:-[Cc]\s+\S+\s+|--\S+(?:=\S+)?\s+)*push\b".into(),
+        r#"(?:^|[\s;|&(/'"])gh\s+"#.into(),
+        r"\bsudo\b".into(),
+        r"\b(?:curl|wget)\b[^;&\n]*\|\s*(?:\S*/)?(?:env\s+)?(?:ba|z|da|k|a)?sh\b".into(),
+        r"\breset\b[^;\n]*--hard\b".into(),
+        r#"\brm\s+(?:-[a-zA-Z0-9-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s+-\S+)*\s+['"]?/"#
+            .into(),
+        r"\bkill\b".into(),
+        r"\bpkill\b".into(),
+        r"\bkillall\b".into(),
+        r"\bssh\b".into(),
+        r"\blaunchctl\b".into(),
+        r"\bsystemctl\b".into(),
+        comos_rule,
+    ]
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub mesh: MeshConfig,
+    pub notify: NotifyConfig,
+    pub policy: PolicyConfig,
     pub wake: WakeConfig,
     pub limits: Limits,
     pub programs: HashMap<AgentKind, String>,
@@ -215,5 +287,15 @@ mod tests {
     fn rejects_unknown_kinds_and_tiers() {
         assert!(toml::from_str::<Config>("[tiers.gpt]\nfast = {}\n").is_err());
         assert!(toml::from_str::<Config>("[tiers.claude]\nturbo = {}\n").is_err());
+    }
+
+    #[test]
+    fn policy_config_defaults_and_override() {
+        let def = Config::default();
+        assert!(!def.policy.hold.is_empty());
+        let custom: Config =
+            toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
+        assert_eq!(custom.policy.hold, vec!["custom-rule"]);
+        assert!(toml::from_str::<Config>("[policy]\nunknown = []\n").is_err());
     }
 }

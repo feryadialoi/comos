@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -165,6 +165,355 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
 
     drop(a);
     drop(b);
+    stop_daemon(&a_home);
+    stop_daemon(&b_home);
+}
+
+/// Two paired, connected daemons: `a` (called `mac` on b) dials `b` (called `vps` on a), which
+/// lets nobody control its workers yet. Returns both homes, and `a`'s fingerprint to pair it
+/// again.
+fn paired(dir: &Path, b_config: &str) -> (PathBuf, PathBuf, String) {
+    let (a_home, b_home) = (dir.join("a"), dir.join("b"));
+    let port = free_udp_port();
+    for (h, extra) in [
+        (&a_home, String::new()),
+        (
+            &b_home,
+            format!("[mesh]\nlisten = \"127.0.0.1:{port}\"\n{b_config}"),
+        ),
+    ] {
+        std::fs::create_dir_all(h).expect("home");
+        std::fs::write(
+            h.join("config.toml"),
+            format!("[wake]\nenabled = false\n{extra}"),
+        )
+        .expect("config");
+    }
+    let fp = |h: &Path| {
+        comos(h, &["hosts"])["fingerprint"]
+            .as_str()
+            .expect("fp")
+            .to_owned()
+    };
+    let (a_fp, b_fp) = (fp(&a_home), fp(&b_home));
+    comos(&b_home, &["pair", "mac", &a_fp]);
+    comos(
+        &a_home,
+        &["pair", "vps", &b_fp, "--addr", &format!("127.0.0.1:{port}")],
+    );
+    until("a to connect to vps", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    (a_home, b_home, a_fp)
+}
+
+/// Call a tool that must fail, and return what it said.
+fn refused(m: &mut Mcp, tool: &str, args: Value) -> String {
+    let r = m.request("tools/call", json!({ "name": tool, "arguments": args }));
+    assert_eq!(r["isError"], json!(true), "{tool}: {r}");
+    r["content"][0]["text"].as_str().unwrap_or("").to_owned()
+}
+
+fn names(list: &Value, key: &str) -> Vec<String> {
+    list.as_array()
+        .expect("list")
+        .iter()
+        .map(|w| w[key].as_str().expect("name").to_owned())
+        .collect()
+}
+
+#[test]
+fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Workers here are `false`: a real process that exits at once. Who may see and control a
+    // worker does not depend on it running, and no agent CLI is started.
+    let (a_home, b_home, a_fp) = paired(dir.path(), "[programs]\nclaude = \"false\"\n");
+    let (own, theirs) = (dir.path().join("own"), dir.path().join("theirs"));
+    std::fs::create_dir_all(&own).expect("cwd");
+    std::fs::create_dir_all(&theirs).expect("cwd");
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let mut b = Mcp::start(&b_home, "pi", "q", dir.path());
+    let local = comos(
+        &b_home,
+        &[
+            "spawn",
+            "--kind",
+            "claude",
+            "--cwd",
+            theirs.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(local["name"], json!("claude.theirs.w1"));
+
+    // Without the flag every control call is refused.
+    assert_eq!(
+        host(&comos(&b_home, &["hosts"]), "mac")["control"],
+        json!(false)
+    );
+    let task = "01a21b37-d815-7636-884e-d765b99e9c61";
+    for (tool, args) in [
+        (
+            "comos_spawn",
+            json!({ "host": "vps", "kind": "claude", "cwd": own }),
+        ),
+        (
+            "comos_dispatch",
+            json!({ "worker": "claude.theirs.w1@vps", "prompt": "x" }),
+        ),
+        ("comos_status", json!({ "host": "vps" })),
+        (
+            "comos_watch",
+            json!({ "host": "vps", "task": task, "timeout_s": 0 }),
+        ),
+        (
+            "comos_steer",
+            json!({ "host": "vps", "task": task, "text": "x" }),
+        ),
+        (
+            "comos_approve",
+            json!({ "host": "vps", "request_id": "r", "allow": true }),
+        ),
+        ("comos_cancel", json!({ "host": "vps", "task": task })),
+        ("comos_kill", json!({ "worker": "claude.theirs.w1@vps" })),
+    ] {
+        let said = refused(&mut a, tool, args);
+        assert!(said.starts_with("control_not_allowed"), "{tool}: {said}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        .args(["tasks", "--host", "vps"])
+        .env("COMOS_HOME", &a_home)
+        .output()
+        .expect("run comos");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("control_not_allowed"),
+        "{out:?}"
+    );
+    // The same host still messages as before.
+    let sent = a.tool("comos_ask", json!({ "to": "pi.q.1@vps", "text": "hi" }));
+    let got = b.tool(
+        "comos_wait",
+        json!({ "thread": sent["thread"], "timeout_s": 20 }),
+    );
+    assert_eq!(got["messages"][0]["from"], json!("claude.p.1@mac"), "{got}");
+
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    assert_eq!(
+        host(&comos(&b_home, &["hosts"]), "mac")["control"],
+        json!(true)
+    );
+
+    // mac sees none of the worker that vps's own human supervises, and cannot touch it.
+    let before = a.tool("comos_status", json!({ "host": "vps" }));
+    assert_eq!(before["items"], json!([]), "{before}");
+    for (tool, args) in [
+        (
+            "comos_dispatch",
+            json!({ "worker": "claude.theirs.w1@vps", "prompt": "x" }),
+        ),
+        ("comos_kill", json!({ "worker": "claude.theirs.w1@vps" })),
+    ] {
+        let said = refused(&mut a, tool, args);
+        assert!(said.contains("supervised by human"), "{tool}: {said}");
+    }
+
+    // The caller's cwd means nothing on vps, so it must be given.
+    let said = refused(
+        &mut a,
+        "comos_spawn",
+        json!({ "host": "vps", "kind": "claude" }),
+    );
+    assert!(said.contains("cwd is required"), "{said}");
+    let spawned = a.tool(
+        "comos_spawn",
+        json!({ "host": "vps", "kind": "claude", "cwd": own }),
+    );
+    assert_eq!(spawned["name"], json!("claude.own.w1@vps"), "{spawned}");
+    assert_eq!(spawned["supervisor"], json!("claude.p.1@mac"));
+
+    let seen = a.tool("comos_status", json!({ "host": "vps" }));
+    assert_eq!(names(&seen["items"], "name"), ["claude.own.w1@vps"]);
+    let one = a.tool("comos_status", json!({ "worker": "claude.own.w1@vps" }));
+    assert_eq!(names(&one["items"], "name"), ["claude.own.w1@vps"]);
+    assert_eq!(
+        names(&comos(&a_home, &["status", "--host", "vps"]), "name"),
+        ["claude.own.w1@vps"]
+    );
+    assert_eq!(
+        names(&comos(&b_home, &["status"]), "name"),
+        ["claude.own.w1", "claude.theirs.w1"]
+    );
+
+    // Another session on mac is another supervisor.
+    let mut other = Mcp::start(&a_home, "claude", "p", dir.path());
+    let said = refused(
+        &mut other,
+        "comos_kill",
+        json!({ "worker": "claude.own.w1@vps" }),
+    );
+    assert!(said.contains("supervised by claude.p.1@mac"), "{said}");
+    a.tool("comos_kill", json!({ "worker": "claude.own.w1@vps" }));
+
+    // Pairing again without the flag takes control away.
+    comos(&b_home, &["pair", "mac", &a_fp]);
+    let said = refused(&mut a, "comos_status", json!({ "host": "vps" }));
+    assert!(said.starts_with("control_not_allowed"), "{said}");
+
+    drop((a, b, other));
+    stop_daemon(&a_home);
+    stop_daemon(&b_home);
+}
+
+#[test]
+fn remote_human_supervisor_gets_notified_over_mesh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a_home, b_home) = (dir.path().join("a"), dir.path().join("b"));
+    let events = dir.path().join("events");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&a_home).expect("a_home");
+    std::fs::create_dir_all(&b_home).expect("b_home");
+    std::fs::create_dir_all(&events).expect("events");
+    std::fs::create_dir_all(&work).expect("work");
+
+    let script = dir.path().join("notify.sh");
+    std::fs::write(&script, "cat > \"$1/.$$\" && mv \"$1/.$$\" \"$1/$$.json\"\n").expect("script");
+    let port = free_udp_port();
+    std::fs::write(
+        a_home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n[notify]\ncommand = [\"/bin/sh\", \"{}\", \"{}\"]\n",
+            script.display(),
+            events.display(),
+        ),
+    )
+    .expect("a config");
+    std::fs::write(
+        b_home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n[mesh]\nlisten = \"127.0.0.1:{port}\"\n[programs]\nclaude = \"/usr/bin/false\"\n"
+        ),
+    )
+    .expect("b config");
+
+    let fp = |h: &Path| {
+        comos(h, &["hosts"])["fingerprint"]
+            .as_str()
+            .expect("fp")
+            .to_owned()
+    };
+    let (a_fp, b_fp) = (fp(&a_home), fp(&b_home));
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    comos(
+        &a_home,
+        &["pair", "vps", &b_fp, "--addr", &format!("127.0.0.1:{port}")],
+    );
+    until("a to connect to vps", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+
+    // CLI on `a` (human) spawns a worker on `vps`; `false` exits 1 right away.
+    let spawned = comos(
+        &a_home,
+        &[
+            "spawn",
+            "--host",
+            "vps",
+            "--kind",
+            "claude",
+            "--cwd",
+            work.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(spawned["name"], json!("claude.work.w1@vps"), "{spawned}");
+    assert_eq!(spawned["supervisor"], json!("human@mac"), "{spawned}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let notified = loop {
+        let found = std::fs::read_dir(&events)
+            .expect("events dir")
+            .map(|f| f.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .map(|p| {
+                let text = std::fs::read_to_string(p).expect("event file");
+                serde_json::from_str::<Value>(&text).expect("event json")
+            })
+            .find(|e| e["kind"] == json!("exited"));
+        if let Some(ev) = found {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "no remote exited notification");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(notified["worker"], json!("claude.work.w1@vps"), "{notified}");
+    assert_eq!(notified["host"], json!("vps"), "{notified}");
+    assert_eq!(notified["task"], Value::Null, "{notified}");
+    assert!(
+        notified["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("worker claude.work.w1: exited") && t.contains("exit code 1")),
+        "{notified}"
+    );
+
+    stop_daemon(&a_home);
+    stop_daemon(&b_home);
+}
+
+#[test]
+#[ignore = "runs a real claude worker on the fast tier and spends tokens"]
+fn a_remote_supervisor_spawns_a_real_worker_and_gets_its_task_done() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a_home, b_home, a_fp) = paired(dir.path(), "");
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+
+    let spawned = a.tool(
+        "comos_spawn",
+        json!({ "host": "vps", "kind": "claude", "tier": "fast", "cwd": cwd }),
+    );
+    let worker = spawned["name"].clone();
+    assert_eq!(worker, json!("claude.work.w1@vps"), "{spawned}");
+    let sent = a.tool(
+        "comos_dispatch",
+        json!({ "worker": worker, "prompt": "Do not use any tools. Reply with exactly: remote-ok" }),
+    );
+    assert_eq!(sent["worker"], worker, "{sent}");
+
+    let mut since = json!(0);
+    let mut kinds = Vec::new();
+    let end = Instant::now() + Duration::from_secs(300);
+    let task = loop {
+        assert!(Instant::now() < end, "task did not finish: {kinds:?}");
+        let r = a.tool(
+            "comos_watch",
+            json!({ "host": "vps", "task": sent["task"], "since": since, "timeout_s": 50 }),
+        );
+        for e in r["events"].as_array().expect("events") {
+            assert_eq!(e["worker"], worker, "{e}");
+            kinds.push(e["kind"].clone());
+        }
+        since = r["cursor"].clone();
+        let state = r["task"]["state"].as_str().unwrap_or("");
+        if matches!(state, "done" | "cancelled" | "failed") && kinds.contains(&json!("turn_ended"))
+        {
+            break r["task"].clone();
+        }
+    };
+    eprintln!("task: {task}\nevents: {kinds:?}");
+    assert_eq!(task["state"], json!("done"), "{task}");
+    assert!(
+        task["result"]
+            .as_str()
+            .is_some_and(|r| r.contains("remote-ok")),
+        "{task}"
+    );
+    assert_eq!(task["worker"], worker);
+    assert_eq!(task["supervisor"], json!("claude.p.1@mac"));
+    let tasks = comos(&a_home, &["tasks", "--host", "vps"]);
+    assert_eq!(names(&tasks, "worker"), ["claude.work.w1@vps"], "{tasks}");
+    a.tool("comos_kill", json!({ "worker": worker }));
+
+    drop(a);
     stop_daemon(&a_home);
     stop_daemon(&b_home);
 }
