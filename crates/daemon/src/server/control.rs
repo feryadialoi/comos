@@ -236,9 +236,13 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
             (
                 "needs approval",
                 format!(
-                    "tool: {}\ndetail: {}\nrequest_id: {id}\n{answer}",
+                    "tool: {}\ndetail: {}\nrequest_id: {id}\n{held}{answer}",
                     field("tool"),
                     field("detail"),
+                    held = match data["held_by_policy"].as_str() {
+                        Some(why) => format!("held by the worktree policy: {why}\n"),
+                        None => String::new(),
+                    },
                 ),
             )
         }
@@ -711,6 +715,8 @@ impl Daemon {
                     return;
                 };
                 let task_row = self.store().task(task).ok().flatten();
+                // Why the policy left this one to the supervisor, shown in the mail.
+                let mut held = None;
                 if task_row
                     .as_ref()
                     .and_then(|t| t.policy.as_deref())
@@ -720,26 +726,29 @@ impl Daemon {
                         .workers()
                         .get(name)
                         .map(|w| (w.info.cwd.clone(), w.commands.clone()));
-                    if let Some((cwd, commands)) = worker_ctx
-                        && let policy::Decision::Allow(rule) = policy::decide(
+                    if let Some((cwd, commands)) = worker_ctx {
+                        match policy::decide(
                             std::path::Path::new(&cwd),
                             &tool,
                             &detail,
                             &self.policy_hold,
-                        )
-                    {
-                        let _ = commands.send(Command::Answer {
-                            request,
-                            allow: true,
-                            note: None,
-                        });
-                        self.event(
-                            Some(task),
-                            name,
-                            "approval_auto",
-                            json!({ "tool": tool, "detail": detail, "rule": rule }),
-                        );
-                        return;
+                        ) {
+                            policy::Decision::Allow(rule) => {
+                                let _ = commands.send(Command::Answer {
+                                    request,
+                                    allow: true,
+                                    note: None,
+                                });
+                                self.event(
+                                    Some(task),
+                                    name,
+                                    "approval_auto",
+                                    json!({ "tool": tool, "detail": detail, "rule": rule }),
+                                );
+                                return;
+                            }
+                            policy::Decision::Ask(reason) => held = Some(reason),
+                        }
                     }
                 }
                 let public = Uuid::now_v7().to_string();
@@ -768,7 +777,7 @@ impl Daemon {
                     Some(task),
                     name,
                     "approval_needed",
-                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor }),
+                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor, "held_by_policy": held }),
                 );
             }
             Event::TurnEnded {
@@ -1610,6 +1619,18 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn held_approval_mail_says_why_the_policy_held_it() {
+        let data = serde_json::json!({ "request_id": "r1", "tool": "Bash", "detail": "git push",
+            "approvals": "supervisor", "held_by_policy": "matched hold rule: git push" });
+        let text = super::mail_text(None, "w", "approval_needed", &data).expect("mail");
+        assert!(text.contains("held by the worktree policy: matched hold rule: git push"), "{text}");
+        let data = serde_json::json!({ "request_id": "r1", "tool": "Bash", "detail": "x",
+            "approvals": "supervisor" });
+        let text = super::mail_text(None, "w", "approval_needed", &data).expect("mail");
+        assert!(!text.contains("worktree policy"), "{text}");
+    }
+
     #[test]
     fn a_worker_in_a_comos_worktree_is_named_after_the_repo() {
         assert_eq!(super::project_of("/w/e2e/.comos/worktrees/pi.e2e.w1"), "e2e");
