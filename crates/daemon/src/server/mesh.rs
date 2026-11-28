@@ -406,6 +406,22 @@ impl Daemon {
                     Err(e) => refusal(&store_err(e)),
                 }
             }
+            Some("notify") => match req.get("event").filter(|e| e.is_object()).cloned() {
+                Some(mut event) => {
+                    if let Some(w) = event.get("worker").and_then(Value::as_str) {
+                        let base = w.split_once('@').map_or(w, |(n, _)| n);
+                        event["worker"] = json!(format!("{base}@{from}"));
+                    }
+                    event["host"] = json!(from);
+                    self.notify_human(event);
+                    json!({ "ok": true })
+                }
+                None => json!({
+                    "ok": false,
+                    "reason": "bad_event",
+                    "message": "event must be a JSON object",
+                }),
+            },
             Some("ping") => json!({ "ok": true }),
             other => {
                 json!({ "ok": false, "reason": "unknown_op", "message": format!("{other:?}") })
@@ -527,6 +543,18 @@ impl Daemon {
         let mut answer = v["result"].take();
         qualify(method, &mut answer, host);
         Ok(answer)
+    }
+
+    /// Forward a `[notify]` event to `human@<host>` over the mesh (DESIGN.md section 9.7).
+    pub(super) fn notify_remote_human(self: &Arc<Self>, host: &str, event: Value) {
+        let d = self.clone();
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            let req = json!({ "op": "notify", "event": event });
+            if let Err(e) = d.ask_host(&host, &req, Duration::from_secs(15)).await {
+                eprintln!("comosd: could not notify human@{host}: {}", e.message);
+            }
+        });
     }
 
     /// Send `host` one request now and return its answer; a refusal becomes an error.

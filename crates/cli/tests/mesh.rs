@@ -364,6 +364,100 @@ fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
 }
 
 #[test]
+fn remote_human_supervisor_gets_notified_over_mesh() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a_home, b_home) = (dir.path().join("a"), dir.path().join("b"));
+    let events = dir.path().join("events");
+    let work = dir.path().join("work");
+    std::fs::create_dir_all(&a_home).expect("a_home");
+    std::fs::create_dir_all(&b_home).expect("b_home");
+    std::fs::create_dir_all(&events).expect("events");
+    std::fs::create_dir_all(&work).expect("work");
+
+    let script = dir.path().join("notify.sh");
+    std::fs::write(&script, "cat > \"$1/.$$\" && mv \"$1/.$$\" \"$1/$$.json\"\n").expect("script");
+    let port = free_udp_port();
+    std::fs::write(
+        a_home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n[notify]\ncommand = [\"/bin/sh\", \"{}\", \"{}\"]\n",
+            script.display(),
+            events.display(),
+        ),
+    )
+    .expect("a config");
+    std::fs::write(
+        b_home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n[mesh]\nlisten = \"127.0.0.1:{port}\"\n[programs]\nclaude = \"/usr/bin/false\"\n"
+        ),
+    )
+    .expect("b config");
+
+    let fp = |h: &Path| {
+        comos(h, &["hosts"])["fingerprint"]
+            .as_str()
+            .expect("fp")
+            .to_owned()
+    };
+    let (a_fp, b_fp) = (fp(&a_home), fp(&b_home));
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    comos(
+        &a_home,
+        &["pair", "vps", &b_fp, "--addr", &format!("127.0.0.1:{port}")],
+    );
+    until("a to connect to vps", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+
+    // CLI on `a` (human) spawns a worker on `vps`; `false` exits 1 right away.
+    let spawned = comos(
+        &a_home,
+        &[
+            "spawn",
+            "--host",
+            "vps",
+            "--kind",
+            "claude",
+            "--cwd",
+            work.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(spawned["name"], json!("claude.work.w1@vps"), "{spawned}");
+    assert_eq!(spawned["supervisor"], json!("human@mac"), "{spawned}");
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let notified = loop {
+        let found = std::fs::read_dir(&events)
+            .expect("events dir")
+            .map(|f| f.expect("entry").path())
+            .filter(|p| p.extension().is_some_and(|e| e == "json"))
+            .map(|p| {
+                let text = std::fs::read_to_string(p).expect("event file");
+                serde_json::from_str::<Value>(&text).expect("event json")
+            })
+            .find(|e| e["kind"] == json!("exited"));
+        if let Some(ev) = found {
+            break ev;
+        }
+        assert!(Instant::now() < deadline, "no remote exited notification");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(notified["worker"], json!("claude.work.w1@vps"), "{notified}");
+    assert_eq!(notified["host"], json!("vps"), "{notified}");
+    assert_eq!(notified["task"], Value::Null, "{notified}");
+    assert!(
+        notified["text"]
+            .as_str()
+            .is_some_and(|t| t.contains("worker claude.work.w1: exited") && t.contains("exit code 1")),
+        "{notified}"
+    );
+
+    stop_daemon(&a_home);
+    stop_daemon(&b_home);
+}
+
+#[test]
 #[ignore = "runs a real claude worker on the fast tier and spends tokens"]
 fn a_remote_supervisor_spawns_a_real_worker_and_gets_its_task_done() {
     let dir = tempfile::tempdir().expect("tempdir");

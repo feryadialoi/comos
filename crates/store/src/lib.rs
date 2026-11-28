@@ -59,6 +59,9 @@ pub struct Task {
     pub prompt: String,
     /// `supervisor` or `human`: who may answer the worker's permission requests.
     pub approvals: String,
+    /// Optional automatic approval policy, such as `worktree`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<String>,
     /// queued, running, awaiting_approval, done, cancelled, failed
     pub state: String,
     pub result: Option<String>,
@@ -121,6 +124,7 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         supervisor: row.get("supervisor")?,
         prompt: row.get("prompt")?,
         approvals: row.get("approvals")?,
+        policy: row.get("policy")?,
         state: row.get("state")?,
         result: row.get("result")?,
         usage: row
@@ -202,6 +206,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     supervisor TEXT NOT NULL,
     prompt     TEXT NOT NULL,
     approvals  TEXT NOT NULL,
+    policy     TEXT,
     state      TEXT NOT NULL,
     result     TEXT,
     usage      TEXT,
@@ -258,7 +263,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "worktree", "TEXT")?;
     add("workers", "branch", "TEXT")?;
     add("workers", "exited", "INTEGER NOT NULL DEFAULT 0")?;
-    for column in ["usage", "check", "handoff", "handed_from"] {
+    for column in ["policy", "usage", "check", "handoff", "handed_from"] {
         add("tasks", column, "TEXT")?;
     }
     Ok(())
@@ -487,14 +492,15 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 t.id.to_string(),
                 t.worker,
                 t.supervisor,
                 t.prompt,
                 t.approvals,
+                t.policy,
                 t.state,
                 t.result,
                 t.usage.as_ref().map(serde_json::Value::to_string),
@@ -1161,6 +1167,7 @@ mod tests {
             supervisor: "claude.x.1".into(),
             prompt: "p".into(),
             approvals: "supervisor".into(),
+            policy: Some("worktree".into()),
             state: "queued".into(),
             result: None,
             usage: None,
@@ -1182,8 +1189,12 @@ mod tests {
         );
         let got = s.task(t.id).expect("q").expect("task");
         assert_eq!(
-            (got.state.as_str(), got.result.as_deref()),
-            ("done", Some("ok"))
+            (
+                got.state.as_str(),
+                got.result.as_deref(),
+                got.policy.as_deref()
+            ),
+            ("done", Some("ok"), Some("worktree"))
         );
 
         let a = s
@@ -1261,6 +1272,7 @@ mod tests {
             supervisor: "s".into(),
             prompt: "p".into(),
             approvals: "supervisor".into(),
+            policy: None,
             state: "running".into(),
             result: None,
             usage: None,
@@ -1342,6 +1354,27 @@ mod tests {
         assert!(s.has_successor(old).expect("pending"));
         s.set_task_state(t.id, "done", None, now()).expect("done");
         assert!(!s.has_successor(old).expect("finished"));
+    }
+
+    #[test]
+    fn old_tasks_table_gains_the_policy_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        let id = Uuid::now_v7();
+        conn.execute_batch(&format!(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, worker TEXT NOT NULL, supervisor TEXT NOT NULL,
+                prompt TEXT NOT NULL, approvals TEXT NOT NULL, state TEXT NOT NULL,
+                result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks VALUES ('{id}', 'w', 's', 'p', 'supervisor', 'done', NULL,
+                '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');"
+        ))
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let got = s.task(id).expect("q").expect("kept");
+        assert_eq!(got.policy, None);
     }
 
     #[test]

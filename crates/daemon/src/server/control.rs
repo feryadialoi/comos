@@ -101,6 +101,7 @@ pub(super) struct DispatchParams {
     worker: String,
     prompt: String,
     approvals: Option<String>,
+    policy: Option<String>,
     wall_s: Option<u64>,
     check: Option<String>,
 }
@@ -225,7 +226,9 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
         "turn_ended" => (field("outcome"), field("text").to_owned()),
         "approval_needed" => {
             let id = field("request_id");
-            let answer = if field("approvals") == HUMAN || field("supervisor") == HUMAN {
+            let sup = field("supervisor");
+            let human_sup = sup == HUMAN || sup.starts_with("human@");
+            let answer = if field("approvals") == HUMAN || human_sup {
                 "Only the human can answer it, with `comos approve` on the CLI.".to_owned()
             } else {
                 format!("Answer with comos_approve: request_id {id}, allow true or false.")
@@ -368,14 +371,22 @@ impl Daemon {
         let Some((supervisor, human_approvals)) = found else {
             return;
         };
-        if human_approvals || supervisor == HUMAN {
+        let remote_human = supervisor
+            .split_once('@')
+            .and_then(|(name, host)| (name == HUMAN).then_some(host));
+        if human_approvals || supervisor == HUMAN || remote_human.is_some() {
             let mut event = json!({ "worker": worker, "task": task, "kind": kind, "text": text });
             for key in ["request_id", "outcome"] {
                 if let Some(v) = data.get(key) {
                     event[key] = v.clone();
                 }
             }
-            self.notify_human(event);
+            if human_approvals || supervisor == HUMAN {
+                self.notify_human(event.clone());
+            }
+            if let Some(host) = remote_human {
+                self.notify_remote_human(host, event);
+            }
         }
         let mut env = Envelope::new(
             Address::Endpoint {
@@ -397,7 +408,7 @@ impl Daemon {
 
     /// Run the `[notify]` command, if any, with `event` as JSON on its stdin. It runs on its
     /// own task, so it never blocks the daemon; a failure is only logged.
-    fn notify_human(&self, event: Value) {
+    pub(super) fn notify_human(&self, event: Value) {
         let Some((program, args)) = self.cfg.notify.command.split_first() else {
             return;
         };
@@ -689,6 +700,38 @@ impl Daemon {
                     eprintln!("comosd: {name} asked approval outside a task");
                     return;
                 };
+                let task_row = self.store().task(task).ok().flatten();
+                if task_row
+                    .as_ref()
+                    .and_then(|t| t.policy.as_deref())
+                    == Some("worktree")
+                {
+                    let worker_ctx = self
+                        .workers()
+                        .get(name)
+                        .map(|w| (w.info.cwd.clone(), w.commands.clone()));
+                    if let Some((cwd, commands)) = worker_ctx
+                        && let policy::Decision::Allow(rule) = policy::decide(
+                            std::path::Path::new(&cwd),
+                            &tool,
+                            &detail,
+                            &self.policy_hold,
+                        )
+                    {
+                        let _ = commands.send(Command::Answer {
+                            request,
+                            allow: true,
+                            note: None,
+                        });
+                        self.event(
+                            Some(task),
+                            name,
+                            "approval_auto",
+                            json!({ "tool": tool, "detail": detail, "rule": rule }),
+                        );
+                        return;
+                    }
+                }
                 let public = Uuid::now_v7().to_string();
                 if let Some(w) = self.workers().get_mut(name) {
                     w.approvals.insert(
@@ -702,11 +745,7 @@ impl Daemon {
                     );
                     w.info.state = "awaiting_approval";
                 }
-                let (approvals, supervisor) = self
-                    .store()
-                    .task(task)
-                    .ok()
-                    .flatten()
+                let (approvals, supervisor) = task_row
                     .map(|t| (t.approvals, t.supervisor))
                     .unwrap_or_default();
                 let _ = self.store().set_task_state(
@@ -997,6 +1036,11 @@ impl Daemon {
                 "approvals must be supervisor or human",
             ));
         }
+        if let Some(policy) = p.policy.as_deref()
+            && policy != "worktree"
+        {
+            return Err(RpcError::invalid_params("policy must be worktree"));
+        }
         {
             let workers = self.workers();
             let w = workers.get(&p.worker).ok_or_else(|| {
@@ -1017,6 +1061,7 @@ impl Daemon {
             supervisor: p.caller.clone(),
             prompt: p.prompt.clone(),
             approvals,
+            policy: p.policy.clone(),
             state: "queued".into(),
             result: None,
             usage: None,
@@ -1424,6 +1469,7 @@ impl Daemon {
             supervisor,
             prompt: old.prompt.clone(),
             approvals: old.approvals.clone(),
+            policy: old.policy.clone(),
             state: "queued".into(),
             result: None,
             usage: None,

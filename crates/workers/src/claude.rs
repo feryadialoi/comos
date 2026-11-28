@@ -98,6 +98,26 @@ fn deny(id: &str, why: &str) -> Value {
         "response": { "behavior": "deny", "message": why } } })
 }
 
+fn approval_detail(input: &Value) -> String {
+    let full = compact(input);
+    if full.chars().count() <= 300 || !full.ends_with("...") {
+        return full;
+    }
+    if let Some(obj) = input.as_object() {
+        for key in ["file_path", "notebook_path"] {
+            if let Some(p) = obj.get(key).and_then(Value::as_str) {
+                return json!({ key: p }).to_string();
+            }
+        }
+        if let Some(cmd) = obj.get("command").and_then(Value::as_str)
+            && cmd.chars().count() <= 2000
+        {
+            return json!({ "command": cmd }).to_string();
+        }
+    }
+    full
+}
+
 impl Protocol for Claude {
     fn is_busy(&self) -> bool {
         self.turn.busy
@@ -169,7 +189,7 @@ impl Protocol for Claude {
                     out.event(Event::ApprovalNeeded {
                         request: id.clone(),
                         tool: str_at(&req, "/tool_name").unwrap_or("tool").to_owned(),
-                        detail: compact(&input),
+                        detail: approval_detail(&input),
                     });
                     self.perms.insert(id, input);
                 } else {
