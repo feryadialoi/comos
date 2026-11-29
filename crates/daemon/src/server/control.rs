@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
+use comos_proto::Limits;
 use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -31,6 +32,8 @@ pub(super) struct WorkerSlot {
     check: Option<oneshot::Sender<()>>,
     /// Public approval id -> the open request.
     approvals: HashMap<String, Approval>,
+    /// Who is above it, as [`comos_store::Worker::lineage`].
+    lineage: Vec<String>,
     /// The tier and model asked for at spawn, for a successor of the same kind.
     choice: ModelChoice,
     /// The running task being cancelled with wrap-up.
@@ -44,18 +47,87 @@ pub(super) struct Workers {
     slots: HashMap<String, WorkerSlot>,
     /// Names no new worker may have, whatever the slots say: a spawn's, from when it is chosen
     /// until its worker has a slot, and an exiting worker's, until its end is recorded (its
-    /// stored row and its supervisor are found by name).
-    reserved: HashSet<String>,
+    /// stored row and its supervisor are found by name). A spawn's holds the lineage of the
+    /// worker to come, which the limits count; an exiting worker's holds none.
+    reserved: HashMap<String, Option<Vec<String>>>,
 }
 
 impl Workers {
-    /// Reserve `name`, if no worker has it or is about to.
-    fn reserve(&mut self, name: &str) -> bool {
+    /// Reserve `name` for a worker below `lineage`, if no worker has it or is about to. Fails
+    /// when `limits` leave no room for that worker. One step under the lock, so of two spawns
+    /// only one can have the last place.
+    fn reserve(
+        &mut self,
+        name: &str,
+        lineage: &[String],
+        limits: &Limits,
+    ) -> Result<bool, RpcError> {
+        self.check_limits(lineage, limits)?;
         let held = self
             .slots
             .get(name)
             .is_some_and(|w| w.info.state != "exited");
-        !held && self.reserved.insert(name.to_owned())
+        if held || self.reserved.contains_key(name) {
+            return Ok(false);
+        }
+        self.reserved.insert(name.to_owned(), Some(lineage.to_vec()));
+        Ok(true)
+    }
+
+    /// The lineage of a worker `supervisor` spawns. A supervisor that is no worker, as any on a
+    /// paired host is, is the root.
+    fn lineage_under(&self, supervisor: &str) -> Vec<String> {
+        let pending = self.reserved.get(supervisor).and_then(Option::as_ref);
+        let above = pending.or_else(|| self.slots.get(supervisor).map(|w| &w.lineage));
+        let mut lineage = above.cloned().unwrap_or_default();
+        lineage.push(supervisor.to_owned());
+        lineage
+    }
+
+    /// DESIGN.md section 10: depth, then the live workers of the supervisor, then of the
+    /// machine. A spawn under way counts as the worker it will be.
+    fn check_limits(&self, lineage: &[String], limits: &Limits) -> Result<(), RpcError> {
+        let supervisor = lineage.last().map_or("", String::as_str);
+        let depth = lineage.len();
+        if depth > usize::from(limits.max_depth) {
+            return Err(refused(
+                "depth_limit",
+                format!(
+                    "a new worker under {supervisor} would be at depth {depth}, over max_depth \
+                     {}: {} > new worker",
+                    limits.max_depth,
+                    lineage.join(" > ")
+                ),
+            ));
+        }
+        let live = self.slots.values().filter(|w| w.info.state != "exited");
+        let pending = self.reserved.values().flatten();
+        let supervisors: Vec<&str> = live
+            .map(|w| w.info.supervisor.as_str())
+            .chain(pending.filter_map(|l| l.last().map(String::as_str)))
+            .collect();
+        let own = supervisors.iter().filter(|s| **s == supervisor).count();
+        if own >= usize::from(limits.max_workers_per_supervisor) {
+            return Err(refused(
+                "supervisor_limit",
+                format!(
+                    "{supervisor} has {own} live workers, and max_workers_per_supervisor is \
+                     {}; kill one first",
+                    limits.max_workers_per_supervisor
+                ),
+            ));
+        }
+        if supervisors.len() >= usize::from(limits.max_workers) {
+            return Err(refused(
+                "machine_limit",
+                format!(
+                    "this machine has {} live workers, and max_workers is {}; one must end first",
+                    supervisors.len(),
+                    limits.max_workers
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn release(&mut self, name: &str) {
@@ -108,6 +180,10 @@ pub(super) struct WorkerInfo {
     worktree: Option<String>,
     branch: Option<String>,
     supervisor: String,
+    /// 1 when the supervisor is no worker, else one more than the supervisor's.
+    depth: usize,
+    /// The supervisor at the top of its chain, whose subtree the token budget is of.
+    root: String,
     /// starting, idle, busy, checking, awaiting_approval, exited
     state: &'static str,
     current_task: Option<Uuid>,
@@ -124,6 +200,37 @@ impl WorkerInfo {
     fn stamp(&self) -> String {
         self.model.clone().unwrap_or_default()
     }
+}
+
+/// Where a new worker goes in the supervision tree.
+enum Under {
+    /// Spawned by this supervisor.
+    Supervisor(String),
+    /// Takes over from a worker of this lineage: the same supervisor, at the same depth.
+    Lineage(Vec<String>),
+}
+
+/// A refusal by a limit of DESIGN.md section 10. The message starts with the reason, as an MCP
+/// tool's error is only the message.
+fn refused(reason: &str, why: String) -> RpcError {
+    RpcError::app(reason, format!("{reason}: {why}"))
+}
+
+/// The lineage of a row older than the column, from the stored rows above it.
+fn stored_lineage(row: &comos_store::Worker, rows: &[comos_store::Worker]) -> Vec<String> {
+    let mut lineage = vec![row.supervisor.clone()];
+    while let Some(above) = rows.iter().find(|r| r.name == lineage[0]) {
+        if !above.lineage.is_empty() {
+            lineage.splice(0..0, above.lineage.iter().cloned());
+            break;
+        }
+        // A reused name can close a circle.
+        if above.supervisor == row.name || lineage.contains(&above.supervisor) {
+            break;
+        }
+        lineage.insert(0, above.supervisor.clone());
+    }
+    lineage
 }
 
 /// What a worker is steered with before a cancel with wrap-up (DESIGN.md section 9.7).
@@ -651,7 +758,8 @@ impl Daemon {
             tier: p.tier,
             model: p.model,
         };
-        to_value(self.start_worker(p.kind, cwd, choice, p.caller, p.worktree)?)
+        let under = Under::Supervisor(p.caller);
+        to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree)?)
     }
 
     /// Start a new worker: name it, give it a worktree when asked, persist it, launch it.
@@ -660,18 +768,30 @@ impl Daemon {
         kind: AgentKind,
         cwd: String,
         choice: ModelChoice,
-        supervisor: String,
+        under: Under,
         worktree: bool,
     ) -> Result<WorkerInfo, RpcError> {
+        let lineage = match under {
+            Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
+            Under::Lineage(lineage) => lineage,
+        };
+        let supervisor = lineage.last().cloned().unwrap_or_default();
+        // The store is not read under the workers lock. A spawn uses no tokens, so spawns
+        // side by side cannot pass the budget between them.
+        self.check_budget(lineage.first().unwrap_or(&supervisor))?;
         let project = project_of(&cwd);
         let model = self.cfg.model_for(kind, &choice);
         let root = if worktree { Some(repo_root(&cwd)?) } else { None };
         // The first name that can be reserved and, for a worktree, whose directory and branch
         // are not left over from an earlier worker.
-        let name = (1u32..)
-            .map(|n| format!("{kind}.{project}.w{n}"))
-            .find(|n| self.reserve_name(n, root.as_deref()))
-            .unwrap_or_default();
+        let mut n = 0u32;
+        let name = loop {
+            n += 1;
+            let name = format!("{kind}.{project}.w{n}");
+            if self.reserve_name(&name, &lineage, root.as_deref())? {
+                break name;
+            }
+        };
         let row = comos_store::Worker {
             name: name.clone(),
             kind,
@@ -680,6 +800,7 @@ impl Daemon {
             model: model.model.clone(),
             effort: model.effort.clone(),
             supervisor,
+            lineage,
             session: None,
             worktree: None,
             branch: None,
@@ -691,17 +812,67 @@ impl Daemon {
             .inspect_err(|_| self.workers().release(&name))
     }
 
-    /// Reserve `name` for a spawn, which with `root` needs a fresh worktree there.
-    fn reserve_name(&self, name: &str, root: Option<&str>) -> bool {
-        if !self.workers().reserve(name) {
-            return false;
+    /// Reserve `name` for a spawn below `lineage`, which with `root` needs a fresh worktree
+    /// there. An error is a limit that leaves no room, whatever the name.
+    fn reserve_name(
+        &self,
+        name: &str,
+        lineage: &[String],
+        root: Option<&str>,
+    ) -> Result<bool, RpcError> {
+        if !self.workers().reserve(name, lineage, &self.cfg.limits)? {
+            return Ok(false);
         }
         // git runs outside the workers lock; the reservation keeps the name meanwhile.
         let usable = root.is_none_or(|r| worktree_free(r, name));
         if !usable {
             self.workers().release(name);
         }
-        usable
+        Ok(usable)
+    }
+
+    /// Refuse more work under `root` once its subtree is over `subtree_token_budget`. The
+    /// subtrees below it are parts of its own, so none of them can be over while it is not.
+    fn check_budget(&self, root: &str) -> Result<(), RpcError> {
+        let Some(budget) = self.cfg.limits.subtree_token_budget else {
+            return Ok(());
+        };
+        let used = self.store().root_tokens(root).map_err(store_err)?;
+        if used > budget {
+            return Err(refused(
+                "budget_exceeded",
+                format!(
+                    "the workers under {root} have used {used} tokens, over the \
+                     subtree_token_budget of {budget}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The limits as enforced, and with a budget what each root supervisor's subtree has used.
+    pub(super) fn limits(&self) -> RpcResult {
+        let limits = &self.cfg.limits;
+        let mut used = HashMap::new();
+        if limits.subtree_token_budget.is_some() {
+            let roots: HashSet<String> = self
+                .workers()
+                .values()
+                .map(|w| w.info.root.clone())
+                .collect();
+            let store = self.store();
+            for root in roots {
+                let tokens = store.root_tokens(&root).map_err(store_err)?;
+                used.insert(root, tokens);
+            }
+        }
+        Ok(json!({
+            "max_depth": limits.max_depth,
+            "max_workers_per_supervisor": limits.max_workers_per_supervisor,
+            "max_workers": limits.max_workers,
+            "subtree_token_budget": limits.subtree_token_budget,
+            "subtree_tokens": used,
+        }))
     }
 
     /// Everything of a spawn that can fail, for a `row` whose name is reserved: make its
@@ -739,9 +910,16 @@ impl Daemon {
     }
 
     pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
-        for row in rows {
+        // Restored workers had their place already, so no limit is checked.
+        for mut row in rows.clone() {
             if row.exited {
                 continue;
+            }
+            if row.lineage.is_empty() {
+                row.lineage = stored_lineage(&row, &rows);
+                if let Err(e) = self.store().set_worker_lineage(&row.name, &row.lineage) {
+                    eprintln!("comosd: could not store the lineage of {}: {e}", row.name);
+                }
             }
             // The tier is not stored; the model the worker ran, or was asked to, is.
             let choice = ModelChoice {
@@ -828,6 +1006,8 @@ impl Daemon {
             worktree: row.worktree.clone(),
             branch: row.branch.clone(),
             supervisor: row.supervisor.clone(),
+            depth: row.lineage.len(),
+            root: row.lineage.first().cloned().unwrap_or_default(),
             state: "starting",
             current_task: None,
             queued: 0,
@@ -851,6 +1031,7 @@ impl Daemon {
                 current_wall: None,
                 check: None,
                 approvals: HashMap::new(),
+                lineage: row.lineage.clone(),
                 choice,
                 wrapping: None,
             },
@@ -1053,7 +1234,7 @@ impl Daemon {
                 orphans: Vec::new(),
             };
         };
-        reserved.insert(name.to_owned());
+        reserved.insert(name.to_owned(), None);
         w.info.state = "exited";
         w.ready = false;
         w.approvals.clear();
@@ -1302,7 +1483,7 @@ impl Daemon {
         {
             return Err(RpcError::invalid_params("policy must be worktree"));
         }
-        {
+        let root = {
             let workers = self.workers();
             let w = workers.get(&p.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", p.worker))
@@ -1314,7 +1495,9 @@ impl Daemon {
                     format!("{} has exited", p.worker),
                 ));
             }
-        }
+            w.info.root.clone()
+        };
+        self.check_budget(&root)?;
         let now = OffsetDateTime::now_utc();
         let task = comos_store::Task {
             id: Uuid::now_v7(),
@@ -1332,7 +1515,7 @@ impl Daemon {
             created_at: now,
             updated_at: now,
         };
-        self.store().insert_task(&task).map_err(store_err)?;
+        self.insert_task(&task, &root)?;
         self.event(
             Some(task.id),
             &p.worker,
@@ -1348,6 +1531,13 @@ impl Daemon {
         }
         self.start_next(&p.worker);
         Ok(json!({ "task": task.id, "worker": p.worker }))
+    }
+
+    /// Store a new task of a worker under the root supervisor `root`.
+    fn insert_task(&self, task: &comos_store::Task, root: &str) -> Result<(), RpcError> {
+        let store = self.store();
+        store.insert_task(task).map_err(store_err)?;
+        store.set_task_root(task.id, root).map_err(store_err)
     }
 
     pub(super) fn status(&self, p: StatusParams) -> RpcResult {
@@ -1731,7 +1921,7 @@ impl Daemon {
                 format!("task {} is being handed over already", old.id),
             ));
         }
-        let (old_kind, old_cwd, choice, supervisor) = {
+        let (old_kind, old_cwd, choice, lineage) = {
             let workers = self.workers();
             let w = workers.get(&old.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", old.worker))
@@ -1740,10 +1930,10 @@ impl Daemon {
                 w.info.kind,
                 w.info.cwd.clone(),
                 w.choice.clone(),
-                w.info.supervisor.clone(),
+                w.lineage.clone(),
             )
         };
-        let (worker, supervisor) = match p.to.parse::<AgentKind>() {
+        let (worker, supervisor, root) = match p.to.parse::<AgentKind>() {
             Ok(kind) => {
                 // Another kind has its own models.
                 let choice = if kind == old_kind {
@@ -1751,8 +1941,9 @@ impl Daemon {
                 } else {
                     ModelChoice::default()
                 };
-                let info = self.start_worker(kind, old_cwd.clone(), choice, supervisor, false)?;
-                (info.name, info.supervisor)
+                let under = Under::Lineage(lineage);
+                let info = self.start_worker(kind, old_cwd.clone(), choice, under, false)?;
+                (info.name, info.supervisor, info.root)
             }
             Err(_) => {
                 if p.to == old.worker {
@@ -1760,18 +1951,23 @@ impl Daemon {
                         "to must be another worker or an agent kind",
                     ));
                 }
-                let workers = self.workers();
-                let w = workers.get(&p.to).ok_or_else(|| {
-                    RpcError::app("unknown_worker", format!("no worker {}", p.to))
-                })?;
-                Self::check_supervisor(&w.info.supervisor, &p.caller, &p.to)?;
-                if w.info.state == "exited" {
-                    return Err(RpcError::app(
-                        "worker_exited",
-                        format!("{} has exited", p.to),
-                    ));
-                }
-                (p.to.clone(), w.info.supervisor.clone())
+                let (supervisor, root) = {
+                    let workers = self.workers();
+                    let w = workers.get(&p.to).ok_or_else(|| {
+                        RpcError::app("unknown_worker", format!("no worker {}", p.to))
+                    })?;
+                    Self::check_supervisor(&w.info.supervisor, &p.caller, &p.to)?;
+                    if w.info.state == "exited" {
+                        return Err(RpcError::app(
+                            "worker_exited",
+                            format!("{} has exited", p.to),
+                        ));
+                    }
+                    (w.info.supervisor.clone(), w.info.root.clone())
+                };
+                // The successor task is a dispatch like any other.
+                self.check_budget(&root)?;
+                (p.to.clone(), supervisor, root)
             }
         };
         let now = OffsetDateTime::now_utc();
@@ -1793,7 +1989,7 @@ impl Daemon {
             created_at: now,
             updated_at: now,
         };
-        self.store().insert_task(&next).map_err(store_err)?;
+        self.insert_task(&next, &root)?;
         self.cancel(TaskParams {
             caller: p.caller.clone(),
             task: old.id,
@@ -1989,7 +2185,8 @@ mod tests {
             tier: None,
             model: Some(model.into()),
         };
-        d.start_worker(AgentKind::Claude, cwd.into(), choice, supervisor.into(), worktree)
+        let under = Under::Supervisor(supervisor.into());
+        d.start_worker(AgentKind::Claude, cwd.into(), choice, under, worktree)
             .map(|w| w.name)
     }
 
@@ -2012,6 +2209,8 @@ mod tests {
                 worktree: None,
                 branch: None,
                 supervisor: HUMAN.into(),
+                depth: 1,
+                root: HUMAN.into(),
                 state: "busy",
                 current_task: Some(current),
                 queued: 1,
@@ -2027,6 +2226,7 @@ mod tests {
             current_wall: None,
             check: None,
             approvals: HashMap::new(),
+            lineage: vec![HUMAN.into()],
             choice: ModelChoice::default(),
             wrapping: None,
         }
@@ -2181,6 +2381,46 @@ mod tests {
     }
 
     #[test]
+    fn a_spawn_under_way_holds_its_place_under_the_limits() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let (mut d, cwd) = spawning_daemon(home.path(), "true");
+        Arc::get_mut(&mut d).expect("sole owner").cfg.limits.max_workers = 1;
+        // The first spawn is held in its worktree's hook: it has a name and no worker yet.
+        let (reached, go) = (home.path().join("reached"), home.path().join("go"));
+        let hook = format!(
+            "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -e '{}' ]; do n=$((n+1)); \
+             [ $n -gt 1200 ] && exit 1; sleep 0.05; done\n",
+            reached.display(),
+            go.display(),
+        );
+        write_program(&std::path::Path::new(&cwd).join(".git/hooks/post-checkout"), &hook);
+
+        let (first, second) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let _inside = runtime.handle().enter();
+                spawn_in(&d, &cwd, "m1", HUMAN, true)
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !reached.exists() {
+                assert!(std::time::Instant::now() < deadline, "the hook never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(d.workers().is_empty(), "the first spawn has no worker yet");
+            let second = spawn_in(&d, &cwd, "m2", "claude.other.1", true);
+            std::fs::write(&go, "").expect("let the first spawn go on");
+            (first.join().expect("first spawn"), second)
+        });
+        assert_eq!(first.expect("the first has the place"), "claude.p.w1");
+        let refusal = second.expect_err("no place is left");
+        assert_eq!(refusal.reason(), Some("machine_limit"), "{refusal:?}");
+        assert!(d.workers().reserved.is_empty());
+        assert_eq!(d.workers().len(), 1);
+        assert!(!std::path::Path::new(&cwd).join(".comos/worktrees/claude.p.w2").exists());
+    }
+
+    #[test]
     fn a_spawn_that_fails_at_any_step_frees_its_name() {
         let runtime = idle_runtime();
         let _inside = runtime.enter();
@@ -2248,6 +2488,39 @@ mod tests {
         assert_eq!(name, "claude.p.w1");
         assert!(worktrees.join(&name).exists() && branch_exists());
         assert!(d.workers().reserved.is_empty());
+    }
+
+    #[test]
+    fn a_row_without_a_lineage_gets_one_from_the_rows_above_it() {
+        let row = |name: &str, supervisor: &str, lineage: &[&str]| comos_store::Worker {
+            name: name.into(),
+            kind: AgentKind::Pi,
+            project: "p".into(),
+            cwd: "/w".into(),
+            model: None,
+            effort: None,
+            supervisor: supervisor.into(),
+            lineage: lineage.iter().map(|s| s.to_string()).collect(),
+            session: None,
+            worktree: None,
+            branch: None,
+            exited: false,
+            started_at: OffsetDateTime::now_utc(),
+        };
+        let rows = [
+            row("w1", "boss", &[]),
+            row("w2", "w1", &[]),
+            row("w3", "w2", &[]),
+            row("w4", "kept", &["boss", "gone", "kept"]),
+            row("w5", "w4", &[]),
+            row("a", "b", &[]),
+            row("b", "a", &[]),
+        ];
+        let of = |i: usize| stored_lineage(&rows[i], &rows);
+        assert_eq!(of(2), ["boss", "w1", "w2"]);
+        assert_eq!(of(4), ["boss", "gone", "kept", "w4"]);
+        // A circle ends.
+        assert_eq!(of(5), ["b"]);
     }
 
     #[test]

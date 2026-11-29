@@ -547,6 +547,33 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | concurrent wakes per machine | 2 | queued |
 | wake turn wall time | 15 min | adapter kills the process, posts `error: timeout` |
 | ttl | 1 h | expired, sender gets `error: expired` |
+| worker depth (`max_depth`) | 3 | spawn refused with `depth_limit`, naming the chain |
+| live workers per supervisor (`max_workers_per_supervisor`) | 6 | spawn refused with `supervisor_limit` |
+| live workers per machine (`max_workers`) | 10 | spawn refused with `machine_limit` |
+| tokens per root supervisor (`subtree_token_budget`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage and the budget |
+
+All are keys of `[limits]` in `config.toml`. The last four bound supervision, as a worker has its
+own `comos mcp` and can spawn workers that spawn workers:
+
+- A worker's depth is 1 when its supervisor is not a worker (an agent session or `human`), else
+  its supervisor's depth plus 1. The chain is stored with the worker at its spawn, so a worker
+  above it that exits or is killed makes it no shallower.
+- A worker is live until it has exited. Depth and both counts are checked in the locked step that
+  reserves the new worker's name, and a spawn under way counts, so of two spawns only one can
+  have the last place. A refused spawn reserves nothing and makes no worktree or branch.
+- A handover's new worker is a spawn like any other, under the old worker's supervisor at its
+  depth. The old worker still counts while it wraps up.
+- A subtree's usage is every token (input, output and cached) of the tasks of all the workers
+  under a supervisor, as stored with the tasks, so exited and killed workers still count. A spawn,
+  a dispatch or a handover is refused once it is over the budget for the root of the chain; the
+  subtrees below are parts of that one. A running turn is not stopped. The usage never resets:
+  it adds up over every task the store holds for a root of that name, `human` included. Tasks
+  from before this limit are not counted.
+- A remote spawn is checked on the machine that runs the worker, where the caller
+  (`<endpoint>@<host>`) is a root.
+- These bound what goes through a worker's `comos mcp`. A worker that runs the `comos` CLI from
+  its shell acts as `human`, a root: the machine limit still holds, depth and its own subtree do
+  not.
 
 ## 11. Security
 

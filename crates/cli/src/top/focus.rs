@@ -205,10 +205,11 @@ fn card_lines(app: &App, worker: &WorkerRow, width: usize, now: i64) -> [Pieces;
         .branch
         .as_deref()
         .map_or_else(|| "no worktree".to_owned(), one_line);
-    let fourth = vec![
-        (usage_text(app, &worker.name), Style::new()),
-        (format!(" · {branch}"), dim()),
-    ];
+    let mut fourth = vec![(usage_text(app, &worker.name), Style::new())];
+    if let Some(tags) = app.limit_tags(worker) {
+        fourth.push((format!(" · {tags}"), Style::new()));
+    }
+    fourth.push((format!(" · {branch}"), dim()));
     [first, second, third, fourth]
 }
 
@@ -334,6 +335,7 @@ mod tests {
         app.apply(
             Update {
                 workers,
+                limits: None,
                 peers: Vec::new(),
                 approvals: app.approvals.clone(),
                 tasks: Some(tasks),

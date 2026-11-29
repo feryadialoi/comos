@@ -3,6 +3,7 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -221,6 +222,57 @@ fn names(list: &Value, key: &str) -> Vec<String> {
         .iter()
         .map(|w| w[key].as_str().expect("name").to_owned())
         .collect()
+}
+
+#[test]
+fn a_remote_spawn_is_limited_where_the_worker_runs_with_its_caller_as_a_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // A worker that reads its stdin until it closes and never answers: it stays up and starts
+    // no agent. It must take the CLI's flags, or it exits at once and counts against nothing.
+    let worker = dir.path().join("stays.sh");
+    std::fs::write(&worker, "#!/bin/sh\nwhile read -r line; do :; done\n").expect("script");
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // The limits are the host's that runs the worker; `mac` has the defaults.
+    let (a_home, b_home, a_fp) = paired(
+        dir.path(),
+        &format!(
+            "[limits]\nmax_depth = 1\nmax_workers_per_supervisor = 1\nmax_workers = 2\n\
+             [programs]\nclaude = \"{}\"\n",
+            worker.display()
+        ),
+    );
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    until("a to be connected again", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let args = json!({ "host": "vps", "kind": "claude", "cwd": dir.path() });
+    // Depth 1 fits a max_depth of 1: the caller over there counts as 0.
+    let spawned = a.tool("comos_spawn", args.clone());
+    assert_eq!(spawned["depth"], json!(1), "{spawned}");
+    assert_eq!(spawned["root"], json!("claude.p.1@mac"), "{spawned}");
+    let said = refused(&mut a, "comos_spawn", args.clone());
+    assert!(
+        said.starts_with("supervisor_limit: claude.p.1@mac has 1 live workers"),
+        "{said}"
+    );
+
+    // The machine limit counts every worker over there, whoever supervises it.
+    let cwd = dir.path().to_str().expect("utf8");
+    comos(&b_home, &["spawn", "--kind", "claude", "--cwd", cwd]);
+    let mut second = Mcp::start(&a_home, "claude", "p", dir.path());
+    let said = refused(&mut second, "comos_spawn", args);
+    assert!(
+        said.starts_with("machine_limit: this machine has 2 live workers"),
+        "{said}"
+    );
+    // Both were refused with the first worker still up.
+    let status = a.tool("comos_status", json!({ "host": "vps" }));
+    let items = status["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{status}");
+    assert_ne!(items[0]["state"], json!("exited"), "{status}");
 }
 
 #[test]

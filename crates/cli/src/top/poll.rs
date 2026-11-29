@@ -126,6 +126,9 @@ impl Poller {
 
     pub async fn poll(&mut self, client: &Client) -> Result<Update, String> {
         let workers = parse(call(client, "status", json!({})).await?)?;
+        // A daemon older than `limits` still shows everything else.
+        let limits = call(client, "limits", json!({})).await.ok();
+        let limits = limits.and_then(|answer| parse(answer).ok());
         let peers = parse(call(client, "peers", json!({})).await?)?;
         let approvals = parse(call(client, "approvals", json!({})).await?)?;
         let mut cursor = self.cursor;
@@ -157,6 +160,7 @@ impl Poller {
         self.tasks_read = true;
         Ok(Update {
             workers,
+            limits,
             peers,
             approvals,
             tasks,
