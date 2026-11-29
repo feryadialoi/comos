@@ -11,6 +11,7 @@ use time::UtcOffset;
 use time::format_description::well_known::Rfc3339;
 
 use super::layout;
+use super::request::{self, Refusal, Seen, Sight};
 use crate::events;
 
 /// How far back the timeline reaches.
@@ -87,6 +88,8 @@ pub struct ApprovalRow {
     pub worker: String,
     pub tool: String,
     pub detail: String,
+    /// All of the request; an older daemon does not send it.
+    pub full: Option<String>,
 }
 
 /// One event of the `events` or `watch` answer.
@@ -503,8 +506,14 @@ pub struct App {
     /// Focused cards side by side at the screen's width, for the up and down arrows.
     pub per_row: usize,
     pub mode: Mode,
+    /// What the last frame showed of each request's command or path.
+    pub seen: Seen,
+    /// The request whose whole text fills the screen.
+    pub reading: Option<String>,
     /// What the last action came to, whether it failed, and when.
     notice: Option<(String, bool, i64)>,
+    /// A shorter way to say the notice.
+    notice_short: Option<&'static str>,
     /// When a poll last put another request on the approval card.
     swapped_at: Option<i64>,
 }
@@ -531,7 +540,10 @@ impl App {
             wanted_focus: None,
             per_row: 1,
             mode: Mode::Normal,
+            seen: Seen::new(),
+            reading: None,
             notice: None,
+            notice_short: None,
             swapped_at: None,
         }
     }
@@ -583,6 +595,10 @@ impl App {
                 log.drain(..extra);
             }
         }
+        // An answered request has nothing left to read.
+        let approvals = &self.approvals;
+        self.reading
+            .take_if(|id| !approvals.iter().any(|a| a.request_id == *id));
         self.tree = Tree::build(&self.workers);
         if self.focus_root().is_none()
             && let Some(gone) = self.focus.take()
@@ -857,8 +873,11 @@ impl App {
 
     /// The request on the approval card, which `a`, `d` and `n` answer: the selected worker's
     /// oldest, else one from under the selected node, else the oldest of all. Focused, only
-    /// the selected card's.
+    /// the selected card's. While one is read whole, that one.
     pub fn card_approval(&self) -> Option<&ApprovalRow> {
+        if let Some(id) = &self.reading {
+            return self.approvals.iter().find(|a| a.request_id == *id);
+        }
         if self.focus.is_some() {
             let worker = self.selected_worker()?;
             return self.approvals.iter().find(|a| a.worker == worker.name);
@@ -1028,6 +1047,18 @@ impl App {
 
     pub fn notify(&mut self, text: String, failed: bool, now: i64) {
         self.notice = Some((text, failed, now));
+        self.notice_short = None;
+    }
+
+    fn refuse(&mut self, why: Refusal, now: i64) {
+        let (long, short) = why.words();
+        self.notify(long.into(), true, now);
+        self.notice_short = Some(short);
+    }
+
+    /// What to say instead of the notice where it does not fit.
+    pub fn notice_short(&self) -> Option<&'static str> {
+        self.notice_short
     }
 
     pub fn notice(&self, now: i64) -> Option<(&str, bool)> {
@@ -1037,8 +1068,9 @@ impl App {
             .map(|(text, failed, _)| (text.as_str(), *failed))
     }
 
-    /// The request `a`, `d` or `n` would answer, unless it has only just appeared.
-    fn answerable(&mut self, now: i64) -> Option<(String, String)> {
+    /// The request `a`, `d` or `n` would answer, unless it has only just appeared or the last
+    /// frame did not show enough of it.
+    fn answerable(&mut self, allow: bool, now: i64) -> Option<(String, String)> {
         let Some(card) = self.card_approval() else {
             let none = match self.focus {
                 Some(_) => "no approval is open on this card",
@@ -1047,6 +1079,7 @@ impl App {
             self.notify(none.into(), true, now);
             return None;
         };
+        let whole = card.full.is_some();
         let card = (card.request_id.clone(), card.worker.clone());
         if self.swapped_at.is_some_and(|at| now - at < SWAP_GUARD_MS) {
             self.notify(
@@ -1056,7 +1089,22 @@ impl App {
             );
             return None;
         }
+        let sight = self.seen.get(&card.0).copied().unwrap_or(Sight::Hidden);
+        if let Some(why) = request::refusal(sight, allow, self.reading.is_some(), whole) {
+            self.refuse(why, now);
+            return None;
+        }
         Some(card)
+    }
+
+    /// The request enter would show whole: the one on the card, when the selected worker asks
+    /// it or the screen does not show all of it.
+    fn to_read(&self) -> Option<String> {
+        let card = self.card_approval()?;
+        let selected = self.selected_worker();
+        let asks = selected.is_some_and(|w| w.name == card.worker);
+        let short = self.seen.get(&card.request_id) != Some(&Sight::Whole) || card.full.is_none();
+        (asks || short).then(|| card.request_id.clone())
     }
 
     /// The selected worker and its running task, or a note saying there is none.
@@ -1129,6 +1177,18 @@ impl App {
     }
 
     fn command(&mut self, code: KeyCode, now: i64) -> Option<Action> {
+        if self.reading.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.reading = None;
+                    self.notice = None;
+                    return None;
+                }
+                KeyCode::Char('q' | 'a' | 'd' | 'n') => {}
+                // The screen shows nothing else for a key to act on.
+                _ => return None,
+            }
+        }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
             KeyCode::Char(view @ ('g' | 'w' | 't')) if self.focus.is_none() => {
@@ -1169,9 +1229,17 @@ impl App {
                     }
                 }
             }
-            KeyCode::Enter if self.focus.is_none() => self.detail_open = !self.detail_open,
+            KeyCode::Enter => {
+                if let Some(id) = self.to_read() {
+                    self.reading = Some(id);
+                    // What the last screen refused says nothing about this one.
+                    self.notice = None;
+                } else if self.focus.is_none() {
+                    self.detail_open = !self.detail_open;
+                }
+            }
             KeyCode::Char(answer @ ('a' | 'd')) => {
-                let (request_id, _) = self.answerable(now)?;
+                let (request_id, _) = self.answerable(answer == 'a', now)?;
                 return Some(Action::Approve {
                     request_id,
                     allow: answer == 'a',
@@ -1179,7 +1247,7 @@ impl App {
                 });
             }
             KeyCode::Char('n') => {
-                let (request_id, worker) = self.answerable(now)?;
+                let (request_id, worker) = self.answerable(false, now)?;
                 self.mode = Mode::Note {
                     request_id,
                     worker,
@@ -1268,7 +1336,17 @@ pub mod tests {
             worker: worker.into(),
             tool: "Bash".into(),
             detail: json!({ "command": command }).to_string(),
+            full: Some(json!({ "command": command }).to_string()),
         }
+    }
+
+    /// As after a frame that showed every open request whole.
+    pub fn see_all(app: &mut App) {
+        app.seen = app
+            .approvals
+            .iter()
+            .map(|a| (a.request_id.clone(), Sight::Whole))
+            .collect();
     }
 
     pub fn event(
@@ -1299,6 +1377,7 @@ pub mod tests {
         };
         // Long ago, so the approval card is settled.
         app.apply(update, 0);
+        see_all(&mut app);
         app
     }
 
@@ -1652,6 +1731,90 @@ pub mod tests {
     }
 
     #[test]
+    fn a_d_and_n_need_the_request_on_the_screen() {
+        let mut app = app(family(), vec![approval("r1", "codex.p.w1", "git push")]);
+        let why = |app: &App| app.notice(10_000).expect("notice").0.to_owned();
+        // Not drawn at all: nothing answers it.
+        app.seen.clear();
+        for key in ['a', 'd', 'n'] {
+            assert_eq!(press(&mut app, KeyCode::Char(key), 10_000), None, "{key}");
+            assert!(why(&app).contains("not on screen"), "{}", why(&app));
+            assert_eq!(app.mode, Mode::Normal);
+        }
+        // Cut: it may be denied, not allowed.
+        app.seen.insert("r1".into(), Sight::Cut);
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        assert_eq!(
+            why(&app),
+            "allow needs the whole command on screen: widen the terminal or press enter for detail"
+        );
+        assert_eq!(
+            app.notice_short(),
+            Some("allow needs the whole command: press enter")
+        );
+        assert!(press(&mut app, KeyCode::Char('d'), 10_000).is_some());
+        press(&mut app, KeyCode::Char('n'), 10_000);
+        assert!(matches!(app.mode, Mode::Note { .. }));
+        press(&mut app, KeyCode::Esc, 10_000);
+        // A frame of another request says nothing about this one.
+        app.seen = Seen::from([("r0".to_owned(), Sight::Whole)]);
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        see_all(&mut app);
+        assert!(press(&mut app, KeyCode::Char('a'), 10_000).is_some());
+        // A daemon that sends only the shortened copy allows nothing here.
+        app.approvals[0].full = None;
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        assert!(why(&app).contains("only part"), "{}", why(&app));
+        app.notify("done".into(), false, 10_000);
+        assert_eq!(app.notice_short(), None);
+    }
+
+    #[test]
+    fn enter_reads_a_request_whole_until_it_is_closed_or_answered() {
+        let mut app = app(family(), vec![approval("r1", "agy.p.w1", "git push")]);
+        // Shown whole and asked by another worker: enter still opens the events.
+        app.selected = Some(NodeId::Worker("claude.p.w1".into()));
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!((app.reading.as_deref(), app.detail_open), (None, false));
+        press(&mut app, KeyCode::Enter, 0);
+        // Not shown whole: enter shows it.
+        app.seen.insert("r1".into(), Sight::Cut);
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.reading.as_deref(), Some("r1"));
+        // Nothing else moves while it is read, and esc closes it before anything else.
+        for key in [KeyCode::Down, KeyCode::Char('f'), KeyCode::Char('c'), KeyCode::Char('t')] {
+            assert_eq!(press(&mut app, key, 0), None);
+        }
+        assert_eq!((app.focus.as_deref(), app.view), (None, View::Tree));
+        press(&mut app, KeyCode::Esc, 0);
+        assert_eq!((app.reading.as_deref(), app.detail_open), (None, true));
+
+        // The asking worker's enter shows its request, in focus too.
+        app.selected = Some(NodeId::Worker("agy.p.w1".into()));
+        see_all(&mut app);
+        press(&mut app, KeyCode::Char('f'), 0);
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.reading.as_deref(), Some("r1"));
+        press(&mut app, KeyCode::Esc, 0);
+        assert!(app.focus.is_some(), "the first esc closes the request");
+        press(&mut app, KeyCode::Enter, 0);
+        // Another request arriving does not take its place.
+        let two = vec![
+            approval("r0", "codex.p.w1", "ls"),
+            approval("r1", "agy.p.w1", "git push"),
+        ];
+        let update = |approvals| Update {
+            workers: family(),
+            approvals,
+            ..Update::default()
+        };
+        app.apply(update(two), 20_000);
+        assert_eq!(app.card_approval().map(|a| a.request_id.as_str()), Some("r1"));
+        app.apply(update(vec![]), 21_000);
+        assert_eq!(app.reading, None);
+    }
+
+    #[test]
     fn a_request_that_just_appeared_is_not_answered_by_the_key_in_flight() {
         let mut app = app(family(), vec![approval("r1", "codex.p.w1", "ls")]);
         app.apply(
@@ -1662,6 +1825,7 @@ pub mod tests {
             },
             50_000,
         );
+        see_all(&mut app);
         assert_eq!(press(&mut app, KeyCode::Char('a'), 50_100), None);
         assert!(
             app.notice(50_100)

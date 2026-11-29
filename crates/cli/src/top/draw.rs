@@ -12,8 +12,9 @@ use time::OffsetDateTime;
 
 use super::focus;
 use super::layout::{self, CARD_HEIGHT, Handed};
+use super::request::{self, Row, Seen, Sight};
 use super::state::{App, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis};
-use crate::events::{self, call_text, fit, model_name, one_line};
+use crate::events::{self, fit, model_name, one_line};
 
 /// Event lines the open detail card asks for.
 const DETAIL_LINES: usize = 8;
@@ -180,11 +181,17 @@ fn detail_height(app: &App) -> u16 {
     lines as u16 + 2
 }
 
-pub fn draw(frame: &mut Frame, app: &App, now: i64) {
+/// Draw a frame, and say how much of each request's command or path it showed.
+pub fn draw(frame: &mut Frame, app: &App, now: i64) -> Seen {
     let area = frame.area();
+    let mut seen = Seen::new();
+    if app.reading.is_some() {
+        request_view(frame.buffer_mut(), area, app, now, &mut seen);
+        return seen;
+    }
     if app.focus.is_some() {
-        focus::draw(frame.buffer_mut(), area, app, now);
-        return;
+        focus::draw(frame.buffer_mut(), area, app, now, &mut seen);
+        return seen;
     }
     let main = main_height(app, area.width, now);
     let buf = frame.buffer_mut();
@@ -202,9 +209,72 @@ pub fn draw(frame: &mut Frame, app: &App, now: i64) {
     };
     header(buf, next(heights.header), app);
     main_card(buf, next(heights.main), app, now);
-    approval_card(buf, next(heights.approval), app);
+    approval_card(buf, next(heights.approval), app, &mut seen);
     detail_card(buf, next(heights.detail), app);
     footer(buf, next(heights.footer), app, now);
+    seen
+}
+
+/// The most of `text`'s command or path that `room` columns show.
+pub(super) fn sight_in(text: &str, room: usize) -> Sight {
+    // Both measures must fit, as they count some character sequences differently.
+    if room == 0 {
+        Sight::Hidden
+    } else if fit(text, room).2 && columns(text) <= room {
+        Sight::Whole
+    } else {
+        Sight::Cut
+    }
+}
+
+/// The title of a request's card.
+fn asking_title(worker: &str, wants: &str) -> Vec<(String, Style)> {
+    let (glyph, glyph_style) = mark(worker);
+    vec![
+        ("⏸ ".to_owned(), amber()),
+        (format!("{glyph} "), glyph_style),
+        (one_line(worker), bold()),
+        (wants.to_owned(), amber()),
+    ]
+}
+
+/// The detail card grown to the whole screen: the request read whole.
+fn request_view(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) {
+    let Some(asked) = app.card_approval() else {
+        return;
+    };
+    let foot = 1.min(area.height);
+    let above = Rect {
+        height: area.height - foot,
+        ..area
+    };
+    let below = Rect {
+        y: area.y + above.height,
+        height: foot,
+        ..area
+    };
+    footer(buf, below, app, now);
+    if above.height == 0 {
+        return;
+    }
+    let title = asking_title(&asked.worker, " wants to run · the whole request");
+    let held = app
+        .held
+        .get(&asked.request_id)
+        .map(|why| (format!("held: {}", one_line(why)), amber()));
+    let inside = card(buf, above, title, held, amber());
+    let width = usize::from(inside.width);
+    let cwd = app.worker(&asked.worker).map(|w| w.cwd.as_str());
+    let (rows, sight) = request::detail(asked, cwd, width, inside.height.into());
+    for (at, row) in rows.into_iter().enumerate() {
+        let (text, style) = match row {
+            Row::Subject(text) => (text, bold()),
+            Row::Other(text) => (text, Style::new()),
+            Row::More(n) => (format!("… {n} more lines"), amber()),
+        };
+        put(buf, inside, at as u16, &line(vec![(text, style)], width));
+    }
+    seen.insert(asked.request_id.clone(), sight);
 }
 
 pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
@@ -659,20 +729,14 @@ fn phase_cell(phase: Phase) -> (&'static str, Style) {
     }
 }
 
-fn approval_card(buf: &mut Buffer, area: Rect, app: &App) {
+fn approval_card(buf: &mut Buffer, area: Rect, app: &App, seen: &mut Seen) {
     let Some(request) = app.card_approval() else {
         return;
     };
     if area.height == 0 {
         return;
     }
-    let (glyph, glyph_style) = mark(&request.worker);
-    let title = vec![
-        ("⏸ ".to_owned(), amber()),
-        (format!("{glyph} "), glyph_style),
-        (one_line(&request.worker), bold()),
-        (" wants to run".to_owned(), amber()),
-    ];
+    let title = asking_title(&request.worker, " wants to run");
     let held = app
         .held
         .get(&request.request_id)
@@ -680,14 +744,16 @@ fn approval_card(buf: &mut Buffer, area: Rect, app: &App) {
     let inside = card(buf, area, title, held, amber());
     let width = usize::from(inside.width);
     let cwd = app.worker(&request.worker).map(|w| w.cwd.as_str());
-    let asked = json!({ "tool": request.tool, "detail": request.detail, "cwd": cwd });
-    let command = one_line(&call_text(&asked));
+    let command = request::one_row(request, cwd);
     let keys = if width >= 56 {
         "a allow · d deny · n note"
     } else {
         "a/d/n"
     };
     let room = width.saturating_sub(columns(keys) + 2);
+    if inside.height > 0 {
+        seen.insert(request.request_id.clone(), sight_in(&command, room));
+    }
     let command = cut(&command, room);
     let pad = width.saturating_sub(columns(&command) + columns(keys));
     let text = line(
@@ -849,8 +915,21 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         }
         Mode::Normal => match app.notice(now) {
             Some((text, failed)) => {
+                let text = match app.notice_short() {
+                    Some(short) if columns(text) > width => short,
+                    _ => text,
+                };
                 let color = if failed { Color::Red } else { Color::Green };
                 vec![(one_line(text), Style::new().fg(color))]
+            }
+            None if app.reading.is_some() => {
+                let long = "a allow · d deny · n note   enter or esc back · q quit";
+                let hints = if columns(long) <= width {
+                    long
+                } else {
+                    "a/d/n · esc back · q"
+                };
+                vec![(hints.to_owned(), dim())]
             }
             None => vec![(keys(width, app.focus.is_some()).to_owned(), dim())],
         },
@@ -1058,7 +1137,22 @@ pub(super) mod tests {
 
     pub(in crate::top) fn render(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
-        terminal.draw(|f| draw(f, app, now())).expect("draw");
+        terminal
+            .draw(|f| {
+                draw(f, app, now());
+            })
+            .expect("draw");
+        text_of(terminal.backend().buffer())
+    }
+
+    /// The frame, and what it showed of the requests, as the live screen keeps it.
+    pub(in crate::top) fn look(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
+        let mut seen = Seen::new();
+        terminal
+            .draw(|f| seen = draw(f, app, now()))
+            .expect("draw");
+        app.seen = seen;
         text_of(terminal.backend().buffer())
     }
 
@@ -1200,7 +1294,11 @@ pub(super) mod tests {
         has(&frame, "│ default ");
         assert!(!frame.contains("opencode-go"), "{frame}");
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
-        terminal.draw(|f| draw(f, &app, now())).expect("draw");
+        terminal
+            .draw(|f| {
+                draw(f, &app, now());
+            })
+            .expect("draw");
         let buf = terminal.backend().buffer();
         let (x, y) = text_of(buf)
             .lines()
@@ -1287,6 +1385,7 @@ pub(super) mod tests {
     #[test]
     fn prompts_and_a_missing_daemon_show() {
         let mut app = scene();
+        look(&mut app, 100, 30);
         press(&mut app, KeyCode::Char('n'), 10_000);
         press(&mut app, KeyCode::Char('n'), 10_000);
         press(&mut app, KeyCode::Char('o'), 10_000);
@@ -1310,6 +1409,155 @@ pub(super) mod tests {
         let frame = render(&app, 80, 20);
         has(&frame, "no daemon, retrying: cannot reach comosd");
         has(&frame, "waiting for comosd");
+    }
+
+    /// Codex asks for `command`; the selection is on the lead.
+    fn asking(command: &str) -> App {
+        let mut app = scene();
+        app.approvals = vec![approval("r1", "codex.comos.w1", command)];
+        app
+    }
+
+    /// Fits the approval card at 120 columns, not at 60.
+    const PUSH: &str = "git push --force-with-lease origin comos/claude.comos.w1:release";
+
+    #[test]
+    fn what_a_may_answer_follows_what_each_size_shows() {
+        use Sight::{Cut, Hidden, Whole};
+        // 39 columns: more than the approval card has at 60, less than any focused card.
+        let short = "git push --force-with-lease origin main".to_owned();
+        let huge = format!("echo {}", "y".repeat(700));
+        const SIZES: [(u16, u16); 6] =
+            [(60, 8), (60, 10), (60, 30), (120, 8), (120, 10), (120, 30)];
+        // What each size shows on the approval card, on the focused card and read whole.
+        for (command, shown) in [
+            (
+                short,
+                [
+                    [Cut, Cut, Cut, Whole, Whole, Whole],
+                    [Hidden, Whole, Whole, Hidden, Whole, Whole],
+                    [Whole; 6],
+                ],
+            ),
+            // Focused cards at 120 columns sit two to a row, so this is cut there too.
+            (
+                PUSH.to_owned(),
+                [
+                    [Cut, Cut, Cut, Whole, Whole, Whole],
+                    [Hidden, Cut, Cut, Hidden, Cut, Cut],
+                    [Whole; 6],
+                ],
+            ),
+            (
+                huge,
+                [
+                    [Cut; 6],
+                    [Hidden, Cut, Cut, Hidden, Cut, Cut],
+                    [Cut, Cut, Whole, Cut, Whole, Whole],
+                ],
+            ),
+        ] {
+            for (view, wanted) in ["tree", "focus", "detail"].into_iter().zip(shown) {
+                for ((width, height), wanted) in SIZES.into_iter().zip(wanted) {
+                    let mut app = asking(&command);
+                    app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
+                    match view {
+                        "focus" => {
+                            press(&mut app, KeyCode::Char('f'), 0);
+                        }
+                        "detail" => app.reading = Some("r1".into()),
+                        _ => {}
+                    }
+                    let frame = look(&mut app, width, height);
+                    let sight = app.seen.get("r1").copied().unwrap_or(Hidden);
+                    let at = format!("{view} {width}x{height}\n{frame}");
+                    assert_eq!(sight, wanted, "{at}");
+                    let allowed = press(&mut app, KeyCode::Char('a'), now()).is_some();
+                    assert_eq!(allowed, wanted == Whole, "{at}");
+                    let denied = press(&mut app, KeyCode::Char('d'), now()).is_some();
+                    assert_eq!(denied, wanted != Hidden, "{at}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_any_size_whole_means_all_of_the_command_is_in_the_frame() {
+        let long = format!("{PUSH} && echo 休息好 ⚠️ done");
+        for view in ["tree", "graph", "timeline", "focus", "detail"] {
+            let mut app = asking(&long);
+            app.view = match view {
+                "graph" => View::Graph,
+                "timeline" => View::Timeline,
+                _ => View::Tree,
+            };
+            app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
+            if view == "focus" {
+                app.focus = Some("human".into());
+            }
+            if view == "detail" {
+                app.reading = Some("r1".into());
+            }
+            let wanted: String = request::one_row(&app.approvals[0], Some("/w"))
+                .split_whitespace()
+                .collect();
+            let mut wholes = 0;
+            for width in 0..=130 {
+                for height in 0..=32 {
+                    let frame = look(&mut app, width, height);
+                    if app.seen.get("r1") != Some(&Sight::Whole) {
+                        continue;
+                    }
+                    wholes += 1;
+                    // Without the borders and spaces, wrapped lines read as one text. The
+                    // second cell of a wide character is empty in the text.
+                    let flat: String = frame
+                        .chars()
+                        .filter(|c| !c.is_whitespace() && !"│╭╮╰╯─".contains(*c))
+                        .collect();
+                    // `⚠️` is two characters, the second shown as its escape.
+                    assert!(flat.contains(&wanted), "{view} {width}x{height}\n{frame}");
+                }
+            }
+            assert!(wholes > 0, "{view} never shows it whole");
+        }
+    }
+
+    #[test]
+    fn a_refused_allow_says_why_and_enter_shows_the_whole_request() {
+        let command = format!("echo start\n{} && rm -r build", "x".repeat(150));
+        let mut app = asking(&command);
+        // The shortened copy the daemon also sends is not what is judged or shown.
+        app.approvals[0].detail = r#"{"command":"echo start..."#.into();
+        let frame = look(&mut app, 100, 30);
+        has(&frame, "│ echo start⏎xxxx");
+        assert_eq!(press(&mut app, KeyCode::Char('a'), now()), None);
+        has(
+            &look(&mut app, 100, 30),
+            "allow needs the whole command on screen: widen the terminal or press enter for detail",
+        );
+        has(&look(&mut app, 60, 30), "allow needs the whole command: press enter");
+
+        press(&mut app, KeyCode::Enter, now());
+        let frame = look(&mut app, 60, 12);
+        has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run");
+        has(&frame, "│ echo start");
+        has(&frame, "&& rm -r build");
+        has(
+            &frame,
+            "a allow · d deny · n note   enter or esc back · q quit",
+        );
+        assert!(!frame.contains("who supervises whom"), "{frame}");
+        assert_eq!(app.seen.get("r1"), Some(&Sight::Whole), "{frame}");
+        has(&look(&mut app, 40, 20), "a/d/n · esc back · q");
+
+        // Too small even for this view: allow stays refused, and says where it can be done.
+        let frame = look(&mut app, 60, 5);
+        has(&frame, "more lines");
+        assert_eq!(press(&mut app, KeyCode::Char('a'), now()), None);
+        has(&look(&mut app, 60, 5), "too big to allow here: run comos approve");
+        look(&mut app, 100, 12);
+        assert!(press(&mut app, KeyCode::Char('a'), now()).is_some());
     }
 
     #[test]

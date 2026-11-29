@@ -7,6 +7,7 @@ mod draw;
 mod focus;
 mod layout;
 mod poll;
+mod request;
 mod state;
 
 use std::io::{ErrorKind, IsTerminal, Write};
@@ -144,7 +145,10 @@ fn print_frame(runtime: &Runtime, client: &Client, mut app: App) -> ExitCode {
         Ok(t) => t,
         Err(e) => return crate::fail(e),
     };
-    if let Err(e) = terminal.draw(|f| draw::draw(f, &app, at)) {
+    let drawn = terminal.draw(|f| {
+        draw::draw(f, &app, at);
+    });
+    if let Err(e) = drawn {
         return crate::fail(e);
     }
     let text = draw::text_of(terminal.backend().buffer());
@@ -220,7 +224,10 @@ fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
             let inner = terminal.size()?.width.saturating_sub(4);
             app.per_row = layout::focus_per_row(inner.into());
             let at = now();
-            terminal.draw(|f| draw::draw(f, &app, at))?;
+            let mut seen = request::Seen::new();
+            terminal.draw(|f| seen = draw::draw(f, &app, at))?;
+            // The next key is judged by what this frame shows.
+            app.seen = seen;
             if !event::poll(FRAME)? {
                 continue;
             }

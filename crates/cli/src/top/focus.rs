@@ -4,15 +4,15 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
-use serde_json::json;
 
 use super::draw::{
-    amber, bold, card, clock, columns, cut, dim, footer, header, line, mark, put, state_text,
-    style, usage_text, with_cwd,
+    amber, bold, card, clock, columns, cut, dim, footer, header, line, mark, put, sight_in,
+    state_text, style, usage_text, with_cwd,
 };
 use super::layout::{self, FOCUS_CARD_HEIGHT};
+use super::request::{self, Seen, Sight};
 use super::state::{App, NodeId, TaskRow, WorkerRow};
-use crate::events::{self, call_text, fit, model_name, one_line};
+use crate::events::{self, fit, model_name, one_line};
 
 /// Event lines the activity card asks for.
 const ACTIVITY_LINES: usize = 10;
@@ -39,7 +39,7 @@ pub fn natural_height(app: &App, width: u16) -> u16 {
     (layout::HEADER_HEIGHT + activity_height(app) + 1).saturating_add(main_height(app, width))
 }
 
-pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) {
     let heights = layout::heights(
         area.height,
         main_height(app, area.width),
@@ -53,13 +53,13 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         part
     };
     header(buf, next(heights.header), app);
-    workers_card(buf, next(heights.main), app, now);
+    workers_card(buf, next(heights.main), app, now, seen);
     activity_card(buf, next(heights.detail), app);
     footer(buf, next(heights.footer), app, now);
 }
 
 /// A card per focused worker, in rows, scrolled so the selected one shows.
-fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) {
     if area.height == 0 {
         return;
     }
@@ -98,7 +98,15 @@ fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             height: (FOCUS_CARD_HEIGHT as u16).min(inside.height.saturating_sub(y)),
         };
         let is_selected = selected == Some(worker.name.as_str());
-        worker_card(buf, part, app, worker, parent, is_selected, now);
+        seen.extend(worker_card(
+            buf,
+            part,
+            app,
+            worker,
+            parent,
+            is_selected,
+            now,
+        ));
     }
 }
 
@@ -130,9 +138,9 @@ fn worker_card(
     parent: Option<&str>,
     selected: bool,
     now: i64,
-) {
+) -> Option<(String, Sight)> {
     if area.height == 0 {
-        return;
+        return None;
     }
     let border = match (app.waits(&worker.name), selected) {
         (true, true) => amber().patch(bold()),
@@ -146,6 +154,12 @@ fn worker_card(
     for (row, pieces) in card_lines(app, worker, width, now).into_iter().enumerate() {
         put(buf, inside, row as u16, &line(pieces, width));
     }
+    // The held command is the second line, which a clipped card may not reach.
+    let asked = app.approvals.iter().find(|a| a.worker == worker.name)?;
+    (inside.height > 1).then(|| {
+        let command = request::one_row(asked, Some(&worker.cwd));
+        (asked.request_id.clone(), sight_in(&command, width))
+    })
 }
 
 /// The four lines of a worker's card.
@@ -170,14 +184,15 @@ fn card_lines(app: &App, worker: &WorkerRow, width: usize, now: i64) -> [Pieces;
     let [second, third] = match app.approvals.iter().find(|a| a.worker == worker.name) {
         // What it wants to do, and why that is yours to answer.
         Some(request) => {
-            let asked =
-                json!({ "tool": request.tool, "detail": request.detail, "cwd": worker.cwd });
             let why = match app.held.get(&request.request_id) {
                 Some(why) => format!("held: {}", one_line(why)),
                 None => "waiting on your approval".to_owned(),
             };
             [
-                vec![(one_line(&call_text(&asked)), amber().patch(bold()))],
+                vec![(
+                    request::one_row(request, Some(&worker.cwd)),
+                    amber().patch(bold()),
+                )],
                 vec![(why, amber())],
             ]
         }
@@ -275,6 +290,7 @@ mod tests {
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
     use ratatui::style::Color;
+    use serde_json::json;
 
     use super::*;
     use crate::top::draw::tests::{has, now, render, scene};
@@ -485,7 +501,11 @@ mod tests {
     fn the_waiting_lines_are_amber() {
         let app = two_supervisors();
         let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
-        terminal.draw(|f| draw::draw(f, &app, now())).expect("draw");
+        terminal
+            .draw(|f| {
+                draw::draw(f, &app, now());
+            })
+            .expect("draw");
         let buf = terminal.backend().buffer();
         for wanted in ["│ git push origin main", "│ held: matched"] {
             let (x, y) = text_of(buf)

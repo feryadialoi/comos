@@ -41,7 +41,10 @@ struct Approval {
     request: String,
     task: Uuid,
     tool: String,
+    /// Shortened by the driver.
     detail: String,
+    /// All of the request, for whoever must read it before allowing it.
+    full: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -832,6 +835,7 @@ impl Daemon {
                             task,
                             tool: tool.clone(),
                             detail: detail.clone(),
+                            full,
                         },
                     );
                     w.info.state = "awaiting_approval";
@@ -1195,7 +1199,7 @@ impl Daemon {
 
     /// Open approval requests across all workers, oldest first.
     pub(super) fn approvals(&self) -> RpcResult {
-        let mut open: Vec<(String, String, Uuid, String, String)> = self
+        let mut open: Vec<(String, String, Uuid, String, String, String)> = self
             .workers()
             .iter()
             .flat_map(|(name, w)| {
@@ -1206,17 +1210,18 @@ impl Daemon {
                         a.task,
                         a.tool.clone(),
                         a.detail.clone(),
+                        a.full.clone(),
                     )
                 })
             })
             .collect();
         open.sort(); // request ids are UUIDv7, so this is by age
         let mut out = Vec::with_capacity(open.len());
-        for (request_id, worker, task, tool, detail) in open {
+        for (request_id, worker, task, tool, detail, full) in open {
             let approvals = self.task_row(task)?.approvals;
             out.push(json!({
                 "request_id": request_id, "worker": worker, "task": task,
-                "tool": tool, "detail": detail, "approvals": approvals,
+                "tool": tool, "detail": detail, "full": full, "approvals": approvals,
             }));
         }
         Ok(Value::Array(out))

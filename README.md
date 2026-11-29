@@ -265,10 +265,10 @@ g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail ·
 |---|---|
 | `w`, `g`, `t` | the tree; the same hierarchy as a graph of cards (solid arrows supervise, dotted ones hand over); the last 30 minutes of each worker |
 | arrows | move; in the tree `←` and `→` also collapse and expand, in the graph the space bar does. A collapsed branch sums up its workers, waiting approvals and tokens |
-| `enter` | open or close the selected worker's detail card |
+| `enter` | open or close the selected worker's detail card. When that worker is asking, or the screen cuts or hides the request, show the whole request wrapped over the screen (`enter` or `esc` back); `a` works there once all of the command or path fits |
 | `f`, `esc` | in the tree or graph, focus the supervisor of the selection; show everything again |
 | `[`, `]` | while focused, the previous or next supervisor |
-| `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card |
+| `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card. Only what is on screen is answered: `a` needs the whole command or path shown, uncut; `d` and `n` need part of it |
 | `c`, `h` | cancel the selected worker's task (asks y/n), or hand it over with wrap-up to a kind or worker |
 | `q` | quit |
 

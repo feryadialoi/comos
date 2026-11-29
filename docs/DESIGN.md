@@ -520,6 +520,10 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - Each event stores the model its worker ran when it was recorded (`events.model`, empty for
   none), so a reused or killed name keeps its history; only rows from before the column take the
   current worker's model (added 2026-11-29).
+- `comos top` never allows what is not on screen (added 2026-11-29): the last frame records how
+  much of each request's command or path it drew; `a` needs all of it, `d` and `n` some of it.
+  It is judged from the whole request, which `approvals` now returns as `full` (`detail` is the
+  driver's shortened copy), with control and invisible characters shown as escapes.
 - Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
 - The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
   go to `/dev/null` and the standard streams, and a held request's mail says why it was held.

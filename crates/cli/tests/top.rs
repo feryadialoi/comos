@@ -166,6 +166,13 @@ fn once_draws_the_workers_and_what_waits() {
             .as_array()
             .is_some_and(|a| !a.is_empty())
     });
+    let asked = call("approvals", json!({}))[0]["full"].clone();
+    assert!(
+        asked
+            .as_str()
+            .is_some_and(|f| f.contains("git push origin main")),
+        "the whole request comes with the approval: {asked}"
+    );
     wait_for("the helper finishing", || {
         call("tasks", json!({}))
             .as_array()
