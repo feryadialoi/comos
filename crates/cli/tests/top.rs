@@ -190,7 +190,7 @@ fn once_draws_the_workers_and_what_waits() {
     assert!(!frame.contains('\x1b'), "no color: {frame}");
     assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
     line_with(&frame, "╭─ ComOS ─ ");
-    line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
+    line_with(&frame, "2 of 10 workers · 1 waiting on you · 1.2k tokens │");
     line_with(&frame, "• human");
     let above = line_with(&frame, &format!("› └─ ▾ ✻ {lead}"));
     assert!(above.contains("⏸ waiting on you"), "{above}");

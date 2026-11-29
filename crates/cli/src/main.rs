@@ -88,7 +88,7 @@ enum Cmd {
         #[arg(long, default_value_t = 50)]
         limit: u32,
     },
-    /// Start a worker you supervise from the CLI (as `human`).
+    /// Start a worker you supervise from the CLI (as `human`, or in a worker's shell as it).
     Spawn {
         #[arg(long)]
         kind: AgentKind,
@@ -263,6 +263,16 @@ fn runtime(cmd: &Cmd) -> std::io::Result<tokio::runtime::Runtime> {
     }
 }
 
+/// Who the control commands act as: the worker whose shell or tool this is, which comosd
+/// marks with `COMOS_WORKER`, else the human. A worker so keeps its own limits and may do only
+/// what its MCP tools may (DESIGN.md section 10).
+fn caller() -> String {
+    std::env::var("COMOS_WORKER")
+        .ok()
+        .filter(|w| !w.is_empty())
+        .unwrap_or_else(|| "human".into())
+}
+
 fn fail(e: impl std::fmt::Display) -> ExitCode {
     eprintln!("comos: {e}");
     ExitCode::FAILURE
@@ -382,7 +392,7 @@ async fn run(cmd: Cmd) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": "human", "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree });
             print(Client::new(paths).call("spawn", p).await)
         }
         Cmd::Dispatch {
@@ -393,7 +403,7 @@ async fn run(cmd: Cmd) -> ExitCode {
             wall_s,
             check,
         } => {
-            let p = json!({ "as": "human", "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(
@@ -432,7 +442,7 @@ async fn run(cmd: Cmd) -> ExitCode {
             if allow == deny {
                 return fail("pass exactly one of --allow or --deny");
             }
-            let p = json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note, "host": host });
+            let p = json!({ "as": caller(), "request_id": request_id, "allow": allow, "note": note, "host": host });
             print(Client::new(paths).call("approve", p).await)
         }
         Cmd::Cancel {
@@ -443,7 +453,7 @@ async fn run(cmd: Cmd) -> ExitCode {
             Client::new(paths)
                 .call(
                     "cancel",
-                    json!({ "as": "human", "task": task, "wrap_up": wrap_up, "host": host }),
+                    json!({ "as": caller(), "task": task, "wrap_up": wrap_up, "host": host }),
                 )
                 .await,
         ),
@@ -456,13 +466,13 @@ async fn run(cmd: Cmd) -> ExitCode {
             Client::new(paths)
                 .call(
                     "handover",
-                    json!({ "as": "human", "task": task, "to": to, "kill_old": kill_old, "host": host }),
+                    json!({ "as": caller(), "task": task, "to": to, "kill_old": kill_old, "host": host }),
                 )
                 .await,
         ),
         Cmd::Kill { worker } => print(
             Client::new(paths)
-                .call("kill", json!({ "as": "human", "worker": worker }))
+                .call("kill", json!({ "as": caller(), "worker": worker }))
                 .await,
         ),
         Cmd::Update {

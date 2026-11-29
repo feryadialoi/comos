@@ -58,6 +58,8 @@ exit 3
 fn comos(home: &Path) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
     cmd.env("COMOS_HOME", home)
+        // These act as the human, even when the tests run in a worker's shell.
+        .env_remove("COMOS_WORKER")
         // A zone with no daylight saving and an odd offset, to see that times are local.
         .env("TZ", "Asia/Kolkata")
         .env_remove("COLUMNS");

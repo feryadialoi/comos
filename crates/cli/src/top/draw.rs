@@ -293,11 +293,13 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
         let name = one_line(supervisor);
         let pos = format!(" · {at} of {all}");
         let model = app.supervisor_model(supervisor).map(|m| cut(&m, MODEL_MAX));
+        let full = if app.full(supervisor) { " · full" } else { "" };
         let fixed = columns("ComOS ─ ")
             + columns(" ─ focus: ")
             + columns(glyph)
             + 1
             + columns(&name)
+            + columns(full)
             + columns(&pos);
         let model_cols = model.as_ref().map_or(0, |m| 3 + columns(m));
         // A long hostname gives way first so the supervisor, its model and position stay whole.
@@ -318,6 +320,9 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
         ];
         if let Some(model) = model {
             pieces.push((format!(" · {model}"), dim()));
+        }
+        if !full.is_empty() {
+            pieces.push((full.to_owned(), amber()));
         }
         pieces.push((pos, bold()));
         pieces
@@ -343,13 +348,30 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
         } else {
             (" live", " waiting", " tok")
         };
-        vec![
-            (format!("{live}{live_word}"), Style::new()),
+        // Of everything, the live workers count against the machine's limit.
+        let count = match (&app.focus, &app.limits) {
+            (None, Some(limits)) => format!("{live} of {} workers", limits.max_workers),
+            _ => format!("{live}{live_word}"),
+        };
+        let mut pieces = vec![
+            (count, Style::new()),
             (" · ".to_owned(), dim()),
             (format!("{waiting}{waiting_word}"), waiting_style),
             (" · ".to_owned(), dim()),
             (format!("{tokens}{tokens_word}"), Style::new()),
-        ]
+        ];
+        if let Some((used, budget)) = app.focus_budget() {
+            let word = if long { "subtree budget" } else { "budget" };
+            let (spent, budget_text) = (layout::tokens(used), layout::tokens(budget));
+            // Over it, the daemon refuses the next spawn or dispatch.
+            let color = match used > budget {
+                true => Style::new().fg(Color::Red),
+                false => Style::new(),
+            };
+            pieces.push((" · ".to_owned(), dim()));
+            pieces.push((format!("{word} {spent} of {budget_text}"), color));
+        }
+        pieces
     };
     let size = |pieces: &[(String, Style)]| pieces.iter().map(|(t, _)| columns(t)).sum::<usize>();
     // Counts from before the daemon went away would pass for current ones.
@@ -469,6 +491,7 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
         };
         let (state, state_color) = match worker {
             Some(_) => state_text(app, name, now),
+            None if app.full(name) => ("supervisor · full".to_owned(), amber()),
             None => ("supervisor".to_owned(), dim()),
         };
         let (model, model_dim) = match worker {
@@ -506,17 +529,22 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             ),
             (format!("{spent:>TOKENS_WIDTH$}"), Style::new()),
         ];
+        let tags = worker
+            .and_then(|w| app.limit_tags(w))
+            .map(|tags| (tags, Style::new()));
         let handed = worker
             .and_then(|w| app.handed_from(w))
-            .map(|from| format!("⇠ handed over from {}", one_line(from)));
-        let used: usize = pieces.iter().map(|(t, _)| columns(t)).sum();
+            .map(|from| (format!("⇠ handed over from {}", one_line(from)), dim()));
+        let mut used: usize = pieces.iter().map(|(t, _)| columns(t)).sum();
         let mut under = Vec::new();
         let indent = format!("  {}{}", row.below, "    ");
-        if let Some(handed) = handed {
-            if used + 2 + columns(&handed) <= width {
-                pieces.push((format!("  {handed}"), dim()));
+        // Beside the row where they fit, else on lines of their own.
+        for (text, style) in tags.into_iter().chain(handed) {
+            if used + 2 + columns(&text) <= width {
+                used += 2 + columns(&text);
+                pieces.push((format!("  {text}"), style));
             } else {
-                under.push(line(vec![(indent.clone(), dim()), (handed, dim())], width));
+                under.push(line(vec![(indent.clone(), dim()), (text, style)], width));
             }
         }
         if folded {
@@ -566,14 +594,27 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
         },
     );
     let NodeId::Worker(name) = id else {
+        let role = match app.full(id.name()) {
+            true => ("supervisor · full".into(), amber()),
+            false => ("supervisor".into(), dim()),
+        };
         if let Some(model) = app.supervisor_model(id.name()) {
-            return [("supervisor".into(), dim()), (model, dim()), summary];
+            return [role, (model, dim()), summary];
         }
-        return [("supervisor".into(), dim()), summary, (String::new(), dim())];
+        return [role, summary, (String::new(), dim())];
     };
     let state = state_text(app, name, now);
-    let model = app.worker(name).and_then(|w| w.model.as_deref());
-    let model = (model_name(model), dim());
+    let worker = app.worker(name);
+    let model = model_name(worker.and_then(|w| w.model.as_deref()));
+    let model = match worker.and_then(|w| app.limit_tags(w)) {
+        // On the model's line, and the model gives way, so a widest card shows them whole.
+        Some(tags) => {
+            let room = (CARD_MAX - 4).saturating_sub(columns(&tags) + 3);
+            format!("{} · {tags}", cut(&model, room))
+        }
+        None => model,
+    };
+    let model = (model, dim());
     if folded {
         return [state, model, summary];
     }
@@ -716,7 +757,20 @@ fn timeline_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         .collect();
     let widest = workers.iter().map(|w| columns(w)).max().unwrap_or(0);
     let name_width = widest.min((width / 3).max(12));
-    let start = name_width + 6;
+    let tags = |name: &str| app.worker(name).and_then(|w| app.limit_tags(w));
+    let tags_widest = workers
+        .iter()
+        .filter_map(|name| tags(name))
+        .map(|t| columns(&t))
+        .max()
+        .unwrap_or(0);
+    // A column for the limit tags, unless it would leave the time no room.
+    let tags_width = match tags_widest {
+        0 => 0,
+        widest if width >= name_width + 6 + widest + 2 + 24 => widest + 2,
+        _ => 0,
+    };
+    let start = name_width + 6 + tags_width;
     let cells = width.saturating_sub(start);
     let selected = workers
         .iter()
@@ -741,6 +795,12 @@ fn timeline_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             (shown_name, name_style),
             (" ".repeat(pad + 2), Style::new()),
         ];
+        if tags_width > 0 {
+            let tags = tags(name).unwrap_or_default();
+            let pad = tags_width.saturating_sub(columns(&tags));
+            pieces.push((tags, Style::new()));
+            pieces.push((" ".repeat(pad), Style::new()));
+        }
         let segments = app.history.get(*name).map(|h| h.segments.as_slice());
         let phases = layout::timeline(segments.unwrap_or_default(), now - WINDOW_MS, now, cells);
         pieces.extend(phases.chunk_by(|a, b| a == b).map(|run| {
@@ -1049,7 +1109,7 @@ pub(super) mod tests {
 
     use super::*;
     use crate::top::state::tests::*;
-    use crate::top::state::{TaskRow, Update, WorkerRow};
+    use crate::top::state::{LimitsRow, TaskRow, Update, WorkerRow};
 
     fn on(mut w: WorkerRow, model: &str) -> WorkerRow {
         w.model = Some(model.into());
@@ -1163,6 +1223,7 @@ pub(super) mod tests {
         app.apply(
             Update {
                 workers,
+                limits: None,
                 peers: Vec::new(),
                 approvals: vec![approval("r1", "codex.comos.w1", "git push origin main")],
                 tasks: Some(vec![
@@ -1294,6 +1355,36 @@ pub(super) mod tests {
         has(&narrow, "3 live · 1 waiting · 45.0k tok");
         has(&narrow, "a/d/n");
         has(&narrow, "q quit");
+    }
+
+    #[test]
+    fn every_view_shows_depth_and_full() {
+        for view in [View::Tree, View::Graph, View::Timeline] {
+            let mut app = scene();
+            app.view = view;
+            app.workers[1].depth = 2;
+            app.workers[2].depth = 2;
+            let frame = render(&app, 100, natural_height(&app, 100, now()));
+            // Without the daemon's limits there is nothing to measure against.
+            assert!(!frame.contains("depth") && !frame.contains("full"), "{frame}");
+            app.limits = Some(LimitsRow {
+                max_depth: 3,
+                max_workers_per_supervisor: 2,
+                max_workers: 10,
+                ..LimitsRow::default()
+            });
+            let frame = render(&app, 100, natural_height(&app, 100, now()));
+            println!("{frame}");
+            has(&frame, "3 of 10 workers");
+            assert_eq!(frame.matches("depth 2 of 3").count(), 2, "{frame}");
+            // The lead has both of its two; the human has one.
+            assert_eq!(frame.matches("full").count(), 1, "{frame}");
+            for width in [0, 1, 12, 40, 60, 80] {
+                for height in [0, 4, 14, 30] {
+                    render(&app, width, height);
+                }
+            }
+        }
     }
 
     #[test]

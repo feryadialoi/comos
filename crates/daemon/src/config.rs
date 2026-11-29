@@ -12,6 +12,10 @@
 //! [limits]
 //! max_concurrent_wakes = 2
 //! wake_wall_s = 900
+//! max_depth = 3                  # DESIGN.md section 10: workers supervising workers
+//! max_workers_per_supervisor = 6 # live ones
+//! max_workers = 10               # live ones on this machine
+//! subtree_token_budget = 2000000 # unset by default, which is off
 //!
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"
@@ -282,6 +286,40 @@ mod tests {
         assert_eq!(cfg.program(AgentKind::Agy), "agy");
         let std = cfg.model_for(AgentKind::Claude, &ModelChoice::default());
         assert_eq!(std.model.as_deref(), Some("claude-sonnet-5-5"));
+    }
+
+    #[test]
+    fn supervision_limits_defaults_and_override() {
+        let def = Config::default().limits;
+        assert_eq!(
+            (def.max_depth, def.max_workers_per_supervisor, def.max_workers),
+            (3, 6, 10)
+        );
+        assert_eq!(def.subtree_token_budget, None);
+        let one: Config = toml::from_str("[limits]\nmax_depth = 5\n").expect("parse");
+        assert_eq!(
+            one.limits,
+            Limits {
+                max_depth: 5,
+                ..Limits::default()
+            }
+        );
+        let all: Config = toml::from_str(
+            "[limits]\nmax_depth = 1\nmax_workers_per_supervisor = 2\nmax_workers = 4\n\
+             subtree_token_budget = 5000\n",
+        )
+        .expect("parse");
+        assert_eq!(
+            all.limits,
+            Limits {
+                max_depth: 1,
+                max_workers_per_supervisor: 2,
+                max_workers: 4,
+                subtree_token_budget: Some(5000),
+                ..Limits::default()
+            }
+        );
+        assert!(toml::from_str::<Config>("[limits]\nmax_workers = -1\n").is_err());
     }
 
     #[test]

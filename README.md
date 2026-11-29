@@ -204,6 +204,15 @@ sequenceDiagram
 Workers survive a daemon restart and resume their sessions. A worker runs in its own process
 group, so stopping it stops everything it started.
 
+A worker can supervise workers of its own, within limits set in `[limits]` of
+`~/.comos/config.toml`: `max_depth = 3` (a worker under an agent session or you is at depth 1),
+`max_workers_per_supervisor = 6` and `max_workers = 10` live workers. With
+`subtree_token_budget` set (it is off by default), a spawn or dispatch is refused once all the
+workers under one top supervisor have used more tokens than that, ended ones included. A refusal
+says which limit and why, and `comos top` shows each worker's depth, which supervisor is `full`,
+and when focused the usage against the budget. The `comos` CLI run from a worker's own shell acts
+as that worker, not as you.
+
 From the terminal, as the human supervisor:
 
 ```sh

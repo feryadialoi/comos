@@ -90,6 +90,11 @@ pub struct Worker {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub supervisor: String,
+    /// Who is above it: the root supervisor, which is no worker, then each worker down to its
+    /// own supervisor, so the length is its depth. Kept from the spawn, as a worker above it
+    /// may be gone later. Empty in a row older than the column.
+    #[serde(default)]
+    pub lineage: Vec<String>,
     pub session: Option<String>,
     pub worktree: Option<String>,
     pub branch: Option<String>,
@@ -235,12 +240,13 @@ CREATE TABLE IF NOT EXISTS tasks (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     handoff     TEXT,
-    handed_from TEXT
+    handed_from TEXT,
+    root        TEXT
 );
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
  model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
- worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0
+ worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0, lineage TEXT
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -289,6 +295,8 @@ fn migrate(conn: &Connection) -> Result<()> {
         add("tasks", column, "TEXT")?;
     }
     add("events", "model", "TEXT")?;
+    add("workers", "lineage", "TEXT")?;
+    add("tasks", "root", "TEXT")?;
     add("endpoints", "model", "TEXT")?;
     Ok(())
 }
@@ -359,7 +367,14 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string()])?;
+        Ok(())
+    }
+    pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET lineage = ?2 WHERE name = ?1",
+            params![name, serde_json::json!(lineage).to_string()],
+        )?;
         Ok(())
     }
     pub fn worker_session(&self, name: &str, session: Option<&str>) -> Result<()> {
@@ -408,6 +423,10 @@ impl Store {
                     model: r.get("model")?,
                     effort: r.get("effort")?,
                     supervisor: r.get("supervisor")?,
+                    lineage: r
+                        .get::<_, Option<String>>("lineage")?
+                        .and_then(|s| serde_json::from_str(&s).ok())
+                        .unwrap_or_default(),
                     session: r.get("session")?,
                     started_at: parse_ts(&r.get::<_, String>("started_at")?)?,
                     worktree: r.get("worktree")?,
@@ -606,6 +625,30 @@ impl Store {
             params![id.to_string(), usage.to_string()],
         )?;
         Ok(())
+    }
+
+    /// Record the root supervisor of the worker a task was given to. It stays with the task,
+    /// so its usage still counts when the worker is gone and its name is another's.
+    pub fn set_task_root(&self, id: Uuid, root: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET root = ?2 WHERE id = ?1",
+            params![id.to_string(), root],
+        )?;
+        Ok(())
+    }
+
+    /// Every token of the tasks under the root supervisor `root`, the cached ones too.
+    pub fn root_tokens(&self, root: &str) -> Result<u64> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(
+                COALESCE(json_extract(usage, '$.input_tokens'), 0)
+                + COALESCE(json_extract(usage, '$.output_tokens'), 0)
+                + COALESCE(json_extract(usage, '$.cached_tokens'), 0)), 0)
+             FROM tasks WHERE root = ?1 AND usage IS NOT NULL",
+            params![root],
+            |r| r.get(0),
+        )?;
+        Ok(u64::try_from(total).unwrap_or(0))
     }
 
     pub fn task(&self, id: Uuid) -> Result<Option<Task>> {
@@ -975,6 +1018,7 @@ mod tests {
             model: Some("haiku".into()),
             effort: None,
             supervisor: "human".into(),
+            lineage: vec!["human".into()],
             session: None,
             worktree: None,
             branch: None,
@@ -1062,6 +1106,7 @@ mod tests {
             model: Some("claude-haiku-5-5".into()),
             effort: None,
             supervisor: "human".into(),
+            lineage: vec!["human".into()],
             session: None,
             worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
             branch: Some("comos/claude.project.w2".into()),

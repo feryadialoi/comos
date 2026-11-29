@@ -45,7 +45,8 @@ fn spawn_worktree_refused_outside_git_repo() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("create home");
-    // cat reads its stdin and never answers: a worker process that starts no agent.
+    // cat refuses claude's flags and exits at once: a worker process that starts no agent. This
+    // test needs only that its spawns succeed, not that a worker stays up.
     std::fs::write(
         home.join("config.toml"),
         "[wake]\nenabled = false\n[programs]\nclaude = \"/bin/cat\"\n",
@@ -93,6 +94,8 @@ fn spawn_worktree_refused_outside_git_repo() {
         .arg("--cwd")
         .arg(&plain)
         .env("COMOS_HOME", &home)
+        // It acts as the human, even when the tests run in a worker's shell.
+        .env_remove("COMOS_WORKER")
         .output()
         .expect("run comos spawn");
     assert!(!cli.status.success(), "CLI spawn outside git repo must fail");

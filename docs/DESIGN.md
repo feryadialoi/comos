@@ -367,7 +367,8 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_kill` | `worker` | ok |
 
 On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
-`approve`, `cancel`, `handover`, `kill`, acting as `human`.
+`approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
+worker (section 10).
 
 ### 9.5 Model selection
 
@@ -434,8 +435,8 @@ leaves the worktree and branch in place so no work is lost; the supervisor merge
 **Usage and done check.** Every `turn_ended` carries `usage` when the CLI reports it (input,
 output and cached tokens, cost in USD when given), stored on the task and summed per worker in
 `comos_status`. `comos_dispatch` takes `check`, a shell command run in the worker's directory
-after a turn that ends `done`; a non-zero exit makes the task `failed` with the command's output
-tail as the result, so done means the check passed, not only that the worker said so. The
+after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAGED` (section
+10); a non-zero exit makes the task `failed` with the command's output tail as the result, so done means the check passed, not only that the worker said so. The
 `turns` budget from 9.3 is dropped: a task is one turn (plus steers), and `wall_s` bounds it.
 
 **Workers survive a daemon restart.** Workers are rows in the store (kind, cwd, model, effort,
@@ -547,6 +548,39 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | concurrent wakes per machine | 2 | queued |
 | wake turn wall time | 15 min | adapter kills the process, posts `error: timeout` |
 | ttl | 1 h | expired, sender gets `error: expired` |
+| worker depth (`max_depth`) | 3 | spawn refused with `depth_limit`, naming the chain |
+| live workers per supervisor (`max_workers_per_supervisor`) | 6 | spawn refused with `supervisor_limit` |
+| live workers per machine (`max_workers`) | 10 | spawn refused with `machine_limit` |
+| tokens per root supervisor (`subtree_token_budget`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage and the budget |
+
+All are keys of `[limits]` in `config.toml`. The last four bound supervision, as a worker has its
+own `comos mcp` and can spawn workers that spawn workers:
+
+- A worker's depth is 1 when its supervisor is not a worker (an agent session or `human`), else
+  its supervisor's depth plus 1. The chain is stored with the worker at its spawn, so a worker
+  above it that exits or is killed makes it no shallower.
+- A worker is live until it has exited. Depth and both counts are checked in the locked step that
+  reserves the new worker's name, and a spawn under way counts, so of two spawns only one can
+  have the last place. A refused spawn reserves nothing and makes no worktree or branch.
+- A handover's new worker is a spawn like any other, under the old worker's supervisor at its
+  depth. The old worker still counts while it wraps up.
+- A subtree's usage is every token (input, output and cached) of the tasks of all the workers
+  under a supervisor, as stored with the tasks, so exited and killed workers still count. A spawn,
+  a dispatch or a handover is refused once it is over the budget for the root of the chain; the
+  subtrees below are parts of that one. A running turn is not stopped. The usage never resets:
+  it adds up over every task the store holds for a root of that name, `human` included. Tasks
+  from before this limit are not counted.
+- A remote spawn is checked on the machine that runs the worker, where the caller
+  (`<endpoint>@<host>`) is a root.
+- The CLI in a worker's shell is the worker too. comosd starts each worker process with
+  `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
+  same (and `COMOS_MANAGED`), as a check may run code the worker wrote. Where it is set
+  `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
+  worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
+  comosd takes one of its running workers as a caller even without an endpoint (a worker
+  without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
+  unchanged. This stops a worker that loops or oversteps, not a hostile one: it can unset the
+  variable, or call the socket as `human`.
 
 ## 11. Security
 

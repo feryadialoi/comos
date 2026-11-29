@@ -39,6 +39,8 @@ pub struct Mcp {
 
 #[derive(Debug, Clone)]
 pub struct Spec {
+    /// The worker's name, which its process and all it runs get as `COMOS_WORKER`.
+    pub name: String,
     pub kind: AgentKind,
     /// The CLI to run (absolute path or name on PATH).
     pub program: String,
@@ -303,6 +305,8 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
         .env("PWD", &spec.cwd)
         // Driven by comosd: `comos hook` stays quiet in it (DESIGN.md section 8).
         .env("COMOS_MANAGED", "1")
+        // The `comos` CLI in its shells and tools acts as this worker (DESIGN.md section 10).
+        .env("COMOS_WORKER", &spec.name)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -556,6 +560,7 @@ mod tests {
 
     pub(crate) fn spec(kind: AgentKind) -> Spec {
         Spec {
+            name: format!("{kind}.w.w1"),
             kind,
             program: kind.as_str().into(),
             cwd: "/w".into(),
