@@ -157,6 +157,10 @@ enum Cmd {
         /// Draw one frame without color to stdout and exit.
         #[arg(long)]
         once: bool,
+        /// Open focused on one supervisor's workers: its name, one of its workers, or their
+        /// project.
+        #[arg(long)]
+        focus: Option<String>,
     },
     /// Follow a task's events until it finishes.
     Watch {
@@ -238,7 +242,7 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Top { once } => top::run(once),
+        Cmd::Top { once, focus } => top::run(once, focus),
         cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd)),
             Err(e) => fail(e),

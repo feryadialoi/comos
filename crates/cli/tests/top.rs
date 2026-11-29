@@ -24,20 +24,20 @@ say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_t
 while read -r line; do :; done
 "#;
 
-/// Finishes one turn that used 1234 tokens.
+/// Runs `make <its directory>`, then finishes one turn that used 1234 tokens.
 const HELPER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r state
 say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1","model":{"id":"claude-haiku-5-5","provider":"opencode-go"}}}'
 read -r prompt || exit 0
+say '{"type":"tool_execution_start","toolCallId":"t1","toolName":"bash","args":{"command":"make '"${PWD##*/}"'"}}'
 say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}],"usage":{"input":1000,"output":200,"cacheRead":30,"cacheWrite":4}}}'
 say '{"type":"agent_settled","aborted":false}'
 # Stays up, its stdout open, until the daemon ends it.
 while read -r line; do :; done
 "#;
 
-const KEYS: &str =
-    "g graph · w tree · t timeline   ←↑↓→ move · enter detail · c cancel · h handover · q";
+const KEYS: &str = "g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
@@ -214,6 +214,104 @@ fn once_draws_the_workers_and_what_waits() {
     line_with(&narrow, &lead);
     line_with(&narrow, &helper);
     line_with(&narrow, "c cancel · h handover · q");
+
+    // A second supervisor, an agent session in another project, with a worker of its own.
+    let site = dir.path().join("site");
+    std::fs::create_dir_all(&site).expect("create site");
+    let boss = rt
+        .block_on(Presence::register(
+            &paths,
+            json!({ "kind": "claude", "project": "site" }),
+        ))
+        .expect("register the second supervisor");
+    let spawned = call(
+        "spawn",
+        json!({ "as": boss.name, "kind": "pi", "cwd": site }),
+    );
+    let other = spawned["name"].as_str().expect("worker name").to_owned();
+    let params = json!({ "as": "human", "worker": other, "prompt": "Build the site", "check": "echo site is fine" });
+    let built = call("dispatch", params)["task"]
+        .as_str()
+        .expect("task id")
+        .to_owned();
+    wait_for("the site being built", || {
+        call("tasks", json!({}))
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|t| t["id"] == json!(built) && t["state"] == "done")
+    });
+    let focus = |name: &str| {
+        let out = top(&home, None)
+            .args(["--once", "--focus", name])
+            .output()
+            .expect("run");
+        assert!(out.status.success(), "{name}: {out:?}");
+        let (frame, _) = text(&out);
+        assert!(!frame.contains('\x1b'), "no color: {frame}");
+        assert!(frame.lines().all(|l| l.chars().count() <= 100), "{frame}");
+        frame
+    };
+
+    // Only the second supervisor's card and activity, by its name, its worker or its project.
+    for name in [boss.name.as_str(), other.as_str(), "site"] {
+        let frame = focus(name);
+        println!("{frame}");
+        line_with(&frame, &format!("─ focus: ✻ {} · 2 of 2 ", boss.name));
+        line_with(&frame, "[ ] switch · esc all ─╮");
+        line_with(&frame, "1 workers live · 0 waiting on you · 1.2k tokens │");
+        line_with(&frame, &format!("╭─ › π {other} · claude-haiku-5-5 "));
+        let short = &built[built.len() - 8..];
+        let state = line_with(&frame, &format!("task {short} Build the site"));
+        assert!(state.contains("✓ done"), "{state}");
+        line_with(&frame, "│ now bash make site ");
+        line_with(&frame, "│ check echo site is fine · ok: site is fine ");
+        line_with(&frame, "· no worktree ");
+        let call = line_with(&frame, "  tool          π ");
+        assert!(
+            call.contains(&other) && call.contains("claude-haiku-5-5"),
+            "{call}"
+        );
+        assert!(call.contains("bash make"), "{call}");
+        line_with(&frame, "  check ok      π ");
+        line_with(&frame, "[ ] switch · esc all · q");
+        for hidden in [&lead, &helper, "cargo test", "make proj", "git push"] {
+            assert!(!frame.contains(hidden), "{hidden} in {name}:\n{frame}");
+        }
+    }
+
+    // The first one: the lead, which waits, and the worker it spawned.
+    let frame = focus(&lead);
+    println!("{frame}");
+    line_with(&frame, "─ focus: • human · 1 of 2 ");
+    line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
+    line_with(&frame, &format!("╭─ › ✻ {lead} · claude-opus-9-test "));
+    line_with(
+        &frame,
+        &format!("╭─ π {helper} · claude-haiku-5-5 · under {lead} "),
+    );
+    line_with(&frame, "│ git push origin main ");
+    line_with(&frame, "│ held: matched hold rule:");
+    line_with(&frame, "│ now bash make proj ");
+    line_with(&frame, "  tool          ✻ ");
+    line_with(&frame, "  ask           ✻ ");
+    for hidden in [other.as_str(), &boss.name, "make site", "site is fine"] {
+        assert!(!frame.contains(hidden), "{hidden} in\n{frame}");
+    }
+
+    let unknown = top(&home, None)
+        .args(["--once", "--focus", "nobody"])
+        .output()
+        .expect("run");
+    assert!(!unknown.status.success(), "{unknown:?}");
+    let (stdout, stderr) = text(&unknown);
+    assert_eq!(stdout, "");
+    assert!(
+        stderr.contains("no supervisor, worker or project named nobody"),
+        "{stderr}"
+    );
+    call("kill", json!({ "as": "human", "worker": other }));
+    drop(boss);
 
     // What the CLI reported is what the daemon names.
     let reported = |worker: &str| call("status", json!({ "worker": worker }))[0]["model"].clone();

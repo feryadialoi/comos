@@ -513,6 +513,10 @@ event travels over the mesh and that host runs its own `[notify]` command.
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
   `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
   cross the mesh.
+- `comos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
+  supervisor's subtree, as a card per worker and an activity card in the `comos events` line
+  format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,
+  from their latest 50 on.
 - Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
 - The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
   go to `/dev/null` and the standard streams, and a held request's mail says why it was held.

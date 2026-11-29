@@ -11,7 +11,7 @@ use time::{OffsetDateTime, UtcOffset};
 use unicode_width::UnicodeWidthChar;
 
 /// The event kinds the feed shows; the rest (tool calls, notes) belong to `comos watch`.
-const KINDS: [&str; 8] = [
+pub(crate) const KINDS: [&str; 8] = [
     "approval_needed",
     "approval_auto",
     "approval_answered",
@@ -190,22 +190,12 @@ fn local_time(event: &Value) -> String {
 
 fn render(event: &Value, time: &str, style: &Style) -> String {
     let kind = event["kind"].as_str().unwrap_or("");
-    let (badge, color, detail) = describe(kind, &event["data"]);
     let worker = event["worker"].as_str().unwrap_or("");
-    let (mark, kind_color) = agent(worker);
-    let (model, used, _) = fit(&model_name(event["model"].as_str()), MODEL_WIDTH);
-    let model_pad = " ".repeat(MODEL_WIDTH - used);
+    let model = event["model"].as_str();
     let mut left = style.width.unwrap_or(usize::MAX);
     // The cut is made on the plain text, piece by piece, so no color code is ever split.
     let mut line = String::new();
-    for (text, color) in [
-        (time.to_owned(), Color::Dim),
-        (format!("  {badge:<BADGE_WIDTH$}"), color),
-        (format!("  {mark} "), kind_color),
-        (format!("{:<WORKER_WIDTH$}", one_line(worker)), Color::Plain),
-        (format!("  {model}{model_pad}"), Color::Dim),
-        (format!("  {}", one_line(&detail)), Color::Plain),
-    ] {
+    for (text, color) in line_pieces(time, kind, &event["data"], worker, model) {
         let (text, used, whole) = fit(&text, left);
         line.push_str(&color.paint(&text, style.color));
         if !whole {
@@ -214,6 +204,29 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
         left -= used;
     }
     line.trim_end().to_owned()
+}
+
+/// One event's line, piece by piece with each color: time, badge, the agent kind's mark,
+/// worker, model and detail. The feed and `comos top`'s activity card both draw it.
+pub(crate) fn line_pieces(
+    time: &str,
+    kind: &str,
+    data: &Value,
+    worker: &str,
+    model: Option<&str>,
+) -> [(String, Color); 6] {
+    let (badge, color, detail) = describe(kind, data);
+    let (mark, kind_color) = agent(worker);
+    let (model, used, _) = fit(&model_name(model), MODEL_WIDTH);
+    let model_pad = " ".repeat(MODEL_WIDTH - used);
+    [
+        (time.to_owned(), Color::Dim),
+        (format!("  {badge:<BADGE_WIDTH$}"), color),
+        (format!("  {mark} "), kind_color),
+        (format!("{:<WORKER_WIDTH$}", one_line(worker)), Color::Plain),
+        (format!("  {model}{model_pad}"), Color::Dim),
+        (format!("  {}", one_line(&detail)), Color::Plain),
+    ]
 }
 
 /// A model id as shown: without a provider prefix before the last `/`, and `default` when
@@ -267,6 +280,19 @@ pub(crate) fn one_line(text: &str) -> String {
 pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String) {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     match kind {
+        // Not in the feed's KINDS; `comos top` shows tool calls.
+        "tool" => {
+            let tool = field("name");
+            let call = json!({ "tool": tool, "detail": field("detail"), "cwd": data["cwd"] });
+            let said = call_text(&call);
+            // A command or a path says little without the tool that ran it.
+            let detail = if said.starts_with(tool) {
+                said
+            } else {
+                format!("{tool} {said}")
+            };
+            ("tool", Color::Plain, detail)
+        }
         "approval_needed" => ("ask", Color::Amber, call_text(data)),
         "approval_auto" => ("auto", Color::Green, call_text(data)),
         "approval_answered" => {

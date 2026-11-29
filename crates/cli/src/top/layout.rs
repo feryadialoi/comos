@@ -336,6 +336,43 @@ pub fn age(ms: i64) -> String {
     }
 }
 
+/// Rows of a focused worker's card: four lines and the border.
+pub const FOCUS_CARD_HEIGHT: usize = 6;
+/// The narrowest a focused card gets before it takes a row of its own.
+const FOCUS_CARD_MIN: usize = 50;
+const FOCUS_GAP: usize = 2;
+
+/// Focused cards side by side in `inner` columns.
+pub fn focus_per_row(inner: usize) -> usize {
+    if inner >= 2 * FOCUS_CARD_MIN + FOCUS_GAP {
+        2
+    } else {
+        1
+    }
+}
+
+/// Where each of `count` focused cards goes in `inner` columns: its row, column and width.
+pub fn focus_cells(count: usize, inner: usize) -> Vec<(usize, usize, usize)> {
+    let per_row = focus_per_row(inner);
+    let width = inner.saturating_sub(FOCUS_GAP * (per_row - 1)) / per_row;
+    (0..count)
+        .map(|i| (i / per_row, (i % per_row) * (width + FOCUS_GAP), width))
+        .collect()
+}
+
+/// The card a row below or above `at` in a grid of `count`; a shorter last row is reached at
+/// its last card.
+pub fn grid_step(at: usize, count: usize, per_row: usize, down: bool) -> usize {
+    let per_row = per_row.max(1);
+    if !down {
+        at.checked_sub(per_row).unwrap_or(at)
+    } else if at / per_row < count.saturating_sub(1) / per_row {
+        (at + per_row).min(count - 1)
+    } else {
+        at
+    }
+}
+
 pub const HEADER_HEIGHT: u16 = 3;
 pub const APPROVAL_HEIGHT: u16 = 3;
 /// The rows the main card keeps, if it needs them, before the detail card gets what it asks for.
@@ -500,6 +537,27 @@ mod tests {
         assert_eq!(g.labels[0].2, "┊ from a");
         // The supervision line passes the handover rows on its way down.
         assert!(g.solid.contains(&(b.middle(), under, '│')));
+    }
+
+    #[test]
+    fn focused_cards_pair_up_only_when_there_is_room() {
+        // The screens' insides: the main card takes two columns of border and two of margin.
+        let at = |screen: usize| focus_cells(3, screen - 4);
+        assert_eq!(at(80), [(0, 0, 76), (1, 0, 76), (2, 0, 76)]);
+        assert_eq!(at(120), [(0, 0, 57), (0, 59, 57), (1, 0, 57)]);
+        assert_eq!(at(160), [(0, 0, 77), (0, 79, 77), (1, 0, 77)]);
+        assert_eq!((focus_per_row(101), focus_per_row(102)), (1, 2));
+        assert_eq!(focus_cells(1, 0), [(0, 0, 0)]);
+    }
+
+    #[test]
+    fn up_and_down_move_a_row_in_the_grid() {
+        let down: Vec<usize> = (0..5).map(|i| grid_step(i, 5, 2, true)).collect();
+        assert_eq!(down, [2, 3, 4, 4, 4]);
+        let up: Vec<usize> = (0..5).map(|i| grid_step(i, 5, 2, false)).collect();
+        assert_eq!(up, [0, 1, 0, 1, 2]);
+        assert_eq!(grid_step(1, 3, 1, true), 2);
+        assert_eq!(grid_step(0, 1, 0, true), 0);
     }
 
     #[test]

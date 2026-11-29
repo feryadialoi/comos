@@ -10,6 +10,7 @@ use ratatui::widgets::{Block, BorderType, Widget};
 use serde_json::json;
 use time::OffsetDateTime;
 
+use super::focus;
 use super::layout::{self, CARD_HEIGHT, Handed};
 use super::state::{App, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis};
 use crate::events::{self, call_text, fit, model_name, one_line};
@@ -26,20 +27,20 @@ const TOKENS_WIDTH: usize = 7;
 const MODEL_MAX: usize = 24;
 const MODEL_MIN: usize = 10;
 
-fn dim() -> Style {
+pub(super) fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
 }
 
-fn bold() -> Style {
+pub(super) fn bold() -> Style {
     Style::new().add_modifier(Modifier::BOLD)
 }
 
-fn amber() -> Style {
+pub(super) fn amber() -> Style {
     Style::new().fg(Color::Yellow)
 }
 
 /// The terminal style of one of the event feed's colors.
-fn style(color: events::Color) -> Style {
+pub(super) fn style(color: events::Color) -> Style {
     match color {
         events::Color::Plain => Style::new(),
         events::Color::Green => Style::new().fg(Color::Green),
@@ -51,7 +52,7 @@ fn style(color: events::Color) -> Style {
 }
 
 /// An agent's mark and its style, from the event feed's table.
-fn mark(name: &str) -> (&'static str, Style) {
+pub(super) fn mark(name: &str) -> (&'static str, Style) {
     let (mark, color) = events::agent(name);
     (mark, style(color))
 }
@@ -66,17 +67,17 @@ fn state_style(shown: Shown) -> Style {
     }
 }
 
-fn columns(text: &str) -> usize {
+pub(super) fn columns(text: &str) -> usize {
     Span::raw(text).width()
 }
 
 /// `text` cut to `width` columns, with `…` when something was left out.
-fn cut(text: &str, width: usize) -> String {
+pub(super) fn cut(text: &str, width: usize) -> String {
     fit(text, width).0
 }
 
 /// `pieces` cut to `width` columns together.
-fn line(pieces: Vec<(String, Style)>, width: usize) -> Line<'static> {
+pub(super) fn line(pieces: Vec<(String, Style)>, width: usize) -> Line<'static> {
     let mut left = width;
     let mut spans = Vec::new();
     for (text, style) in pieces {
@@ -92,7 +93,7 @@ fn line(pieces: Vec<(String, Style)>, width: usize) -> Line<'static> {
 
 /// A box with rounded corners; `title` and `right` sit in its top border. Returns the inside,
 /// one column in from the sides.
-fn card(
+pub(super) fn card(
     buf: &mut Buffer,
     area: Rect,
     title: Vec<(String, Style)>,
@@ -134,7 +135,7 @@ fn card(
     }
 }
 
-fn put(buf: &mut Buffer, area: Rect, row: u16, text: &Line) {
+pub(super) fn put(buf: &mut Buffer, area: Rect, row: u16, text: &Line) {
     if row < area.height {
         buf.set_line(area.x, area.y + row, text, area.width);
     }
@@ -142,6 +143,9 @@ fn put(buf: &mut Buffer, area: Rect, row: u16, text: &Line) {
 
 /// How tall the whole frame is at `width` columns when nothing has to be cut or scrolled.
 pub fn natural_height(app: &App, width: u16, now: i64) -> u16 {
+    if app.focus.is_some() {
+        return focus::natural_height(app, width);
+    }
     let approval = if app.card_approval().is_some() {
         layout::APPROVAL_HEIGHT
     } else {
@@ -178,6 +182,10 @@ fn detail_height(app: &App) -> u16 {
 
 pub fn draw(frame: &mut Frame, app: &App, now: i64) {
     let area = frame.area();
+    if app.focus.is_some() {
+        focus::draw(frame.buffer_mut(), area, app, now);
+        return;
+    }
     let main = main_height(app, area.width, now);
     let buf = frame.buffer_mut();
     let heights = layout::heights(
@@ -199,12 +207,23 @@ pub fn draw(frame: &mut Frame, app: &App, now: i64) {
     footer(buf, next(heights.footer), app, now);
 }
 
-fn header(buf: &mut Buffer, area: Rect, app: &App) {
+pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
     if area.height == 0 {
         return;
     }
-    let title = vec![(format!("ComOS ─ {}", one_line(&app.host)), bold())];
-    let inside = card(buf, area, title, None, dim());
+    let mut title = vec![(format!("ComOS ─ {}", one_line(&app.host)), bold())];
+    let mut keys = None;
+    if let Some(supervisor) = &app.focus {
+        let (glyph, glyph_style) = mark(supervisor);
+        let (at, all) = app.focus_position();
+        title.extend([
+            (" ─ focus: ".to_owned(), bold()),
+            (format!("{glyph} "), glyph_style),
+            (format!("{} · {at} of {all}", one_line(supervisor)), bold()),
+        ]);
+        keys = Some(("[ ] switch · esc all".to_owned(), dim()));
+    }
+    let inside = card(buf, area, title, keys, dim());
     let width = usize::from(inside.width);
     let (live, waiting, tokens) = app.totals();
     let status = match &app.link {
@@ -273,7 +292,7 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
 }
 
 /// The state of a worker with the time on its current task.
-fn state_text(app: &App, name: &str, now: i64) -> (String, Style) {
+pub(super) fn state_text(app: &App, name: &str, now: i64) -> (String, Style) {
     let Some(w) = app.worker(name) else {
         return (String::new(), Style::new());
     };
@@ -434,18 +453,22 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
     if folded {
         return [state, model, summary];
     }
+    [state, model, (usage_text(app, name), Style::new())]
+}
+
+/// A worker's latest turns as a sparkline, and its total tokens.
+pub(super) fn usage_text(app: &App, name: &str) -> String {
     let spent = app
         .worker(name)
         .filter(|w| w.usage.is_some())
         .map_or_else(|| "no usage yet".into(), |w| layout::tokens(w.tokens()));
     let turns = app.history.get(name).map(|h| h.turns.iter().copied());
     let spark = turns.map(layout::sparkline).unwrap_or_default();
-    let usage = if spark.is_empty() {
+    if spark.is_empty() {
         spent
     } else {
         format!("{spark}  {spent}")
-    };
-    [state, model, (usage, Style::new())]
+    }
 }
 
 fn graph_of(app: &App, now: i64) -> layout::Graph {
@@ -678,31 +701,24 @@ fn approval_card(buf: &mut Buffer, area: Rect, app: &App) {
     put(buf, inside, 0, &text);
 }
 
-/// An event as the detail card shows it: a badge, its color and the detail.
-fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
-    use events::Color::{Amber, Dim, Plain};
+/// An event's data with the worker's `cwd`, for paths shown relative to it.
+pub(super) fn with_cwd(event: &FeedEvent, cwd: Option<&str>) -> serde_json::Value {
     let mut data = event.data.clone();
     if let Some(fields) = data.as_object_mut()
         && !fields.contains_key("cwd")
     {
         fields.insert("cwd".into(), json!(cwd));
     }
+    data
+}
+
+/// An event as the detail card shows it: a badge, its color and the detail.
+fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
+    use events::Color::{Amber, Dim, Plain};
+    let data = with_cwd(event, cwd);
     let field = |key: &str| data[key].as_str().unwrap_or("").to_owned();
     let first = |text: String| text.trim().lines().next().unwrap_or("").to_owned();
     let (badge, color, detail) = match event.kind.as_str() {
-        "tool" => {
-            let tool = field("name");
-            let call =
-                json!({ "tool": tool, "detail": field("detail"), "cwd": data["cwd"].clone() });
-            let said = call_text(&call);
-            // A command or a path says little without the tool that ran it.
-            let detail = if said.starts_with(&tool) {
-                said
-            } else {
-                format!("{tool} {said}")
-            };
-            ("tool", Plain, detail)
-        }
         "dispatched" => ("dispatched", Dim, format!("by {}", field("by"))),
         "started" => ("started", Dim, String::new()),
         "ready" => ("ready", Dim, String::new()),
@@ -723,7 +739,7 @@ fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, 
     (badge.to_owned(), color, detail)
 }
 
-fn clock(app: &App, at: &str) -> String {
+pub(super) fn clock(app: &App, at: &str) -> String {
     let time = millis(at)
         .and_then(|ms| OffsetDateTime::from_unix_timestamp(ms.div_euclid(1000)).ok())
         .map(|t| t.to_offset(app.zone));
@@ -795,7 +811,7 @@ fn detail_card(buf: &mut Buffer, area: Rect, app: &App) {
 }
 
 /// The last line: a prompt while one is open, what an action came to, or the keys.
-fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     if area.height == 0 {
         return;
     }
@@ -836,22 +852,37 @@ fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
                 let color = if failed { Color::Red } else { Color::Green };
                 vec![(one_line(text), Style::new().fg(color))]
             }
-            None => vec![(keys(width).to_owned(), dim())],
+            None => vec![(keys(width, app.focus.is_some()).to_owned(), dim())],
         },
     };
     put(buf, area, 0, &line(pieces, width));
 }
 
 /// The key hints, shorter on a narrow screen.
-fn keys(width: usize) -> &'static str {
-    [
-        "g graph · w tree · t timeline   ←↑↓→ move · enter detail · c cancel · h handover · q",
-        "g graph · w tree · t timeline  ←↑↓→ move · enter · c cancel · h handover · q",
-        "g/w/t view · ←↑↓→ · enter · c cancel · h handover · q",
-    ]
-    .into_iter()
-    .find(|hints| columns(hints) <= width)
-    .unwrap_or("g w t · ←↑↓→ · q quit")
+fn keys(width: usize, focused: bool) -> &'static str {
+    let (hints, shortest) = if focused {
+        (
+            [
+                "←↑↓→ move · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
+                "←↑↓→ · a/d/n answer · c cancel · h handover  [ ] switch · esc all · q",
+                "a/d/n · c · h · [ ] switch · esc all · q",
+            ],
+            "[ ] switch · esc all",
+        )
+    } else {
+        (
+            [
+                "g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q",
+                "g graph · w tree · t timeline · f focus  ←↑↓→ · c cancel · h handover · q",
+                "g/w/t view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
+            ],
+            "g w t · f focus · q quit",
+        )
+    };
+    hints
+        .into_iter()
+        .find(|hints| columns(hints) <= width)
+        .unwrap_or(shortest)
 }
 
 /// A buffer as plain text, one line per row, without trailing spaces.
@@ -877,7 +908,7 @@ pub fn text_of(buf: &Buffer) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
@@ -894,7 +925,7 @@ mod tests {
 
     /// A lead with two children, one of them waiting, one handed the other's task. The lead
     /// runs a plain model id, pi one with a provider prefix, and codex has named none.
-    fn scene() -> App {
+    pub(in crate::top) fn scene() -> App {
         let mut workers = vec![
             spent(
                 running(
@@ -919,6 +950,7 @@ mod tests {
             prompt: format!("Prompt of {id}\nsecond line"),
             state: "running".into(),
             handed_from: from.map(str::to_owned),
+            check: None,
             created_at: at(secs),
         };
         let spawned = |seq: i64, name: &str, secs: i64| {
@@ -1010,6 +1042,7 @@ mod tests {
                     ),
                 ]),
                 events,
+                tools: Vec::new(),
                 watched: Some(("task-lead-0001".into(), true, watched)),
             },
             0,
@@ -1019,17 +1052,17 @@ mod tests {
     }
 
     /// 20 minutes after the test's start.
-    fn now() -> i64 {
+    pub(in crate::top) fn now() -> i64 {
         ms(1200)
     }
 
-    fn render(app: &App, width: u16, height: u16) -> String {
+    pub(in crate::top) fn render(app: &App, width: u16, height: u16) -> String {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("terminal");
         terminal.draw(|f| draw(f, app, now())).expect("draw");
         text_of(terminal.backend().buffer())
     }
 
-    fn has(frame: &str, line: &str) {
+    pub(in crate::top) fn has(frame: &str, line: &str) {
         assert!(
             frame.lines().any(|l| l.contains(line)),
             "no {line:?} in\n{frame}"
@@ -1080,7 +1113,7 @@ mod tests {
         has(&frame, "10:01:03  tool          Read src/lib.rs");
         has(
             &frame,
-            "g graph · w tree · t timeline   ←↑↓→ move · enter detail · c cancel · h handover · q",
+            "g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q",
         );
         assert!(!frame.contains("second line"), "{frame}");
         // Newest last.

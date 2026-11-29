@@ -4,6 +4,7 @@
 //! second and does what the keys ask, so a slow daemon never stops the drawing.
 
 mod draw;
+mod focus;
 mod layout;
 mod poll;
 mod state;
@@ -33,6 +34,7 @@ const ONCE_WIDTH: u16 = 100;
 /// To the reading thread.
 enum Ask {
     Watch(Option<String>),
+    Focus(Vec<String>),
     Do(Action),
 }
 
@@ -57,9 +59,17 @@ fn hostname() -> String {
         .unwrap_or(name)
 }
 
-/// Run the dashboard, or with `once` print one frame. Call it while the process has one thread:
-/// only then can the local time offset be read.
-pub fn run(once: bool) -> ExitCode {
+/// The workers whose tool calls the focused screen shows.
+fn focused(app: &App) -> Vec<String> {
+    app.focus_cards()
+        .into_iter()
+        .map(|(w, _)| w.name.clone())
+        .collect()
+}
+
+/// Run the dashboard, or with `once` print one frame; `focus` names what to open focused on.
+/// Call it while the process has one thread: only then can the local time offset be read.
+pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     if !once && !std::io::stdout().is_terminal() {
         return crate::fail(
             "top needs a terminal; for a feed use `comos events` (--follow), \
@@ -78,7 +88,8 @@ pub fn run(once: bool) -> ExitCode {
         Ok(r) => r,
         Err(e) => return crate::fail(e),
     };
-    let app = App::new(hostname(), zone);
+    let mut app = App::new(hostname(), zone);
+    app.wanted_focus = focus;
     let client = Client::new(paths);
     if once {
         print_frame(&runtime, &client, app)
@@ -105,15 +116,24 @@ fn once_width() -> u16 {
 
 /// One frame, as tall as it needs to be, without color. Fails when no daemon answers.
 fn print_frame(runtime: &Runtime, client: &Client, mut app: App) -> ExitCode {
+    let wanted = app.wanted_focus.clone();
     let read = runtime.block_on(async {
         let mut poller = poll::Poller::default();
         app.apply(poller.poll(client).await?, now());
-        // The first read picks the selection; the second reads its task's events.
+        // The first read picks the selection and the focus; the second reads their events.
+        poller.focus(focused(&app));
         poller.watch(app.selected_task());
         app.apply(poller.poll(client).await?, now());
         Ok::<(), String>(())
     });
     let answered = read.is_ok();
+    // One frame of everything would pass for the focused one that was asked for.
+    if answered
+        && app.focus.is_none()
+        && let Some(name) = wanted
+    {
+        return crate::fail(format!("no supervisor, worker or project named {name}"));
+    }
     if let Err(e) = read {
         app.link = Link::Offline(e);
     }
@@ -150,6 +170,7 @@ async fn read(
             _ = tick.tick() => {}
             ask = asks.recv() => match ask {
                 Some(Ask::Watch(task)) => poller.watch(task),
+                Some(Ask::Focus(workers)) => poller.focus(workers),
                 Some(Ask::Do(action)) => {
                     let did = poll::act(&client, action).await;
                     if tell.send(Told::Did(did)).is_err() {
@@ -175,6 +196,7 @@ fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
     let mut terminal = ratatui::try_init()?;
     let result = (|| {
         let mut watching = None;
+        let mut reading = Vec::new();
         loop {
             while let Ok(message) = told.try_recv() {
                 match message {
@@ -189,6 +211,14 @@ fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
                 watching = task.clone();
                 let _ = ask.send(Ask::Watch(task));
             }
+            let workers = focused(&app);
+            if workers != reading {
+                reading = workers.clone();
+                let _ = ask.send(Ask::Focus(workers));
+            }
+            // The main card takes two columns of border and two of margin.
+            let inner = terminal.size()?.width.saturating_sub(4);
+            app.per_row = layout::focus_per_row(inner.into());
             let at = now();
             terminal.draw(|f| draw::draw(f, &app, at))?;
             if !event::poll(FRAME)? {
