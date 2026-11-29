@@ -435,8 +435,8 @@ leaves the worktree and branch in place so no work is lost; the supervisor merge
 **Usage and done check.** Every `turn_ended` carries `usage` when the CLI reports it (input,
 output and cached tokens, cost in USD when given), stored on the task and summed per worker in
 `comos_status`. `comos_dispatch` takes `check`, a shell command run in the worker's directory
-after a turn that ends `done`; a non-zero exit makes the task `failed` with the command's output
-tail as the result, so done means the check passed, not only that the worker said so. The
+after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAGED` (section
+10); a non-zero exit makes the task `failed` with the command's output tail as the result, so done means the check passed, not only that the worker said so. The
 `turns` budget from 9.3 is dropped: a task is one turn (plus steers), and `wall_s` bounds it.
 
 **Workers survive a daemon restart.** Workers are rows in the store (kind, cwd, model, effort,
@@ -573,8 +573,9 @@ own `comos mcp` and can spawn workers that spawn workers:
 - A remote spawn is checked on the machine that runs the worker, where the caller
   (`<endpoint>@<host>`) is a root.
 - The CLI in a worker's shell is the worker too. comosd starts each worker process with
-  `COMOS_WORKER=<name>`, which its shells and tools inherit, and where it is set `comos spawn`,
-  `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
+  `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
+  same (and `COMOS_MANAGED`), as a check may run code the worker wrote. Where it is set
+  `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
   worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
   without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is

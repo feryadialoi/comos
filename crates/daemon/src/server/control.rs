@@ -1377,7 +1377,7 @@ impl Daemon {
         let log = self.home.join(format!("check-{task}.log"));
         tokio::spawn(async move {
             let report = tokio::select! {
-                report = check::run(&command, &cwd, limit, &log) => Some(report),
+                report = check::run(&worker, &command, &cwd, limit, &log) => Some(report),
                 signal = cancelled => match signal {
                     Ok(()) => None,
                     // The worker exited, which has already failed the task.

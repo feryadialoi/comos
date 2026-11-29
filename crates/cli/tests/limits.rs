@@ -781,3 +781,45 @@ fn a_workers_shell_answers_only_what_its_mcp_tools_could() {
     assert!(out.status.success(), "{out:?}");
     assert_eq!(open(), Some(1));
 }
+
+#[test]
+fn a_done_check_acts_as_the_worker_whose_work_it_checks() {
+    let d = Daemon::start("max_depth = 2\n");
+    let root = d.session();
+    let lead = d.spawn(&root.name);
+    // A check as one that runs the worker's code may be: it calls the CLI. The binary under
+    // test is all it is given; `COMOS_HOME` and `COMOS_WORKER` are the daemon's to set.
+    let checked = |worker: &str| {
+        let bin = env!("CARGO_BIN_EXE_comos");
+        let check = format!("test \"$COMOS_MANAGED\" = 1 && '{bin}' spawn --kind pi");
+        let params = json!({ "as": "human", "worker": worker, "prompt": "work", "check": check });
+        let task = name_of(&d.call("dispatch", params)["task"]);
+        wait_for(&format!("the check of {worker}"), || {
+            matches!(d.task(&task)["state"].as_str(), Some("done" | "failed"))
+        });
+        d.task(&task)
+    };
+
+    let passed = checked(&lead);
+    assert_eq!(passed["state"], json!("done"), "{passed}");
+    assert_eq!(d.workers(), 2);
+    let status = d.call("status", json!({}));
+    let child = status
+        .as_array()
+        .and_then(|all| all.iter().find(|w| w["name"] != json!(lead)))
+        .expect("what the check spawned");
+    assert_eq!(child["supervisor"], json!(lead), "{child}");
+    assert_eq!(child["depth"], json!(2), "{child}");
+    assert_eq!(child["root"], json!("claude.home.1"), "{child}");
+
+    // At the depth limit the spawn in the check is refused, and so the check fails.
+    let child = name_of(&child["name"]);
+    let refused = checked(&child);
+    assert_eq!(refused["state"], json!("failed"), "{refused}");
+    let said = refused["result"].as_str().unwrap_or("");
+    assert!(said.starts_with("check failed: "), "{said}");
+    let chain = format!("claude.home.1 > {lead} > {child} > new worker");
+    assert!(said.contains("depth_limit: "), "{said}");
+    assert!(said.contains(&chain), "{said}");
+    assert_eq!(d.workers(), 2, "nothing was added");
+}
