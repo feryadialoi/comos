@@ -301,6 +301,15 @@ pub struct Limits {
     pub max_concurrent_wakes: u16,
     pub wake_wall_s: u32,
     pub ttl_s: u32,
+    /// How deep workers may supervise workers: 1 is a worker whose supervisor is not one.
+    pub max_depth: u16,
+    /// Live workers one supervisor may have.
+    pub max_workers_per_supervisor: u16,
+    /// Live workers on this machine.
+    pub max_workers: u16,
+    /// Tokens the workers under one root supervisor may use before it gets no more spawns or
+    /// dispatches. `None` is no budget.
+    pub subtree_token_budget: Option<u64>,
 }
 
 impl Default for Limits {
@@ -311,6 +320,10 @@ impl Default for Limits {
             max_concurrent_wakes: 2,
             wake_wall_s: 15 * 60,
             ttl_s: 60 * 60,
+            max_depth: 3,
+            max_workers_per_supervisor: 6,
+            max_workers: 10,
+            subtree_token_budget: None,
         }
     }
 }

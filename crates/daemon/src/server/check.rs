@@ -29,11 +29,17 @@ impl Drop for Group {
     }
 }
 
-/// Run `sh -c command` in `cwd`. Dropping the future stops the check. The output goes to the
+/// Run `sh -c command` in `cwd` as the worker `worker`, whose code it may well run. Dropping the future stops the check. The output goes to the
 /// scratch file `log` rather than a pipe, so a process left in the background cannot hold the
 /// check open.
-pub(super) async fn run(command: &str, cwd: &str, limit: Duration, log: &Path) -> Report {
-    match start_and_wait(command, cwd, limit, log).await {
+pub(super) async fn run(
+    worker: &str,
+    command: &str,
+    cwd: &str,
+    limit: Duration,
+    log: &Path,
+) -> Report {
+    match start_and_wait(worker, command, cwd, limit, log).await {
         Ok(report) => report,
         Err(e) => Report {
             passed: false,
@@ -44,6 +50,7 @@ pub(super) async fn run(command: &str, cwd: &str, limit: Duration, log: &Path) -
 }
 
 async fn start_and_wait(
+    worker: &str,
     command: &str,
     cwd: &str,
     limit: Duration,
@@ -58,6 +65,10 @@ async fn start_and_wait(
         .arg(command)
         .current_dir(cwd)
         .env("PWD", cwd)
+        // As in the worker process: the `comos` CLI acts as the worker, and `comos hook`
+        // stays quiet (DESIGN.md sections 8 and 10).
+        .env("COMOS_WORKER", worker)
+        .env("COMOS_MANAGED", "1")
         .stdin(Stdio::null())
         .stdout(write.try_clone()?)
         .stderr(write)
@@ -108,7 +119,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cwd = dir.path().display().to_string();
         let log = dir.path().join("log");
-        let report = run(command, &cwd, Duration::from_secs(limit_s), &log).await;
+        let limit = Duration::from_secs(limit_s);
+        let report = run("claude.p.w1", command, &cwd, limit, &log).await;
         assert!(!log.exists(), "the scratch file is gone");
         (report, dir)
     }
@@ -120,6 +132,12 @@ mod tests {
         assert_eq!(r.code, Some(0));
         assert_eq!(r.output, "one\ntwo\nthree\n");
         assert!(dir.path().join("here").exists());
+    }
+
+    #[tokio::test]
+    async fn runs_with_the_environment_of_the_worker() {
+        let (r, _dir) = check("echo \"$COMOS_WORKER $COMOS_MANAGED\"", 10).await;
+        assert_eq!(r.output, "claude.p.w1 1\n");
     }
 
     #[tokio::test]
@@ -162,6 +180,7 @@ mod tests {
         let cwd = dir.path().display().to_string();
         let log = dir.path().join("log");
         let running = run(
+            "claude.p.w1",
             "(sleep 2; touch late) & sleep 30",
             &cwd,
             Duration::from_secs(60),

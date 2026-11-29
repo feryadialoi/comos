@@ -168,6 +168,8 @@ pub async fn ensure_running(paths: &Paths, exe: &Path) -> Result<(), ClientError
             cmd.arg("--idle-exit").arg(idle_exit_s.to_string());
         }
         cmd.env("COMOS_HOME", &paths.home)
+            // Whoever starts it, the daemon and what it runs are no worker.
+            .env_remove("COMOS_WORKER")
             .stdin(Stdio::null())
             .stdout(log.try_clone()?)
             .stderr(log)

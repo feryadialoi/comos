@@ -56,6 +56,12 @@ pub struct WorkerRow {
     pub cwd: String,
     pub branch: Option<String>,
     pub supervisor: String,
+    /// 1 under a supervisor that is no worker; 0 from a daemon older than the field.
+    #[serde(default)]
+    pub depth: usize,
+    /// The supervisor at the top of its chain, whose subtree the token budget is of.
+    #[serde(default)]
+    pub root: String,
     pub state: String,
     pub current_task: Option<String>,
     pub usage: Option<Usage>,
@@ -66,6 +72,18 @@ impl WorkerRow {
     pub fn tokens(&self) -> u64 {
         self.usage.as_ref().map_or(0, Usage::total)
     }
+}
+
+/// The `limits` answer: what the daemon enforces on workers.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct LimitsRow {
+    pub max_depth: usize,
+    pub max_workers_per_supervisor: usize,
+    pub max_workers: usize,
+    pub subtree_token_budget: Option<u64>,
+    /// With a budget, root supervisor -> the tokens its subtree has used.
+    #[serde(default)]
+    pub subtree_tokens: HashMap<String, u64>,
 }
 
 /// One endpoint of the `peers` answer: enough to name a supervisor's model.
@@ -476,6 +494,8 @@ pub enum Link {
 #[derive(Debug, Default)]
 pub struct Update {
     pub workers: Vec<WorkerRow>,
+    /// `None` from a daemon older than `limits`.
+    pub limits: Option<LimitsRow>,
     pub peers: Vec<PeerRow>,
     pub approvals: Vec<ApprovalRow>,
     /// `None` when nothing happened that could change a task.
@@ -494,6 +514,7 @@ pub struct App {
     pub zone: UtcOffset,
     pub link: Link,
     pub workers: Vec<WorkerRow>,
+    pub limits: Option<LimitsRow>,
     /// Endpoint name -> the model its hooks last reported.
     pub peer_models: HashMap<String, String>,
     pub approvals: Vec<ApprovalRow>,
@@ -536,6 +557,7 @@ impl App {
             zone,
             link: Link::Connecting,
             workers: Vec::new(),
+            limits: None,
             peer_models: HashMap::new(),
             approvals: Vec::new(),
             tasks: Vec::new(),
@@ -565,6 +587,7 @@ impl App {
         let card = self.card_approval().map(|a| a.request_id.clone());
         self.link = Link::Online;
         self.workers = update.workers;
+        self.limits = update.limits;
         self.peer_models = update
             .peers
             .into_iter()
@@ -652,6 +675,39 @@ impl App {
         Some(events::supervisor_model_name(
             self.peer_models.get(name).map(String::as_str),
         ))
+    }
+
+    /// Whether `supervisor` has all the live workers it may have.
+    pub fn full(&self, supervisor: &str) -> bool {
+        self.limits.as_ref().is_some_and(|limits| {
+            let live = self
+                .workers
+                .iter()
+                .filter(|w| w.supervisor == supervisor && w.state != "exited")
+                .count();
+            live >= limits.max_workers_per_supervisor
+        })
+    }
+
+    /// What a worker's card or row adds about the limits: its depth when it is under another
+    /// worker, and `full` when it can have no more workers of its own.
+    pub fn limit_tags(&self, worker: &WorkerRow) -> Option<String> {
+        let limits = self.limits.as_ref()?;
+        let depth = (worker.depth > 1)
+            .then(|| format!("depth {} of {}", worker.depth, limits.max_depth));
+        let full = self.full(&worker.name).then(|| "full".to_owned());
+        let tags: Vec<String> = depth.into_iter().chain(full).collect();
+        (!tags.is_empty()).then(|| tags.join(" · "))
+    }
+
+    /// With a budget, what the focused subtree has used and may use. The daemon counts it from
+    /// the root of the chain, which is the focused supervisor unless its own record is gone.
+    pub fn focus_budget(&self) -> Option<(u64, u64)> {
+        let limits = self.limits.as_ref()?;
+        let budget = limits.subtree_token_budget?;
+        let (worker, _) = *self.focus_cards().first()?;
+        let used = limits.subtree_tokens.get(&worker.root).copied();
+        Some((used.unwrap_or(0), budget))
     }
 
     pub fn selected_worker(&self) -> Option<&WorkerRow> {
@@ -1342,6 +1398,8 @@ pub mod tests {
             cwd: "/w".into(),
             branch: None,
             supervisor: supervisor.into(),
+            depth: 0,
+            root: String::new(),
             state: "idle".into(),
             current_task: None,
             usage: None,
