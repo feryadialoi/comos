@@ -36,6 +36,15 @@ pub(super) struct WorkerSlot {
     wrapping: Option<Uuid>,
 }
 
+/// What an exiting worker leaves to record, read as it was marked exited: from then on its name
+/// is free for another worker.
+struct Exiting {
+    /// Its model, as [`Daemon::event_of`] takes it.
+    model: Option<String>,
+    /// Its unfinished tasks.
+    orphans: Vec<Uuid>,
+}
+
 struct Approval {
     /// The driver's own request id.
     request: String,
@@ -68,6 +77,13 @@ pub(super) struct WorkerInfo {
     usage: Option<Usage>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
+}
+
+impl WorkerInfo {
+    /// The model as an event keeps it, empty for none.
+    fn stamp(&self) -> String {
+        self.model.clone().unwrap_or_default()
+    }
 }
 
 /// What a worker is steered with before a cancel with wrap-up (DESIGN.md section 9.7).
@@ -402,15 +418,25 @@ impl Daemon {
     }
 
     fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
-        // The model of this moment, empty for none: the name may later be another worker's.
-        let model = self
-            .workers()
-            .get(worker)
-            .map(|w| w.info.model.clone().unwrap_or_default());
+        // The model of this moment: the name may later be another worker's.
+        let model = self.workers().get(worker).map(|w| w.info.stamp());
+        self.event_of(task, worker, model.as_deref(), kind, data);
+    }
+
+    /// [`Daemon::event`] of a worker that ran `model`: empty for none, `None` when no worker
+    /// of that name is known.
+    fn event_of(
+        self: &Arc<Self>,
+        task: Option<Uuid>,
+        worker: &str,
+        model: Option<&str>,
+        kind: &str,
+        data: Value,
+    ) {
         let now = OffsetDateTime::now_utc();
         let added = self
             .store()
-            .add_event(task, worker, kind, &data, model.as_deref(), now);
+            .add_event(task, worker, kind, &data, model, now);
         if let Err(e) = added {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
@@ -905,60 +931,86 @@ impl Daemon {
             }
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
             Event::Exited { code, stderr } => {
-                let orphans: Vec<Uuid> = match self.workers().get_mut(name) {
-                    Some(w) => {
-                        w.info.state = "exited";
-                        w.ready = false;
-                        w.approvals.clear();
-                        w.walls.clear();
-                        // Stops a running check; its task fails below with the others.
-                        w.check = None;
-                        w.wrapping = None;
-                        w.info.queued = 0;
-                        w.info
-                            .current_task
-                            .take()
-                            .into_iter()
-                            .chain(w.queue.drain(..))
-                            .collect()
-                    }
-                    None => Vec::new(),
-                };
-                let tail: String = stderr
-                    .trim()
-                    .chars()
-                    .rev()
-                    .take(500)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                let why = format!("worker {name} exited (code {code:?}): {tail}");
-                for t in orphans {
-                    let _ = self.store().set_task_state(
-                        t,
-                        "failed",
-                        Some(&why),
-                        OffsetDateTime::now_utc(),
-                    );
-                    self.event(
-                        Some(t),
-                        name,
-                        "turn_ended",
-                        json!({ "outcome": "failed", "text": why }),
-                    );
-                }
-                eprintln!("comosd: {why}");
-                let _ = self.store().set_worker_exited(name, true);
-                self.event(
-                    None,
-                    name,
-                    "exited",
-                    json!({ "code": code, "stderr": tail }),
-                );
-                self.activity_ended();
+                let exiting = self.mark_exited(name);
+                self.record_exit(name, exiting, code, &stderr);
             }
         }
+    }
+
+    /// Mark the worker exited, and take what is left to record about it.
+    fn mark_exited(&self, name: &str) -> Exiting {
+        let mut workers = self.workers();
+        let Some(w) = workers.get_mut(name) else {
+            return Exiting {
+                model: None,
+                orphans: Vec::new(),
+            };
+        };
+        w.info.state = "exited";
+        w.ready = false;
+        w.approvals.clear();
+        w.walls.clear();
+        // Stops a running check; its task fails with the others.
+        w.check = None;
+        w.wrapping = None;
+        w.info.queued = 0;
+        Exiting {
+            model: Some(w.info.stamp()),
+            orphans: w
+                .info
+                .current_task
+                .take()
+                .into_iter()
+                .chain(w.queue.drain(..))
+                .collect(),
+        }
+    }
+
+    /// Fail the tasks an exited worker leaves and record its end, all under its own model:
+    /// another worker may have its name by now.
+    fn record_exit(
+        self: &Arc<Self>,
+        name: &str,
+        exiting: Exiting,
+        code: Option<i32>,
+        stderr: &str,
+    ) {
+        let model = exiting.model.as_deref();
+        let tail: String = stderr
+            .trim()
+            .chars()
+            .rev()
+            .take(500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let why = format!("worker {name} exited (code {code:?}): {tail}");
+        for t in exiting.orphans {
+            let _ = self.store().set_task_state(
+                t,
+                "failed",
+                Some(&why),
+                OffsetDateTime::now_utc(),
+            );
+            self.event_of(
+                Some(t),
+                name,
+                model,
+                "turn_ended",
+                json!({ "outcome": "failed", "text": why }),
+            );
+        }
+        eprintln!("comosd: {why}");
+        let _ = self.store().set_worker_exited(name, true);
+        self.event_of(
+            None,
+            name,
+            model,
+            "exited",
+            json!({ "code": code, "stderr": tail }),
+        );
+        self.activity_ended();
     }
 
     /// Put `env` in the inbox of `supervisor`: stored here, or for `<endpoint>@<host>` sent
@@ -1749,6 +1801,114 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A daemon that serves nothing: a store in memory and no workers yet.
+    fn daemon(home: &std::path::Path) -> Arc<Daemon> {
+        let paths = Paths::new(home);
+        let cfg = Config::load(&paths.config()).expect("default config");
+        let mesh = mesh::MeshState::new(&paths, None).expect("mesh");
+        Arc::new(Daemon {
+            store: Mutex::new(Store::open_in_memory().expect("store")),
+            notify: Notify::new(),
+            wake_slots: Semaphore::new(1),
+            cfg,
+            home: paths.home.clone(),
+            exe: "comos".into(),
+            wakes_per_thread: Mutex::new(HashMap::new()),
+            waking: Mutex::new(HashSet::new()),
+            workers: Mutex::new(HashMap::new()),
+            mesh,
+            nudges: nudge::NudgeState::default(),
+            policy_hold: Vec::new(),
+            connections: AtomicUsize::new(0),
+            activity_seq: AtomicU64::new(0),
+            idle_notify: Notify::new(),
+        })
+    }
+
+    /// A busy worker running `model`, with one task current and one queued; no process.
+    fn slot(name: &str, model: &str, current: Uuid, queued: Uuid) -> WorkerSlot {
+        WorkerSlot {
+            info: WorkerInfo {
+                name: name.into(),
+                kind: AgentKind::Claude,
+                project: "p".into(),
+                cwd: "/w".into(),
+                model: Some(model.into()),
+                effort: None,
+                worktree: None,
+                branch: None,
+                supervisor: HUMAN.into(),
+                state: "busy",
+                current_task: Some(current),
+                queued: 1,
+                session: None,
+                usage: None,
+                started_at: OffsetDateTime::now_utc(),
+            },
+            commands: mpsc::unbounded_channel().0,
+            kill: None,
+            ready: true,
+            queue: VecDeque::from([queued]),
+            walls: HashMap::new(),
+            current_wall: None,
+            check: None,
+            approvals: HashMap::new(),
+            choice: ModelChoice::default(),
+            wrapping: None,
+        }
+    }
+
+    #[test]
+    fn an_exiting_workers_last_events_keep_its_model_when_its_name_is_taken() {
+        // The mesh endpoint needs a runtime to be made in.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let d = daemon(home.path());
+        let name = "claude.p.w1";
+        let (current, queued) = (Uuid::now_v7(), Uuid::now_v7());
+        let add = |model: &str, current, queued| {
+            let worker = slot(name, model, current, queued);
+            d.workers().insert(name.into(), worker);
+        };
+        add("old-model", current, queued);
+        let exiting = d.mark_exited(name);
+        assert_eq!(d.workers()[name].info.state, "exited");
+        // The name is free now, and another worker takes it before the old one's end is
+        // recorded, which a spawn on another thread can do.
+        add("new-model", Uuid::now_v7(), Uuid::now_v7());
+        d.record_exit(name, exiting, Some(3), "boom");
+        d.event(None, name, "ready", json!({}));
+
+        let kinds = ["turn_ended", "exited", "ready"].map(String::from);
+        let recorded: Vec<(String, Option<Uuid>, Option<String>)> = d
+            .store()
+            .all_events(Some(0), None, &kinds, 10)
+            .expect("events")
+            .into_iter()
+            .map(|e| (e.kind, e.task, e.model))
+            .collect();
+        let of = |kind: &str, task, model: &str| (kind.to_owned(), task, Some(model.to_owned()));
+        assert_eq!(
+            recorded,
+            [
+                of("turn_ended", Some(current), "old-model"),
+                of("turn_ended", Some(queued), "old-model"),
+                of("exited", None, "old-model"),
+                // A lookup by name would have given the old events this one.
+                of("ready", None, "new-model"),
+            ]
+        );
+        // The new worker is untouched by the old one's end.
+        let new = &d.workers()[name];
+        assert_eq!((new.info.state, new.queue.len()), ("busy", 1));
+    }
+
     #[test]
     fn held_approval_mail_says_why_the_policy_held_it() {
         let data = serde_json::json!({ "request_id": "r1", "tool": "Bash", "detail": "git push",
