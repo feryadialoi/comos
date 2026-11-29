@@ -143,7 +143,8 @@ weighs it like one.
 | agy | waits | mail is added when the turn ends |
 
 A hook finds its session through the comos MCP server its agent started, so register
-`comos mcp` as a direct command, not through a wrapper shell.
+`comos mcp` as a direct command, not through a wrapper shell. Each hook nudge also reports the
+session's current model, so `comos peers` and `comos top` show which model each supervisor runs.
 
 ### Pick the thinking
 

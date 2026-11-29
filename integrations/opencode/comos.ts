@@ -18,11 +18,25 @@ const COMOS = process.env.COMOS_BIN || "comos";
 
 type Answer = { endpoint?: string; messages?: unknown[]; superseded?: boolean; text?: string };
 
-function hook(event: "busy" | "idle", onChild?: (c: ChildProcess) => void): Promise<Answer> {
+function formatModel(m: any): string | undefined {
+  if (!m) return undefined;
+  if (typeof m === "string") return m || undefined;
+  const id = m.id ?? m.modelID;
+  if (typeof id !== "string" || !id) return undefined;
+  return typeof m.providerID === "string" && m.providerID ? `${m.providerID}/${id}` : id;
+}
+
+function hook(
+  event: "busy" | "idle",
+  model?: string,
+  onChild?: (c: ChildProcess) => void,
+): Promise<Answer> {
   return new Promise((resolve) => {
+    const args = ["hook", "--kind", "opencode", event, "--json"];
+    if (model) args.push("--model", model);
     let child: ChildProcess;
     try {
-      child = spawn(COMOS, ["hook", "--kind", "opencode", event, "--json"], {
+      child = spawn(COMOS, args, {
         stdio: ["ignore", "pipe", "ignore"],
       });
     } catch {
@@ -49,11 +63,21 @@ export default {
     let watching: string | undefined;
     const mail = new Map<string, string>();
 
+    async function sessionModel(sessionID: string): Promise<string | undefined> {
+      try {
+        const info = await ctx.session.get?.({ sessionID });
+        return formatModel(info?.model ?? info?.data?.model);
+      } catch {
+        return undefined;
+      }
+    }
+
     // Watch for mail for this session; at most one watch, for the session idle last.
     async function arm(sessionID: string) {
       watching = sessionID;
       if (watch) return;
-      const answer = await hook("idle", (c) => (watch = c));
+      const model = await sessionModel(sessionID);
+      const answer = await hook("idle", model, (c) => (watch = c));
       watch = undefined;
       const target = watching;
       if (!target) return;
@@ -71,7 +95,8 @@ export default {
 
     await ctx.session.hook("prompt", async (event: any) => {
       watching = undefined;
-      const answer = await hook("busy");
+      const model = await sessionModel(event.sessionID);
+      const answer = await hook("busy", model);
       if (answer.text) mail.set(event.sessionID, answer.text);
       else mail.delete(event.sessionID);
     });

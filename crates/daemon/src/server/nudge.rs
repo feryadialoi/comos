@@ -50,6 +50,8 @@ pub(super) struct NudgeParams {
     pids: Vec<u32>,
     event: NudgeEvent,
     timeout_s: Option<u64>,
+    /// The model this session is currently running, if the hook could read it.
+    model: Option<String>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -92,6 +94,11 @@ impl Daemon {
                 "no live comos mcp shares this hook's agent process",
             ));
         };
+        if let Some(model) = p.model.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+            self.store()
+                .set_endpoint_model(&name, model)
+                .map_err(store_err)?;
+        }
         let token = self.nudges.order.fetch_add(1, Ordering::Relaxed);
         // Any event ends the previous watch; only `idle` arms a new one.
         let cancelled = if p.event == NudgeEvent::Idle {
