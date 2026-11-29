@@ -171,7 +171,8 @@ impl Poller {
     }
 }
 
-/// Do one action as the human at the CLI, and say what came of it.
+/// Do one action as the CLI's caller (the human, unless a worker runs this), and say what came
+/// of it.
 pub async fn act(client: &Client, action: Action) -> Result<String, String> {
     let (method, params) = match &action {
         Action::Quit => return Ok(String::new()),
@@ -181,11 +182,11 @@ pub async fn act(client: &Client, action: Action) -> Result<String, String> {
             note,
         } => (
             "approve",
-            json!({ "as": "human", "request_id": request_id, "allow": allow, "note": note }),
+            json!({ "as": crate::caller(), "request_id": request_id, "allow": allow, "note": note }),
         ),
-        Action::Cancel { task } => ("cancel", json!({ "as": "human", "task": task })),
+        Action::Cancel { task } => ("cancel", json!({ "as": crate::caller(), "task": task })),
         Action::Handover { task, to } => {
-            ("handover", json!({ "as": "human", "task": task, "to": to }))
+            ("handover", json!({ "as": crate::caller(), "task": task, "to": to }))
         }
     };
     let answer = call(client, method, params)

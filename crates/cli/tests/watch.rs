@@ -15,6 +15,8 @@ fn comos(home: &Path, args: &[&str]) -> String {
     let out = Command::new(env!("CARGO_BIN_EXE_comos"))
         .args(args)
         .env("COMOS_HOME", home)
+        // These act as the human, even when the tests run in a worker's shell.
+        .env_remove("COMOS_WORKER")
         .output()
         .expect("run comos");
     assert!(

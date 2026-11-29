@@ -712,16 +712,31 @@ impl Daemon {
         });
     }
 
-    /// The live local endpoint making the call, or `None` for the human at the CLI and for a
-    /// caller on a paired host (`<endpoint>@<host>`, which `on_control` sets), as neither has
-    /// an endpoint here.
+    /// Whether `name` is a worker of this daemon that is running or being launched.
+    fn is_worker(&self, name: &str) -> bool {
+        let workers = self.workers();
+        let launching = workers.reserved.get(name).is_some_and(Option::is_some);
+        launching || workers.get(name).is_some_and(|w| w.info.state != "exited")
+    }
+
+    /// A caller on this machine other than the human: one of this daemon's workers, whose
+    /// shell may call with no endpoint of its own, or a live endpoint.
+    pub(super) fn check_local_caller(&self, caller: &str) -> Result<(), RpcError> {
+        if self.is_worker(caller) {
+            return Ok(());
+        }
+        self.check_caller(&self.store(), caller)
+    }
+
+    /// The endpoint making the call, or `None` when there is none here: for the human at the
+    /// CLI, for a caller on a paired host (`<endpoint>@<host>`, which `on_control` sets), and
+    /// for a worker without `comos mcp`.
     fn actor(&self, caller: &str) -> Result<Option<comos_store::Endpoint>, RpcError> {
         if caller == HUMAN || caller.contains('@') {
             return Ok(None);
         }
-        let store = self.store();
-        self.check_caller(&store, caller)?;
-        store.endpoint(caller).map_err(store_err)
+        self.check_local_caller(caller)?;
+        self.store().endpoint(caller).map_err(store_err)
     }
 
     fn check_supervisor(supervisor: &str, caller: &str, worker: &str) -> Result<(), RpcError> {
@@ -975,6 +990,7 @@ impl Daemon {
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
         let spec = Spec {
+            name: row.name.clone(),
             kind: row.kind,
             program: self.cfg.program(row.kind),
             cwd: row.cwd.clone().into(),

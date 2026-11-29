@@ -15,6 +15,8 @@ fn comos(home: &Path, args: &[&str]) -> Value {
     let out = Command::new(env!("CARGO_BIN_EXE_comos"))
         .args(args)
         .env("COMOS_HOME", home)
+        // These act as the human, even when the tests run in a worker's shell.
+        .env_remove("COMOS_WORKER")
         .output()
         .expect("run comos");
     assert!(
@@ -207,6 +209,53 @@ fn paired(dir: &Path, b_config: &str) -> (PathBuf, PathBuf, String) {
         host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
     });
     (a_home, b_home, a_fp)
+}
+
+#[test]
+fn a_worker_without_an_endpoint_reaches_a_paired_host_as_itself() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let worker = dir.path().join("stays.sh");
+    std::fs::write(&worker, "#!/bin/sh\nwhile read -r line; do :; done\n").expect("script");
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let programs = format!("[programs]\nclaude = \"{}\"\n", worker.display());
+    let (a_home, b_home, a_fp) = paired(dir.path(), &programs);
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    until("a to be connected again", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    // `a` reads its config when it starts, so it starts again to have the script too.
+    std::fs::write(
+        a_home.join("config.toml"),
+        format!("[wake]\nenabled = false\n{programs}"),
+    )
+    .expect("config");
+    stop_daemon(&a_home);
+    until("a to have stopped", 20, || {
+        Command::new(env!("CARGO_BIN_EXE_comos"))
+            .args(["status"])
+            .env("COMOS_HOME", &a_home)
+            .output()
+            .is_ok_and(|o| !o.status.success())
+    });
+    until("a to connect to vps again", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    let cwd = dir.path().to_str().expect("utf8");
+    let lead = comos(&a_home, &["spawn", "--kind", "claude", "--cwd", cwd])["name"].clone();
+    let lead = lead.as_str().expect("name");
+
+    // What the CLI does in that worker's shell.
+    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        .args(["spawn", "--kind", "claude", "--host", "vps", "--cwd", cwd])
+        .env("COMOS_HOME", &a_home)
+        .env("COMOS_WORKER", lead)
+        .output()
+        .expect("run comos");
+    assert!(out.status.success(), "{out:?}");
+    let spawned: Value = serde_json::from_slice(&out.stdout).expect("json output");
+    assert_eq!(spawned["supervisor"], json!(format!("{lead}@mac")), "{spawned}");
 }
 
 /// Call a tool that must fail, and return what it said.

@@ -833,6 +833,8 @@ impl Daemon {
             .env("PWD", &job.cwd)
             // Its mail is its prompt: `comos hook` stays quiet in it (DESIGN.md section 8).
             .env("COMOS_MANAGED", "1")
+            // Nor is it a worker, even under a daemon started by hand from a worker's shell.
+            .env_remove("COMOS_WORKER")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

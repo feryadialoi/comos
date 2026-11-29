@@ -367,7 +367,8 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_kill` | `worker` | ok |
 
 On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
-`approve`, `cancel`, `handover`, `kill`, acting as `human`.
+`approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
+worker (section 10).
 
 ### 9.5 Model selection
 
@@ -571,9 +572,14 @@ own `comos mcp` and can spawn workers that spawn workers:
   from before this limit are not counted.
 - A remote spawn is checked on the machine that runs the worker, where the caller
   (`<endpoint>@<host>`) is a root.
-- These bound what goes through a worker's `comos mcp`. A worker that runs the `comos` CLI from
-  its shell acts as `human`, a root: the machine limit still holds, depth and its own subtree do
-  not.
+- The CLI in a worker's shell is the worker too. comosd starts each worker process with
+  `COMOS_WORKER=<name>`, which its shells and tools inherit, and where it is set `comos spawn`,
+  `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
+  worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
+  comosd takes one of its running workers as a caller even without an endpoint (a worker
+  without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
+  unchanged. This stops a worker that loops or oversteps, not a hostile one: it can unset the
+  variable, or call the socket as `human`.
 
 ## 11. Security
 

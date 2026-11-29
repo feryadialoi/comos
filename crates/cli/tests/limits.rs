@@ -15,7 +15,9 @@ use serde_json::{Value, json};
 use common::{DaemonGuard, Mcp};
 
 /// A worker that serves any number of turns, each using 1234 tokens. A prompt with
-/// `please-hold` runs until it is steered or aborted, one with `please-quit` ends the process.
+/// `please-hold` runs until it is steered or aborted, one with `please-quit` ends the process,
+/// and one with `please-run` first runs the shell script `run-$COMOS_WORKER` beside this one,
+/// as an agent runs its shell tool: in a child of the worker process, with its environment.
 const WORKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 end_turn() {
@@ -31,13 +33,30 @@ while read -r line; do
       case "$line" in
         *please-quit*) exit 0 ;;
         *please-hold*) ;;
+        *please-run*)
+          run="$(dirname "$0")/run-$COMOS_WORKER"
+          sh "$run" </dev/null >"$run.out" 2>&1
+          echo $? >"$run.code"
+          end_turn ;;
         *) end_turn ;;
       esac ;;
   esac
 done
 "#;
 
-/// A daemon of its own home, whose pi is [`WORKER`], with `limits` as the `[limits]` table.
+/// A claude-protocol worker that asks to push, and waits.
+const ASKER: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r init
+say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+read -r prompt || exit 0
+say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5"}'
+say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push origin main"}}}'
+while read -r line; do :; done
+"#;
+
+/// A daemon of its own home, whose pi is [`WORKER`] and whose claude is [`ASKER`], with
+/// `limits` as the `[limits]` table.
 struct Daemon {
     dir: tempfile::TempDir,
     home: PathBuf,
@@ -61,14 +80,20 @@ impl Daemon {
         let cwd = dir.path().join("proj");
         std::fs::create_dir_all(&home).expect("create home");
         std::fs::create_dir_all(&cwd).expect("create cwd");
-        let script = dir.path().join("worker.sh");
-        std::fs::write(&script, WORKER).expect("write script");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, body).expect("write script");
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&path, mode).expect("chmod");
+            path.display().to_string()
+        };
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[wake]\nenabled = false\n\n[limits]\n{limits}\n[programs]\npi = \"{}\"\n",
-                script.display()
+                "[wake]\nenabled = false\n\n[limits]\n{limits}\n[programs]\npi = \"{}\"\n\
+                 claude = \"{}\"\n",
+                script("worker.sh", WORKER),
+                script("asker.sh", ASKER),
             ),
         )
         .expect("write config");
@@ -123,6 +148,11 @@ impl Daemon {
 
     fn spawn(&self, caller: &str) -> String {
         name_of(&self.call("spawn", self.spawn_params(caller))["name"])
+    }
+
+    fn spawn_kind(&self, caller: &str, kind: &str) -> String {
+        let params = json!({ "as": caller, "kind": kind, "cwd": self.cwd });
+        name_of(&self.call("spawn", params)["name"])
     }
 
     fn spawn_refused(&self, caller: &str) -> (String, String) {
@@ -188,6 +218,56 @@ impl Daemon {
         wait_for(&format!("{worker} to exit"), || {
             self.status(worker)["state"] == json!("exited")
         });
+    }
+
+    /// Run `script` in the shell of `worker`, a [`WORKER`], during a turn of its own. In it
+    /// `comos` is the binary under test, with only the environment the worker gives its
+    /// shell: nothing here sets `COMOS_HOME` or `COMOS_WORKER`. Returns its exit status and
+    /// output.
+    fn shell(&self, worker: &str, script: &str) -> (bool, String) {
+        let run = self.dir.path().join(format!("run-{worker}"));
+        let bin = env!("CARGO_BIN_EXE_comos");
+        std::fs::write(&run, format!("comos() {{ '{bin}' \"$@\"; }}\n{script}\n"))
+            .expect("write the shell script");
+        let task = self.dispatch(worker, "please-run");
+        self.until_task(&task, "done");
+        let read = |suffix: &str| {
+            let path = format!("{}.{suffix}", run.display());
+            std::fs::read_to_string(path).expect("what the shell left")
+        };
+        (read("code").trim() == "0", read("out"))
+    }
+
+    /// A command that must work in the shell of `worker`; its JSON answer.
+    fn shell_json(&self, worker: &str, command: &str) -> Value {
+        let (ok, out) = self.shell(worker, command);
+        assert!(ok, "{command} in {worker}: {out}");
+        serde_json::from_str(&out).unwrap_or_else(|e| panic!("{command}: {e}: {out}"))
+    }
+
+    /// A command that must be refused in the shell of `worker`; what it said.
+    fn shell_refused(&self, worker: &str, command: &str) -> String {
+        let (ok, out) = self.shell(worker, command);
+        assert!(!ok, "{command} in {worker} was not refused: {out}");
+        out
+    }
+
+    /// The open approval of `task`, once there is one.
+    fn approval_of(&self, task: &str) -> Option<String> {
+        let open = self.call("approvals", json!({}));
+        let found = open.as_array()?.iter().find(|a| a["task"] == json!(task))?;
+        Some(name_of(&found["request_id"]))
+    }
+
+    fn ask_approval(&self, worker: &str, approvals: &str) -> (String, String) {
+        let params =
+            json!({ "as": "human", "worker": worker, "prompt": "push", "approvals": approvals });
+        let task = name_of(&self.call("dispatch", params)["task"]);
+        wait_for(&format!("{worker} asking"), || {
+            self.approval_of(&task).is_some()
+        });
+        let request = self.approval_of(&task).expect("the request");
+        (task, request)
     }
 
     fn kill(&self, worker: &str) {
@@ -588,4 +668,116 @@ fn top_shows_depth_full_the_machine_limit_and_the_budget() {
         &focused,
         "─ focus: ✻ claude.home.1 · unknown · full · 1 of 1 ",
     );
+}
+
+#[test]
+fn the_cli_in_a_workers_shell_acts_as_that_worker() {
+    let d = Daemon::start("max_depth = 2\n");
+    // No worker here has `comos mcp`, so none is a registered endpoint.
+    let root = d.session();
+    let lead = d.spawn(&root.name);
+
+    // A spawn from its shell is its own child, not a root under the human.
+    let spawned = d.shell_json(&lead, "comos spawn --kind pi");
+    let child = name_of(&spawned["name"]);
+    let status = d.status(&child);
+    assert_eq!(status["supervisor"], json!(lead), "{status}");
+    assert_eq!(status["depth"], json!(2), "{status}");
+    assert_eq!(status["root"], json!("claude.home.1"), "{status}");
+
+    // At the depth limit the shell is refused like the MCP tools.
+    let said = d.shell_refused(&child, "comos spawn --kind pi");
+    let chain = format!("claude.home.1 > {lead} > {child} > new worker");
+    assert!(said.contains("depth_limit: "), "{said}");
+    assert!(said.contains(&chain), "{said}");
+    assert_eq!(d.workers(), 2);
+
+    // It controls its own workers, and only those.
+    let task = d.shell_json(&lead, &format!("comos dispatch {child} work"));
+    let task = name_of(&task["task"]);
+    d.until_task(&task, "done");
+    assert_eq!(d.task(&task)["supervisor"], json!(lead));
+    let other = d.spawn("human");
+    let held = d.dispatch(&other, "please-hold");
+    d.until_task(&held, "running");
+    for command in [
+        format!("comos dispatch {other} work"),
+        format!("comos cancel {held}"),
+        format!("comos handover {held} --to pi"),
+        format!("comos kill {other}"),
+        format!("comos kill {lead}"),
+    ] {
+        let said = d.shell_refused(&lead, &command);
+        assert!(said.contains("is supervised by"), "{command}: {said}");
+    }
+    assert_eq!(d.task(&held)["state"], json!("running"));
+    assert_eq!(d.workers(), 3);
+
+    // Reading is as it was: a worker sees everything.
+    let (ok, seen) = d.shell(&lead, "comos status && comos tasks");
+    assert!(
+        ok && seen.contains(&other) && seen.contains(&held),
+        "{seen}"
+    );
+
+    d.shell_json(&lead, &format!("comos kill {child}"));
+    d.until_exited(&child);
+}
+
+#[test]
+fn a_workers_shell_is_held_to_its_subtree_budget() {
+    let d = Daemon::start("subtree_token_budget = 1000\n");
+    let root = d.session();
+    let lead = d.spawn(&root.name);
+    // Under budget it spawns and dispatches. Once the child's turn is stored, the root's
+    // subtree is over it, and the lead's shell gets no more.
+    let script = r#"set -e
+child=$(comos spawn --kind pi | sed -n 's/.*"name": "\([^"]*\)".*/\1/p')
+comos dispatch "$child" work
+n=0
+until comos tasks | grep -q '"state": "done"'; do
+  n=$((n+1)); [ $n -lt 600 ]; sleep 0.05
+done
+if comos spawn --kind pi; then exit 1; fi
+if comos dispatch "$child" more; then exit 1; fi"#;
+    let (ok, out) = d.shell(&lead, script);
+    assert!(ok, "{out}");
+    let refusals = out
+        .matches("budget_exceeded: the workers under claude.home.1 have used 1234 tokens")
+        .count();
+    assert_eq!(refusals, 2, "{out}");
+}
+
+#[test]
+fn a_workers_shell_answers_only_what_its_mcp_tools_could() {
+    let d = Daemon::start("");
+    let lead = d.spawn("human");
+    let child = |d: &Daemon| name_of(&d.shell_json(&lead, "comos spawn --kind claude")["name"]);
+    let (guarded, routine, others) = (child(&d), child(&d), d.spawn_kind("human", "claude"));
+    let (_, humans) = d.ask_approval(&guarded, "human");
+    let (_, own) = d.ask_approval(&routine, "supervisor");
+    let (_, strange) = d.ask_approval(&others, "supervisor");
+
+    // The human's to answer, though the lead supervises the worker that asks.
+    for answer in ["--allow", "--deny"] {
+        let said = d.shell_refused(&lead, &format!("comos approve {humans} {answer}"));
+        assert!(said.contains("approvals go to the human"), "{said}");
+    }
+    // Another supervisor's worker is not its to answer for.
+    let said = d.shell_refused(&lead, &format!("comos approve {strange} --allow"));
+    assert!(said.contains("is supervised by human"), "{said}");
+    let open = || d.call("approvals", json!({})).as_array().map(Vec::len);
+    assert_eq!(open(), Some(3), "all are still open");
+
+    d.shell_json(&lead, &format!("comos approve {own} --allow"));
+    assert_eq!(open(), Some(2));
+    // The same command outside a worker is the human's.
+    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        .args(["approve", &humans, "--allow"])
+        .env("COMOS_HOME", &d.home)
+        .env_remove("COMOS_WORKER")
+        .output()
+        .expect("comos approve");
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(open(), Some(1));
 }

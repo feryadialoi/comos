@@ -526,7 +526,7 @@ impl Daemon {
         }
         match p["as"].as_str() {
             Some(HUMAN) => {}
-            Some(caller) => self.check_caller(&self.store(), caller)?,
+            Some(caller) => self.check_local_caller(caller)?,
             None if READS.contains(&method) => p["as"] = json!(HUMAN),
             None => return Err(RpcError::invalid_params("as is required")),
         }
