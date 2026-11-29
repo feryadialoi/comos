@@ -55,6 +55,9 @@ enum Cmd {
         /// Longest an idle hook waits, in seconds (default and cap: one day).
         #[arg(long)]
         timeout_s: Option<u64>,
+        /// Model the session is running, when the caller already knows it (pi, opencode).
+        #[arg(long)]
+        model: Option<String>,
     },
     /// List endpoints known to the daemon, or to a paired host.
     Peers {
@@ -323,7 +326,8 @@ async fn run(cmd: Cmd) -> ExitCode {
             event,
             json,
             timeout_s,
-        } => hook::run(paths, kind, event, json, timeout_s).await,
+            model,
+        } => hook::run(paths, kind, event, json, timeout_s, model).await,
         Cmd::Peers { host } => print(
             Client::new(paths)
                 .call("peers", json!({ "host": host }))

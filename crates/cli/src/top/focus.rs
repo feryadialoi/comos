@@ -334,6 +334,7 @@ mod tests {
         app.apply(
             Update {
                 workers,
+                peers: Vec::new(),
                 approvals: app.approvals.clone(),
                 tasks: Some(tasks),
                 events: vec![check(20, false, "running 3 tests\n1 test failed")],
@@ -434,11 +435,15 @@ mod tests {
         let mut app = two_supervisors();
         press(&mut app, KeyCode::Char(']'), 0);
         let frame = whole(&app, 100);
-        has(&frame, "focus: ✻ claude.site.1 · 2 of 2");
+        has(&frame, "focus: ✻ claude.site.1 · unknown · 2 of 2");
         has(&frame, "1 workers live · 0 waiting on you · 0 tokens");
         has(&frame, "╭─ › ▲ agy.site.w1 · default ─");
         has(&frame, "now Bash npm run deploy");
         assert!(!frame.contains("comos.w1"), "{frame}");
+        app.peer_models
+            .insert("claude.site.1".into(), "claude-opus-5-5".into());
+        let known = whole(&app, 100);
+        has(&known, "focus: ✻ claude.site.1 · claude-opus-5-5 · 2 of 2");
         press(&mut app, KeyCode::Esc, 0);
         let frame = whole(&app, 100);
         has(&frame, "╭─ tree · who supervises whom ─");

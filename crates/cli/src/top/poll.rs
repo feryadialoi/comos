@@ -126,6 +126,7 @@ impl Poller {
 
     pub async fn poll(&mut self, client: &Client) -> Result<Update, String> {
         let workers = parse(call(client, "status", json!({})).await?)?;
+        let peers = parse(call(client, "peers", json!({})).await?)?;
         let approvals = parse(call(client, "approvals", json!({})).await?)?;
         let mut cursor = self.cursor;
         let mut events: Vec<FeedEvent> = Vec::new();
@@ -156,6 +157,7 @@ impl Poller {
         self.tasks_read = true;
         Ok(Update {
             workers,
+            peers,
             approvals,
             tasks,
             events,

@@ -520,6 +520,11 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - Each event stores the model its worker ran when it was recorded (`events.model`, empty for
   none), so a reused or killed name keeps its history; only rows from before the column take the
   current worker's model (added 2026-11-29).
+- Supervisor models in `comos peers` and `comos top` (added 2026-11-29): each `comos hook` nudge
+  sends the session's current model (tail-read from `transcript_path` for Claude Code and Codex,
+  `transcriptPath` or `modelName` for agy, and `--model` from the Pi extension and OpenCode
+  plugin), stored on `endpoints.model` and shown in the tree, graph card and focus header (or
+  `unknown` until reported).
 - `comos top` never allows what is not on screen (added 2026-11-29): the last frame records how
   much of each request's command or path it drew; `a` needs all of it, `d` and `n` some of it.
   It is judged from the whole request, which `approvals` now returns as `full` (`detail` is the

@@ -281,18 +281,49 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
     if area.height == 0 {
         return;
     }
-    let mut title = vec![(format!("ComOS ─ {}", one_line(&app.host)), bold())];
+    let host = one_line(&app.host);
     let mut keys = None;
-    if let Some(supervisor) = &app.focus {
+    let title = if let Some(supervisor) = &app.focus {
         let (glyph, glyph_style) = mark(supervisor);
         let (at, all) = app.focus_position();
-        title.extend([
+        let right = "[ ] switch · esc all";
+        keys = Some((right.to_owned(), dim()));
+        let room = usize::from(area.width).saturating_sub(6);
+        let budget = room.saturating_sub(columns(right) + 4);
+        let name = one_line(supervisor);
+        let pos = format!(" · {at} of {all}");
+        let model = app.supervisor_model(supervisor).map(|m| cut(&m, MODEL_MAX));
+        let fixed = columns("ComOS ─ ")
+            + columns(" ─ focus: ")
+            + columns(glyph)
+            + 1
+            + columns(&name)
+            + columns(&pos);
+        let model_cols = model.as_ref().map_or(0, |m| 3 + columns(m));
+        // A long hostname gives way first so the supervisor, its model and position stay whole.
+        let host = if fixed + columns(&host) + model_cols <= budget {
+            host
+        } else {
+            cut(&host, budget.saturating_sub(fixed + model_cols).max(6))
+        };
+        let model = model.map(|m| {
+            let taken = fixed + columns(&host) + 3;
+            cut(&m, budget.saturating_sub(taken).max(8))
+        });
+        let mut pieces = vec![
+            (format!("ComOS ─ {host}"), bold()),
             (" ─ focus: ".to_owned(), bold()),
             (format!("{glyph} "), glyph_style),
-            (format!("{} · {at} of {all}", one_line(supervisor)), bold()),
-        ]);
-        keys = Some(("[ ] switch · esc all".to_owned(), dim()));
-    }
+            (name, bold()),
+        ];
+        if let Some(model) = model {
+            pieces.push((format!(" · {model}"), dim()));
+        }
+        pieces.push((pos, bold()));
+        pieces
+    } else {
+        vec![(format!("ComOS ─ {host}"), bold())]
+    };
     let inside = card(buf, area, title, keys, dim());
     let width = usize::from(inside.width);
     let (live, waiting, tokens) = app.totals();
@@ -386,12 +417,23 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
         .map(|r| lead(&r.branch) + columns(app.tree.nodes[r.node].id.name()))
         .max()
         .unwrap_or(0);
-    let model_widest = app
+    let worker_model_widest = app
         .workers
         .iter()
         .map(|w| columns(&model_name(w.model.as_deref())))
         .max()
-        .unwrap_or(0)
+        .unwrap_or(0);
+    let supervisor_model_widest = rows
+        .iter()
+        .filter_map(|r| match &app.tree.nodes[r.node].id {
+            NodeId::Supervisor(name) => app.supervisor_model(name),
+            NodeId::Worker(_) => None,
+        })
+        .map(|m| columns(&m))
+        .max()
+        .unwrap_or(0);
+    let model_widest = worker_model_widest
+        .max(supervisor_model_widest)
         .min(MODEL_MAX);
     // Models give way first, down to MODEL_MIN, then names, so the state and the tokens stay
     // on an 80 column screen.
@@ -429,7 +471,16 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             Some(_) => state_text(app, name, now),
             None => ("supervisor".to_owned(), dim()),
         };
-        let model = worker.map_or_else(String::new, |w| model_name(w.model.as_deref()));
+        let (model, model_dim) = match worker {
+            Some(w) => (model_name(w.model.as_deref()), exited),
+            None => match app.supervisor_model(name) {
+                Some(m) => {
+                    let unknown = m == "unknown";
+                    (m, unknown)
+                }
+                None => (String::new(), false),
+            },
+        };
         let model = cut(&model, model_width);
         let model_pad = " ".repeat(model_width.saturating_sub(columns(&model)) + 2);
         let spent = match worker {
@@ -444,7 +495,7 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             (format!("{glyph} "), glyph_style),
             (shown_name, name_style),
             (" ".repeat(pad + 2), Style::new()),
-            (model, if exited { dim() } else { Style::new() }),
+            (model, if model_dim { dim() } else { Style::new() }),
             (model_pad, Style::new()),
             (
                 format!(
@@ -515,6 +566,9 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
         },
     );
     let NodeId::Worker(name) = id else {
+        if let Some(model) = app.supervisor_model(id.name()) {
+            return [("supervisor".into(), dim()), (model, dim()), summary];
+        }
         return [("supervisor".into(), dim()), summary, (String::new(), dim())];
     };
     let state = state_text(app, name, now);
@@ -1109,6 +1163,7 @@ pub(super) mod tests {
         app.apply(
             Update {
                 workers,
+                peers: Vec::new(),
                 approvals: vec![approval("r1", "codex.comos.w1", "git push origin main")],
                 tasks: Some(vec![
                     task("task-lead-0001", "claude.comos.w1", None, 59),
@@ -1566,5 +1621,69 @@ pub(super) mod tests {
         app.approvals = vec![approval("r1", "codex.comos.w1", "echo \u{1b}[2J\u{7}done")];
         let frame = render(&app, 100, 30);
         assert!(!frame.contains(['\u{1b}', '\u{7}']), "{frame}");
+    }
+
+    #[test]
+    fn supervisor_models_show_in_tree_graph_and_focus_header() {
+        use crate::top::state::PeerRow;
+
+        let mut app = App::new("mac".into(), time::UtcOffset::UTC);
+        app.apply(
+            Update {
+                workers: vec![
+                    on(worker("pi.home.w1", "claude.home.1", 0), "claude-haiku-5-5"),
+                    worker("agy.home.w1", "codex.home.1", 1),
+                    worker("claude.cli.w1", "human", 2),
+                ],
+                peers: vec![
+                    PeerRow {
+                        name: "claude.home.1".into(),
+                        model: Some("anthropic/claude-opus-5-5".into()),
+                    },
+                    PeerRow {
+                        name: "codex.home.1".into(),
+                        model: None,
+                    },
+                ],
+                ..Update::default()
+            },
+            0,
+        );
+
+        let tree = render(&app, 100, natural_height(&app, 100, now()));
+        let row = |name: &str| {
+            tree.lines()
+                .find(|l| l.contains(name))
+                .unwrap_or_else(|| panic!("no row for {name} in\n{tree}"))
+                .to_owned()
+        };
+        assert!(row("✻ claude.home.1").contains("claude-opus-5-5"), "{tree}");
+        assert!(!tree.contains("anthropic/"), "{tree}");
+        assert!(row("◆ codex.home.1").contains("unknown"), "{tree}");
+        assert!(!row("• human").contains("unknown"), "{tree}");
+
+        app.view = View::Graph;
+        let graph = render(&app, 100, natural_height(&app, 100, now()));
+        let rows: Vec<&str> = graph.lines().collect();
+        let sup = rows
+            .iter()
+            .position(|l| l.contains("╭─ ✻ claude.home.1 ─"))
+            .expect("claude supervisor card");
+        assert!(rows[sup + 1].contains("│ supervisor "), "{graph}");
+        assert!(rows[sup + 2].contains("│ claude-opus-5-5 "), "{graph}");
+        assert!(rows[sup + 3].contains("│ 1 worker"), "{graph}");
+        has(&graph, "│ unknown ");
+
+        app.focus = Some("claude.home.1".into());
+        let focused = render(&app, 100, natural_height(&app, 100, now()));
+        has(&focused, "focus: ✻ claude.home.1 · claude-opus-5-5 · 1 of 3");
+
+        app.focus = Some("codex.home.1".into());
+        let focused_unknown = render(&app, 100, natural_height(&app, 100, now()));
+        has(&focused_unknown, "focus: ◆ codex.home.1 · unknown · 2 of 3");
+
+        app.focus = Some("human".into());
+        let focused_human = render(&app, 100, natural_height(&app, 100, now()));
+        has(&focused_human, "focus: • human · 3 of 3");
     }
 }

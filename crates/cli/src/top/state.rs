@@ -68,6 +68,14 @@ impl WorkerRow {
     }
 }
 
+/// One endpoint of the `peers` answer: enough to name a supervisor's model.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PeerRow {
+    pub name: String,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
 /// One task of the `tasks` answer.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TaskRow {
@@ -468,6 +476,7 @@ pub enum Link {
 #[derive(Debug, Default)]
 pub struct Update {
     pub workers: Vec<WorkerRow>,
+    pub peers: Vec<PeerRow>,
     pub approvals: Vec<ApprovalRow>,
     /// `None` when nothing happened that could change a task.
     pub tasks: Option<Vec<TaskRow>>,
@@ -485,6 +494,8 @@ pub struct App {
     pub zone: UtcOffset,
     pub link: Link,
     pub workers: Vec<WorkerRow>,
+    /// Endpoint name -> the model its hooks last reported.
+    pub peer_models: HashMap<String, String>,
     pub approvals: Vec<ApprovalRow>,
     pub tasks: Vec<TaskRow>,
     pub tree: Tree,
@@ -525,6 +536,7 @@ impl App {
             zone,
             link: Link::Connecting,
             workers: Vec::new(),
+            peer_models: HashMap::new(),
             approvals: Vec::new(),
             tasks: Vec::new(),
             tree: Tree::default(),
@@ -553,6 +565,11 @@ impl App {
         let card = self.card_approval().map(|a| a.request_id.clone());
         self.link = Link::Online;
         self.workers = update.workers;
+        self.peer_models = update
+            .peers
+            .into_iter()
+            .filter_map(|p| Some((p.name, p.model?)))
+            .collect();
         self.approvals = update.approvals;
         if let Some(tasks) = update.tasks {
             self.tasks = tasks;
@@ -619,6 +636,22 @@ impl App {
 
     pub fn worker(&self, name: &str) -> Option<&WorkerRow> {
         self.workers.iter().find(|w| w.name == name)
+    }
+
+    /// Whether `name` is the human supervisor (local or remote), who runs no model.
+    pub fn is_human(name: &str) -> bool {
+        name == "human" || name.starts_with("human@")
+    }
+
+    /// The model of an agent supervisor, or `None` for `human`.
+    /// An agent supervisor whose hooks have not reported one yet shows as `unknown`.
+    pub fn supervisor_model(&self, name: &str) -> Option<String> {
+        if Self::is_human(name) {
+            return None;
+        }
+        Some(events::supervisor_model_name(
+            self.peer_models.get(name).map(String::as_str),
+        ))
     }
 
     pub fn selected_worker(&self) -> Option<&WorkerRow> {
