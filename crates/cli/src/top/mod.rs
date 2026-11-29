@@ -141,16 +141,11 @@ fn print_frame(runtime: &Runtime, client: &Client, mut app: App) -> ExitCode {
     let width = once_width();
     let at = now();
     let height = draw::natural_height(&app, width, at);
-    let mut terminal = match Terminal::new(TestBackend::new(width, height)) {
-        Ok(t) => t,
-        Err(e) => return crate::fail(e),
-    };
-    let drawn = terminal.draw(|f| {
+    // A test backend cannot fail. These patterns stop compiling if that ever changes.
+    let Ok(mut terminal) = Terminal::new(TestBackend::new(width, height));
+    let Ok(_) = terminal.draw(|f| {
         draw::draw(f, &app, at);
     });
-    if let Err(e) = drawn {
-        return crate::fail(e);
-    }
     let text = draw::text_of(terminal.backend().buffer());
     match std::io::stdout().lock().write_all(text.as_bytes()) {
         Err(e) if e.kind() != ErrorKind::BrokenPipe => crate::fail(e),
