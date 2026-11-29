@@ -34,10 +34,19 @@ pub(super) struct WorkerSlot {
     choice: ModelChoice,
     /// The running task being cancelled with wrap-up.
     wrapping: Option<Uuid>,
+    /// Marked exited with its end not yet recorded, which still goes by its name: the stored
+    /// row and the supervisor are found by it.
+    recording_exit: bool,
 }
 
-/// What an exiting worker leaves to record, read as it was marked exited: from then on its name
-/// is free for another worker.
+impl WorkerSlot {
+    /// Whether a new worker may have this one's name.
+    fn name_free(&self) -> bool {
+        self.info.state == "exited" && !self.recording_exit
+    }
+}
+
+/// What an exiting worker leaves to record, read as it was marked exited.
 struct Exiting {
     /// Its model, as [`Daemon::event_of`] takes it.
     model: Option<String>,
@@ -599,15 +608,13 @@ impl Daemon {
         let project = project_of(&cwd);
         let model = self.cfg.model_for(kind, &choice);
         let root = if worktree { Some(repo_root(&cwd)?) } else { None };
-        // The first name no live worker holds and, for a worktree, whose directory and branch
-        // are not left over from an earlier worker (git runs outside the workers lock).
+        // The first name no worker holds, live or with its exit still being recorded, and, for
+        // a worktree, whose directory and branch are not left over from an earlier worker (git
+        // runs outside the workers lock).
         let name = (1u32..)
             .map(|n| format!("{kind}.{project}.w{n}"))
             .find(|n| {
-                let free = self
-                    .workers()
-                    .get(n)
-                    .is_none_or(|w| w.info.state == "exited");
+                let free = self.workers().get(n).is_none_or(WorkerSlot::name_free);
                 free && root.as_deref().is_none_or(|r| worktree_free(r, n))
             })
             .unwrap_or_default();
@@ -748,6 +755,7 @@ impl Daemon {
                 approvals: HashMap::new(),
                 choice,
                 wrapping: None,
+                recording_exit: false,
             },
         );
         self.note_activity();
@@ -947,6 +955,7 @@ impl Daemon {
             };
         };
         w.info.state = "exited";
+        w.recording_exit = true;
         w.ready = false;
         w.approvals.clear();
         w.walls.clear();
@@ -966,8 +975,8 @@ impl Daemon {
         }
     }
 
-    /// Fail the tasks an exited worker leaves and record its end, all under its own model:
-    /// another worker may have its name by now.
+    /// Fail the tasks an exited worker leaves and record its end, all under its own model, and
+    /// then free its name.
     fn record_exit(
         self: &Arc<Self>,
         name: &str,
@@ -1010,6 +1019,9 @@ impl Daemon {
             "exited",
             json!({ "code": code, "stderr": tail }),
         );
+        if let Some(w) = self.workers().get_mut(name) {
+            w.recording_exit = false;
+        }
         self.activity_ended();
     }
 
@@ -1857,6 +1869,7 @@ mod tests {
             approvals: HashMap::new(),
             choice: ModelChoice::default(),
             wrapping: None,
+            recording_exit: false,
         }
     }
 
@@ -1879,8 +1892,8 @@ mod tests {
         add("old-model", current, queued);
         let exiting = d.mark_exited(name);
         assert_eq!(d.workers()[name].info.state, "exited");
-        // The name is free now, and another worker takes it before the old one's end is
-        // recorded, which a spawn on another thread can do.
+        // Another worker under the name before the old one's end is recorded. No spawn does
+        // this while the name is reserved; the events must not depend on that.
         add("new-model", Uuid::now_v7(), Uuid::now_v7());
         d.record_exit(name, exiting, Some(3), "boom");
         d.event(None, name, "ready", json!({}));
@@ -1907,6 +1920,84 @@ mod tests {
         // The new worker is untouched by the old one's end.
         let new = &d.workers()[name];
         assert_eq!((new.info.state, new.queue.len()), ("busy", 1));
+    }
+
+    #[test]
+    fn an_exiting_workers_name_is_reserved_until_its_end_is_recorded() {
+        // Entered and never run, so no spawned task runs: nothing a worker process says is
+        // handled behind the test's back.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        // `true` stands in for the claude CLI.
+        std::fs::write(
+            home.path().join("config.toml"),
+            "[programs]\nclaude = \"true\"\n",
+        )
+        .expect("write config");
+        let cwd = home.path().join("p");
+        std::fs::create_dir(&cwd).expect("create cwd");
+        let d = daemon(home.path());
+        let spawn = |model: &str, supervisor: &str| {
+            let choice = ModelChoice {
+                tier: None,
+                model: Some(model.into()),
+            };
+            let cwd = cwd.display().to_string();
+            d.start_worker(AgentKind::Claude, cwd, choice, supervisor.into(), false)
+                .expect("spawn")
+                .name
+        };
+
+        let old = spawn("old-model", "claude.old.1");
+        assert_eq!(old, "claude.p.w1");
+        let exiting = d.mark_exited(&old);
+        // In the gap the name is not to be had, and nothing waits for it.
+        let during = spawn("during-model", "claude.during.1");
+        assert_eq!(during, "claude.p.w2");
+        d.record_exit(&old, exiting, Some(3), "boom");
+
+        // The notice went to the old worker's supervisor and to nobody else.
+        let mail = d.store().log(None, 100).expect("mail");
+        let notices: Vec<(&str, bool)> = mail
+            .iter()
+            .map(|m| {
+                let text = m.envelope.body.text.as_str();
+                let exited = text.starts_with("worker claude.p.w1: exited\n");
+                (m.to_endpoint.as_str(), exited)
+            })
+            .collect();
+        assert_eq!(notices, [("claude.old.1", true)]);
+        // The row marked exited is the old worker's.
+        let rows = || -> Vec<(String, Option<String>, bool)> {
+            d.store()
+                .workers()
+                .expect("rows")
+                .into_iter()
+                .map(|w| (w.name, w.model, w.exited))
+                .collect()
+        };
+        let row = |name: &str, model: &str, exited| (name.to_owned(), Some(model.into()), exited);
+        assert_eq!(
+            rows(),
+            [
+                row("claude.p.w1", "old-model", true),
+                row("claude.p.w2", "during-model", false),
+            ]
+        );
+
+        // Recorded, the name can be had again.
+        assert_eq!(spawn("after-model", "claude.after.1"), "claude.p.w1");
+        assert_eq!(
+            rows(),
+            [
+                row("claude.p.w1", "after-model", false),
+                row("claude.p.w2", "during-model", false),
+            ]
+        );
     }
 
     #[test]
