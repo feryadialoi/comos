@@ -373,7 +373,11 @@ fn abs_path_regex() -> &'static Regex {
 
 /// Extract absolute paths (including `~/...`, `$HOME/...`, `${HOME}/...`) from a shell command.
 fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
-    let cmd = without_scripts(cmd);
+    // Heredoc bodies are not shell: their quotes would throw the word split off for every line
+    // after them. They are scanned for paths as plain text, since a script can open what it
+    // names; only the shell lines lose their scripts and patterns.
+    let (shell, bodies) = split_heredocs(cmd);
+    let cmd = format!("{}\n{}", without_scripts(&shell), bodies.join("\n"));
     let without_urls = url_regex().replace_all(&cmd, " ");
     abs_path_regex()
         .captures_iter(&without_urls)
@@ -474,6 +478,43 @@ fn without_scripts(cmd: &str) -> String {
         kept.push(w);
     }
     kept.join(" ")
+}
+
+/// Split a command into its shell lines and its heredoc bodies (`<<EOF`, `<<'EOF'`, `<<"EOF"`,
+/// `<<-EOF`), each body ending at the line that is its delimiter.
+fn split_heredocs(cmd: &str) -> (String, Vec<String>) {
+    static START: OnceLock<Regex> = OnceLock::new();
+    let start = START.get_or_init(|| {
+        Regex::new(r#"<<(-?)\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))"#)
+            .expect("valid heredoc regex")
+    });
+    let mut shell = Vec::new();
+    let mut bodies = Vec::new();
+    // Delimiters still open, in order, and whether tabs may indent the closing line.
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    let mut body: Vec<&str> = Vec::new();
+    for line in cmd.lines() {
+        if let Some((delim, dash)) = pending.first() {
+            let end = if *dash { line.trim_start_matches('\t') } else { line };
+            if end == delim {
+                bodies.push(body.join("\n"));
+                body.clear();
+                pending.remove(0);
+            } else {
+                body.push(line);
+            }
+            continue;
+        }
+        shell.push(line);
+        for c in start.captures_iter(line) {
+            let delim = c.get(2).or(c.get(3)).or(c.get(4)).map_or("", |m| m.as_str());
+            pending.push((delim.to_owned(), !c[1].is_empty()));
+        }
+    }
+    if !body.is_empty() {
+        bodies.push(body.join("\n"));
+    }
+    (shell.join("\n"), bodies)
 }
 
 /// Whether a sed script writes a file (`w file`, `s/a/b/w file`), whose path must be checked.
@@ -738,6 +779,14 @@ mod tests {
         assert_allow(eval_bash("sed -i '' 's/^use a::{B, c};$/use a::c;/' src/draw.rs"));
         assert_allow(eval_bash("sed -i .bak 's/^x$/y/' src/draw.rs"));
         assert_allow(eval_bash("sed -i 's/^x$/y/' src/draw.rs"));
+        // A heredoc's quotes do not throw off the shell lines after it (held for real on
+        // 2026-11-29), and a path its body names still counts.
+        assert_allow(eval_bash(
+            "python3 - <<'EOF'\n# don't touch the rest\nprint(1)\nEOF\nsed -n '/live view/,/^### top/p' README.md",
+        ));
+        assert_ask(eval_bash("python3 - <<'EOF'\nopen('/etc/hosts', 'w')\nEOF"));
+        assert_ask(eval_bash("cat <<EOF > notes.txt\nhello\nEOF\ncat /etc/passwd"));
+        assert_allow(eval_bash("cat <<-EOF > notes.txt\n\thello\n\tEOF\nls"));
         // Slashes alone, such as a Rust doc comment in code, are not a path.
         assert_allow(eval_bash("python3 - <<'EOF'\nprint('/// a doc comment')\nEOF"));
         assert_ask(eval_bash("rm -rf /"));
