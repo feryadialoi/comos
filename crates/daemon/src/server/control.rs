@@ -5,6 +5,7 @@
 //! one, copies what it needs, and releases it.
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 
 use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
@@ -34,15 +35,45 @@ pub(super) struct WorkerSlot {
     choice: ModelChoice,
     /// The running task being cancelled with wrap-up.
     wrapping: Option<Uuid>,
-    /// Marked exited with its end not yet recorded, which still goes by its name: the stored
-    /// row and the supervisor are found by it.
-    recording_exit: bool,
 }
 
-impl WorkerSlot {
-    /// Whether a new worker may have this one's name.
-    fn name_free(&self) -> bool {
-        self.info.state == "exited" && !self.recording_exit
+/// The worker slots by name, which this derefs to, and the names reserved beside them. One
+/// lock holds both, so a name is checked and reserved in one step.
+#[derive(Default)]
+pub(super) struct Workers {
+    slots: HashMap<String, WorkerSlot>,
+    /// Names no new worker may have, whatever the slots say: a spawn's, from when it is chosen
+    /// until its worker has a slot, and an exiting worker's, until its end is recorded (its
+    /// stored row and its supervisor are found by name).
+    reserved: HashSet<String>,
+}
+
+impl Workers {
+    /// Reserve `name`, if no worker has it or is about to.
+    fn reserve(&mut self, name: &str) -> bool {
+        let held = self
+            .slots
+            .get(name)
+            .is_some_and(|w| w.info.state != "exited");
+        !held && self.reserved.insert(name.to_owned())
+    }
+
+    fn release(&mut self, name: &str) {
+        self.reserved.remove(name);
+    }
+}
+
+impl Deref for Workers {
+    type Target = HashMap<String, WorkerSlot>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
+impl DerefMut for Workers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots
     }
 }
 
@@ -362,6 +393,33 @@ fn worktree_place(root: &str, worker: &str) -> (std::path::PathBuf, String) {
     (path, format!("comos/{worker}"))
 }
 
+/// Take away the worktree and branch a spawn made for a worker that never started. Neither is
+/// forced: git keeps whatever holds work.
+fn remove_worktree(root: &str, worker: &str) {
+    let (path, branch) = worktree_place(root, worker);
+    let remove = [
+        std::ffi::OsStr::new("worktree"),
+        "remove".as_ref(),
+        path.as_os_str(),
+    ];
+    let delete = ["branch".as_ref(), "-d".as_ref(), branch.as_ref()];
+    for args in [remove, delete] {
+        let output = std::process::Command::new("git")
+            .args(["-C", root])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output();
+        let failed = match output {
+            Ok(o) if o.status.success() => continue,
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("comosd: could not clean up after the failed spawn of {worker}: {failed}");
+    }
+}
+
 /// Whether a worker named `worker` could get a fresh worktree: neither its directory nor its
 /// branch is left over from an earlier worker of that name.
 fn worktree_free(root: &str, worker: &str) -> bool {
@@ -417,7 +475,7 @@ fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcErro
 }
 
 impl Daemon {
-    fn workers(&self) -> MutexGuard<'_, HashMap<String, WorkerSlot>> {
+    fn workers(&self) -> MutexGuard<'_, Workers> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -608,40 +666,76 @@ impl Daemon {
         let project = project_of(&cwd);
         let model = self.cfg.model_for(kind, &choice);
         let root = if worktree { Some(repo_root(&cwd)?) } else { None };
-        // The first name no worker holds, live or with its exit still being recorded, and, for
-        // a worktree, whose directory and branch are not left over from an earlier worker (git
-        // runs outside the workers lock).
+        // The first name that can be reserved and, for a worktree, whose directory and branch
+        // are not left over from an earlier worker.
         let name = (1u32..)
             .map(|n| format!("{kind}.{project}.w{n}"))
-            .find(|n| {
-                let free = self.workers().get(n).is_none_or(WorkerSlot::name_free);
-                free && root.as_deref().is_none_or(|r| worktree_free(r, n))
-            })
+            .find(|n| self.reserve_name(n, root.as_deref()))
             .unwrap_or_default();
-        let (worker_cwd, worktree, branch) = if let Some(root) = &root {
-            let (path, branch) = create_worktree(root, &name)?;
-            (path.clone(), Some(path), Some(branch))
-        } else {
-            (cwd, None, None)
-        };
         let row = comos_store::Worker {
-            name,
+            name: name.clone(),
             kind,
             project,
-            cwd: worker_cwd,
+            cwd,
             model: model.model.clone(),
             effort: model.effort.clone(),
             supervisor,
             session: None,
-            worktree,
-            branch,
+            worktree: None,
+            branch: None,
             exited: false,
             started_at: OffsetDateTime::now_utc(),
         };
-        self.store().insert_worker(&row).map_err(store_err)?;
-        self.launch_worker(&row, None, choice).inspect_err(|_| {
-            let _ = self.store().delete_worker(&row.name);
-        })
+        // A spawn that fails gives the name back. One that works has handed it to its slot.
+        self.start_reserved(row, root.as_deref(), choice)
+            .inspect_err(|_| self.workers().release(&name))
+    }
+
+    /// Reserve `name` for a spawn, which with `root` needs a fresh worktree there.
+    fn reserve_name(&self, name: &str, root: Option<&str>) -> bool {
+        if !self.workers().reserve(name) {
+            return false;
+        }
+        // git runs outside the workers lock; the reservation keeps the name meanwhile.
+        let usable = root.is_none_or(|r| worktree_free(r, name));
+        if !usable {
+            self.workers().release(name);
+        }
+        usable
+    }
+
+    /// Everything of a spawn that can fail, for a `row` whose name is reserved: make its
+    /// worktree in `root` if there is one, persist it, launch it.
+    fn start_reserved(
+        self: &Arc<Self>,
+        mut row: comos_store::Worker,
+        root: Option<&str>,
+        choice: ModelChoice,
+    ) -> Result<WorkerInfo, RpcError> {
+        if let Some(root) = root {
+            // git can fail after making both, as when the repository's checkout hook does.
+            // Neither was there when the name was reserved, so what is there now is ours.
+            let (path, branch) = create_worktree(root, &row.name).inspect_err(|_| {
+                if !worktree_free(root, &row.name) {
+                    remove_worktree(root, &row.name);
+                }
+            })?;
+            row.cwd.clone_from(&path);
+            row.worktree = Some(path);
+            row.branch = Some(branch);
+        }
+        // A statement of its own, so the store is unlocked before the launch.
+        let inserted = self.store().insert_worker(&row).map_err(store_err);
+        let started = inserted.and_then(|()| {
+            self.launch_worker(&row, None, choice).inspect_err(|_| {
+                let _ = self.store().delete_worker(&row.name);
+            })
+        });
+        // A leftover worktree would keep the name from the next worktree spawn.
+        if let (Err(_), Some(root)) = (&started, root) {
+            remove_worktree(root, &row.name);
+        }
+        started
     }
 
     pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
@@ -741,7 +835,11 @@ impl Daemon {
             usage: None,
             started_at: row.started_at,
         };
-        self.workers().insert(
+        let mut workers = self.workers();
+        // From here the slot holds the name. Released in the same locked step, and before
+        // anything the process says is handled, so this cannot undo its exit's reservation.
+        workers.release(&row.name);
+        workers.insert(
             row.name.clone(),
             WorkerSlot {
                 info: info.clone(),
@@ -755,9 +853,9 @@ impl Daemon {
                 approvals: HashMap::new(),
                 choice,
                 wrapping: None,
-                recording_exit: false,
             },
         );
+        drop(workers);
         self.note_activity();
         eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
         self.event(None, &row.name, "spawned", to_value(&info)?);
@@ -948,14 +1046,15 @@ impl Daemon {
     /// Mark the worker exited, and take what is left to record about it.
     fn mark_exited(&self, name: &str) -> Exiting {
         let mut workers = self.workers();
-        let Some(w) = workers.get_mut(name) else {
+        let Workers { slots, reserved } = &mut *workers;
+        let Some(w) = slots.get_mut(name) else {
             return Exiting {
                 model: None,
                 orphans: Vec::new(),
             };
         };
+        reserved.insert(name.to_owned());
         w.info.state = "exited";
-        w.recording_exit = true;
         w.ready = false;
         w.approvals.clear();
         w.walls.clear();
@@ -1019,8 +1118,9 @@ impl Daemon {
             "exited",
             json!({ "code": code, "stderr": tail }),
         );
-        if let Some(w) = self.workers().get_mut(name) {
-            w.recording_exit = false;
+        // Only what `mark_exited` reserved, which with no worker of the name was nothing.
+        if model.is_some() {
+            self.workers().release(name);
         }
         self.activity_ended();
     }
@@ -1829,7 +1929,7 @@ mod tests {
             exe: "comos".into(),
             wakes_per_thread: Mutex::new(HashMap::new()),
             waking: Mutex::new(HashSet::new()),
-            workers: Mutex::new(HashMap::new()),
+            workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),
             policy_hold: Vec::new(),
@@ -1837,6 +1937,66 @@ mod tests {
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
         })
+    }
+
+    /// A runtime to enter and never run: what a daemon needs can be made in it, and no spawned
+    /// task runs, so nothing a worker process says is handled behind a test's back.
+    fn idle_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// A daemon whose claude is the program at `claude`, and a git repository `p` for its
+    /// workers.
+    fn spawning_daemon(home: &std::path::Path, claude: &str) -> (Arc<Daemon>, String) {
+        let config = format!("[programs]\nclaude = \"{claude}\"\n");
+        std::fs::write(home.join("config.toml"), config).expect("write config");
+        let repo = home.join("p");
+        std::fs::create_dir(&repo).expect("create repo");
+        let hooks = repo.join(".git/hooks").display().to_string();
+        for args in [
+            &["init", "-q", "-b", "scratch"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.hooksPath", &hooks],
+            &["commit", "-q", "--allow-empty", "-m", "start"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        }
+        (daemon(home), repo.display().to_string())
+    }
+
+    fn spawn_in(
+        d: &Arc<Daemon>,
+        cwd: &str,
+        model: &str,
+        supervisor: &str,
+        worktree: bool,
+    ) -> Result<String, RpcError> {
+        let choice = ModelChoice {
+            tier: None,
+            model: Some(model.into()),
+        };
+        d.start_worker(AgentKind::Claude, cwd.into(), choice, supervisor.into(), worktree)
+            .map(|w| w.name)
+    }
+
+    fn write_program(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write program");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
     }
 
     /// A busy worker running `model`, with one task current and one queued; no process.
@@ -1869,17 +2029,13 @@ mod tests {
             approvals: HashMap::new(),
             choice: ModelChoice::default(),
             wrapping: None,
-            recording_exit: false,
         }
     }
 
     #[test]
     fn an_exiting_workers_last_events_keep_its_model_when_its_name_is_taken() {
         // The mesh endpoint needs a runtime to be made in.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = idle_runtime();
         let _inside = runtime.enter();
         let home = tempfile::tempdir().expect("tempdir");
         let d = daemon(home.path());
@@ -1924,32 +2080,13 @@ mod tests {
 
     #[test]
     fn an_exiting_workers_name_is_reserved_until_its_end_is_recorded() {
-        // Entered and never run, so no spawned task runs: nothing a worker process says is
-        // handled behind the test's back.
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
+        let runtime = idle_runtime();
         let _inside = runtime.enter();
         let home = tempfile::tempdir().expect("tempdir");
         // `true` stands in for the claude CLI.
-        std::fs::write(
-            home.path().join("config.toml"),
-            "[programs]\nclaude = \"true\"\n",
-        )
-        .expect("write config");
-        let cwd = home.path().join("p");
-        std::fs::create_dir(&cwd).expect("create cwd");
-        let d = daemon(home.path());
+        let (d, cwd) = spawning_daemon(home.path(), "true");
         let spawn = |model: &str, supervisor: &str| {
-            let choice = ModelChoice {
-                tier: None,
-                model: Some(model.into()),
-            };
-            let cwd = cwd.display().to_string();
-            d.start_worker(AgentKind::Claude, cwd, choice, supervisor.into(), false)
-                .expect("spawn")
-                .name
+            spawn_in(&d, &cwd, model, supervisor, false).expect("spawn")
         };
 
         let old = spawn("old-model", "claude.old.1");
@@ -1998,6 +2135,119 @@ mod tests {
                 row("claude.p.w2", "during-model", false),
             ]
         );
+    }
+
+    #[test]
+    fn spawns_whose_launches_overlap_get_different_names() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let (d, cwd) = spawning_daemon(home.path(), "true");
+        // git runs this in a new worktree. In w1's it says so, then holds that spawn between
+        // choosing its name and launching until the test lets it go.
+        let (reached, go) = (home.path().join("reached"), home.path().join("go"));
+        let hook = format!(
+            "#!/bin/sh\ncase \"$PWD\" in */claude.p.w1)\n  : > '{}'\n  n=0\n  \
+             while [ ! -e '{}' ]; do n=$((n+1)); [ $n -gt 1200 ] && exit 1; sleep 0.05; done\n\
+             esac\n",
+            reached.display(),
+            go.display(),
+        );
+        write_program(&std::path::Path::new(&cwd).join(".git/hooks/post-checkout"), &hook);
+
+        let (first, second, third) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let _inside = runtime.handle().enter();
+                spawn_in(&d, &cwd, "m1", HUMAN, true)
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !reached.exists() {
+                assert!(std::time::Instant::now() < deadline, "the hook never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(d.workers().is_empty(), "the first spawn has no worker yet");
+            let second = spawn_in(&d, &cwd, "m2", HUMAN, false);
+            let third = spawn_in(&d, &cwd, "m3", HUMAN, true);
+            std::fs::write(&go, "").expect("let the first spawn go on");
+            (first.join().expect("first spawn"), second, third)
+        });
+        assert_eq!(
+            [first, second, third].map(|name| name.expect("spawn")),
+            ["claude.p.w1", "claude.p.w2", "claude.p.w3"]
+        );
+        // Each name is its slot's now.
+        assert!(d.workers().reserved.is_empty());
+        assert_eq!(d.workers().len(), 3);
+    }
+
+    #[test]
+    fn a_spawn_that_fails_at_any_step_frees_its_name() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let cli = home.path().join("claude-cli");
+        let (d, cwd) = spawning_daemon(home.path(), &cli.display().to_string());
+        // A store on disk, so that a second connection can make it refuse a row.
+        let db = home.path().join("comos.db");
+        *d.store() = Store::open(&db).expect("store");
+        let worktrees = std::path::Path::new(&cwd).join(".comos/worktrees");
+        let branch_exists = || {
+            let root = std::path::Path::new(&cwd);
+            root.join(".git/refs/heads/comos/claude.p.w1").exists()
+        };
+        let nothing_left = |after: &str| {
+            assert!(d.workers().reserved.is_empty(), "{after}");
+            assert!(d.workers().is_empty(), "{after}");
+            assert!(d.store().workers().expect("rows").is_empty(), "{after}");
+            assert!(!worktrees.join("claude.p.w1").exists(), "{after}");
+            assert!(!branch_exists(), "{after}");
+        };
+        let fail = |worktree: bool| {
+            spawn_in(&d, &cwd, "m", HUMAN, worktree).expect_err("the spawn must fail")
+        };
+
+        // The launch: there is no CLI yet.
+        for worktree in [false, true] {
+            assert_eq!(fail(worktree).reason(), Some("spawn_failed"));
+            nothing_left("spawn_failed");
+        }
+        write_program(&cli, "#!/bin/sh\n");
+
+        // The worktree: a file is where its parent directory goes.
+        std::fs::remove_dir(&worktrees).expect("the empty parent");
+        std::fs::write(&worktrees, "").expect("block the parent");
+        assert_eq!(fail(true).reason(), Some("worktree_failed"));
+        assert!(d.workers().reserved.is_empty(), "worktree_failed");
+        std::fs::remove_file(&worktrees).expect("unblock");
+        nothing_left("worktree_failed");
+
+        // The worktree again, failing only once git has made it: the repository's hook says no.
+        let hook = std::path::Path::new(&cwd).join(".git/hooks/post-checkout");
+        write_program(&hook, "#!/bin/sh\nexit 1\n");
+        assert_eq!(fail(true).reason(), Some("worktree_failed"));
+        nothing_left("a failing hook");
+        std::fs::remove_file(&hook).expect("remove the hook");
+
+        // The store.
+        let other = rusqlite::Connection::open(&db).expect("second connection");
+        other
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON workers
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )
+            .expect("trigger");
+        for worktree in [false, true] {
+            let error = fail(worktree);
+            assert!(error.message.contains("refused by the test"), "{error:?}");
+            nothing_left("store error");
+        }
+        other.execute_batch("DROP TRIGGER refuse").expect("drop");
+
+        // After all of that the first name is still the next one, worktree and all.
+        let name = spawn_in(&d, &cwd, "m", HUMAN, true).expect("spawn");
+        assert_eq!(name, "claude.p.w1");
+        assert!(worktrees.join(&name).exists() && branch_exists());
+        assert!(d.workers().reserved.is_empty());
     }
 
     #[test]

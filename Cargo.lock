@@ -282,6 +282,7 @@ dependencies = [
  "comos-store",
  "comos-workers",
  "regex",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
