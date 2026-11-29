@@ -357,6 +357,14 @@ impl Store {
         )?;
         Ok(())
     }
+    /// Keep the model the worker's CLI says it runs, so a restart asks for it again.
+    pub fn worker_model(&self, name: &str, model: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET model = ?2 WHERE name = ?1",
+            params![name, model],
+        )?;
+        Ok(())
+    }
     pub fn set_worker_exited(&self, name: &str, exited: bool) -> Result<()> {
         self.conn.execute(
             "UPDATE workers SET exited = ?2 WHERE name = ?1",
@@ -961,6 +969,12 @@ mod tests {
         assert_eq!(
             s.workers().expect("workers")[0].session.as_deref(),
             Some("session-1")
+        );
+        s.worker_model(&worker.name, "claude-haiku-5-5")
+            .expect("set model");
+        assert_eq!(
+            s.workers().expect("workers")[0].model.as_deref(),
+            Some("claude-haiku-5-5")
         );
         s.set_worker_exited(&worker.name, true)
             .expect("mark exited");

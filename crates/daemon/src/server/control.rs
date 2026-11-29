@@ -50,6 +50,7 @@ pub(super) struct WorkerInfo {
     kind: AgentKind,
     project: String,
     cwd: String,
+    /// What the CLI says it runs; until it says, the model asked for.
     model: Option<String>,
     effort: Option<String>,
     worktree: Option<String>,
@@ -606,7 +607,7 @@ impl Daemon {
             if row.exited {
                 continue;
             }
-            // The tier is not stored; the exact model the worker ran with is.
+            // The tier is not stored; the model the worker ran, or was asked to, is.
             let choice = ModelChoice {
                 tier: None,
                 model: row.model.clone(),
@@ -732,18 +733,31 @@ impl Daemon {
     fn on_worker_event(self: Arc<Self>, name: &str, ev: Event) {
         let current = self.workers().get(name).and_then(|w| w.info.current_task);
         match ev {
-            Event::Ready { session } => {
+            Event::Ready { session, model } => {
                 if let Some(w) = self.workers().get_mut(name) {
                     w.ready = true;
                     if session.is_some() {
                         w.info.session = session.clone();
+                    }
+                    if model.is_some() {
+                        w.info.model = model.clone();
                     }
                     if w.info.state == "starting" {
                         w.info.state = "idle";
                     }
                 }
                 let _ = self.store().worker_session(name, session.as_deref());
-                self.event(None, name, "ready", json!({ "session": session }));
+                if let Some(model) = &model
+                    && let Err(e) = self.store().worker_model(name, model)
+                {
+                    eprintln!("comosd: could not store the model of {name}: {e}");
+                }
+                self.event(
+                    None,
+                    name,
+                    "ready",
+                    json!({ "session": session, "model": model }),
+                );
                 self.start_next(name);
             }
             Event::Tool { name: tool, detail } => {
@@ -1255,6 +1269,7 @@ impl Daemon {
                 .map_err(store_err)?;
             if !events.is_empty() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).or(p.since).unwrap_or(0);
+                let events = self.with_models(events)?;
                 return Ok(json!({ "events": events, "cursor": cursor }));
             }
             tokio::select! {
@@ -1262,6 +1277,30 @@ impl Daemon {
                 _ = tokio::time::sleep_until(deadline) => {}
             }
         }
+    }
+
+    /// Each event with its worker's `model`: from the live worker, else from its stored row,
+    /// else null.
+    fn with_models(&self, events: Vec<comos_store::TaskEvent>) -> Result<Vec<Value>, RpcError> {
+        let mut models: HashMap<String, Option<String>> = self
+            .workers()
+            .iter()
+            .map(|(name, w)| (name.clone(), w.info.model.clone()))
+            .collect();
+        if events.iter().any(|e| !models.contains_key(&e.worker)) {
+            for row in self.store().workers().map_err(store_err)? {
+                models.entry(row.name).or_insert(row.model);
+            }
+        }
+        events
+            .into_iter()
+            .map(|event| {
+                let model = models.get(&event.worker).cloned().flatten();
+                let mut event = to_value(event)?;
+                event["model"] = json!(model);
+                Ok(event)
+            })
+            .collect()
     }
 
     /// The worker slot's command channel, after checking the caller supervises it.

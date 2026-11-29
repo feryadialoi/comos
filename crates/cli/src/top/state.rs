@@ -46,6 +46,7 @@ impl Usage {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WorkerRow {
     pub name: String,
+    pub model: Option<String>,
     pub cwd: String,
     pub supervisor: String,
     pub state: String,
@@ -1006,6 +1007,7 @@ pub mod tests {
     pub fn worker(name: &str, supervisor: &str, started: i64) -> WorkerRow {
         WorkerRow {
             name: name.into(),
+            model: None,
             cwd: "/w".into(),
             supervisor: supervisor.into(),
             state: "idle".into(),

@@ -17,6 +17,7 @@ say() { printf '%s\n' "$1"; }
 read -r init
 say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
 read -r prompt || exit 0
+say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-opus-9-test"}'
 say '{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"cargo test"}}]}}'
 say '{"type":"control_request","request_id":"a1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git push origin main"}}}'
 # Stays up, its stdout open, until the daemon ends it.
@@ -27,7 +28,7 @@ while read -r line; do :; done
 const HELPER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
 read -r state
-say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1"}}'
+say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1","model":{"id":"claude-haiku-5-5","provider":"opencode-go"}}}'
 read -r prompt || exit 0
 say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}],"usage":{"input":1000,"output":200,"cacheRead":30,"cacheWrite":4}}}'
 say '{"type":"agent_settled","aborted":false}'
@@ -184,10 +185,11 @@ fn once_draws_the_workers_and_what_waits() {
     line_with(&frame, "• human");
     let above = line_with(&frame, &format!("› └─ ▾ ✻ {lead}"));
     assert!(above.contains("⏸ waiting on you"), "{above}");
+    assert!(above.contains(" claude-opus-9-test "), "{above}");
     // The helper is nested under the lead.
     let below = line_with(&frame, &format!("   └─   π {helper}"));
     assert!(
-        below.contains("✓ done") && below.contains("1.2k"),
+        below.contains("✓ done") && below.contains("1.2k") && below.contains(" claude-haiku-"),
         "{below}"
     );
     assert!(frame.find(above) < frame.find(below), "{frame}");
@@ -195,7 +197,11 @@ fn once_draws_the_workers_and_what_waits() {
     line_with(&frame, "held: matched hold rule:");
     let command = line_with(&frame, "a allow · d deny · n note");
     assert!(command.contains("│ git push origin main "), "{command}");
-    line_with(&frame, &format!("╭─ task {task} · Ship the release"));
+    line_with(
+        &frame,
+        &format!("╭─ task {task} · claude-opus-9-test · Ship the release"),
+    );
+    assert!(!frame.contains("opencode-go"), "{frame}");
     line_with(&frame, "tool          Bash cargo test");
     line_with(&frame, "ask           git push origin main");
     assert!(!frame.contains("with care"), "{frame}");
@@ -208,6 +214,20 @@ fn once_draws_the_workers_and_what_waits() {
     line_with(&narrow, &lead);
     line_with(&narrow, &helper);
     line_with(&narrow, "c cancel · h handover · q");
+
+    // What the CLI reported is what the daemon names.
+    let reported = |worker: &str| call("status", json!({ "worker": worker }))[0]["model"].clone();
+    assert_eq!(reported(&lead), json!("claude-opus-9-test"));
+    assert_eq!(reported(&helper), json!("opencode-go/claude-haiku-5-5"));
+    // A restarted daemon starts both again; neither script has named a model this time.
+    common::stop_daemon(&home);
+    wait_for("the daemon stopping", || {
+        rt.block_on(client.call("ping", json!(null))).is_err()
+    });
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("restart daemon");
+    assert_eq!(reported(&lead), json!("claude-opus-9-test"));
+    assert_eq!(reported(&helper), json!("opencode-go/claude-haiku-5-5"));
 
     for name in [&helper, &lead] {
         call("kill", json!({ "as": "human", "worker": name }));

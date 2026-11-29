@@ -28,6 +28,9 @@ const BADGE_WIDTH: usize = 12;
 /// Worker names up to this long keep the detail column aligned, such as `claude.myproject.w1`.
 const WORKER_WIDTH: usize = 20;
 
+/// Columns of the model, as wide as `gemini-4-neon-high`; a longer one is cut.
+const MODEL_WIDTH: usize = 18;
+
 /// Each agent kind's mark and color (256-color palette), so a busy feed reads at a glance.
 pub(crate) fn agent(worker: &str) -> (&'static str, Color) {
     match worker.split('.').next().unwrap_or("") {
@@ -190,6 +193,8 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
     let (badge, color, detail) = describe(kind, &event["data"]);
     let worker = event["worker"].as_str().unwrap_or("");
     let (mark, kind_color) = agent(worker);
+    let (model, used, _) = fit(&model_name(event["model"].as_str()), MODEL_WIDTH);
+    let model_pad = " ".repeat(MODEL_WIDTH - used);
     let mut left = style.width.unwrap_or(usize::MAX);
     // The cut is made on the plain text, piece by piece, so no color code is ever split.
     let mut line = String::new();
@@ -198,6 +203,7 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
         (format!("  {badge:<BADGE_WIDTH$}"), color),
         (format!("  {mark} "), kind_color),
         (format!("{:<WORKER_WIDTH$}", one_line(worker)), Color::Plain),
+        (format!("  {model}{model_pad}"), Color::Dim),
         (format!("  {}", one_line(&detail)), Color::Plain),
     ] {
         let (text, used, whole) = fit(&text, left);
@@ -208,6 +214,16 @@ fn render(event: &Value, time: &str, style: &Style) -> String {
         left -= used;
     }
     line.trim_end().to_owned()
+}
+
+/// A model id as shown: without a provider prefix before the last `/`, and `default` when
+/// the worker has none to name.
+pub(crate) fn model_name(model: Option<&str>) -> String {
+    let id = one_line(model.unwrap_or(""));
+    match id.rsplit('/').next() {
+        Some(name) if !name.is_empty() => name.to_owned(),
+        _ => "default".to_owned(),
+    }
 }
 
 /// `text` cut to `columns`, ending in `…` when something was left out: the text, the columns
@@ -386,6 +402,31 @@ mod tests {
     }
 
     #[test]
+    fn the_model_column_keeps_its_width() {
+        let style = Style {
+            color: false,
+            width: None,
+        };
+        let line = |model: Value| {
+            let mut event = event("cancel_requested", json!({ "by": "human" }));
+            event["model"] = model;
+            render(&event, "10:11:12", &style)
+        };
+        let before = "10:11:12  cancel        π pi.proj.w1            ";
+        for (model, column) in [
+            (json!("claude-sonnet-5-5"), "claude-sonnet-5-5 "),
+            // A provider prefix is dropped.
+            (json!("opencode-go/claude-haiku-5-5"), "claude-haiku-5-5  "),
+            (json!("openrouter/meta/llama-4"), "llama-4           "),
+            // A long id is cut.
+            (json!("claude-sonnet-4-5-20250929"), "claude-sonnet-4-5…"),
+            (Value::Null, "default           "),
+        ] {
+            assert_eq!(line(model), format!("{before}{column}  by human"));
+        }
+    }
+
+    #[test]
     fn color_marks_time_badge_and_agent_kind_only() {
         let style = Style {
             color: true,
@@ -401,7 +442,7 @@ mod tests {
         );
         assert_eq!(
             line,
-            "\x1b[2m10:11:12\x1b[0m\x1b[32m  done        \x1b[0m\x1b[38;5;220m  π \x1b[0mpi.proj.w1            ok"
+            "\x1b[2m10:11:12\x1b[0m\x1b[32m  done        \x1b[0m\x1b[38;5;220m  π \x1b[0mpi.proj.w1          \x1b[2m  default           \x1b[0m  ok"
         );
     }
 

@@ -64,7 +64,7 @@ pub fn tree_rows(tree: &Tree, collapsed: &HashSet<NodeId>) -> Vec<TreeRow> {
         .collect()
 }
 
-pub const CARD_HEIGHT: usize = 4;
+pub const CARD_HEIGHT: usize = 5;
 /// Columns between neighbouring subtrees.
 const GAP: usize = 2;
 /// How far from a card's middle a handover line leaves or enters it.
@@ -434,12 +434,12 @@ mod tests {
             at("agy.p.w1"),
         );
         assert_eq!([lead.layer, codex.layer, pi.layer, agy.layer], [1, 2, 2, 3]);
-        assert_eq!([lead.y, codex.y, agy.y], [6, 12, 18]);
+        assert_eq!([lead.y, codex.y, agy.y], [7, 14, 21]);
         assert_eq!((codex.x, pi.x), (0, 22));
         assert_eq!(lead.middle(), (codex.middle() + pi.middle()) / 2);
         assert_eq!(agy.middle(), pi.middle());
         assert_eq!(g.width, 42 + 2 + 20);
-        assert_eq!(g.height, 22);
+        assert_eq!(g.height, 26);
         for a in &g.places {
             for b in &g.places {
                 let apart = a.node == b.node

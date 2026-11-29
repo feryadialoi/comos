@@ -114,8 +114,12 @@ fn count(v: &Value, key: &str) -> u64 {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// The worker accepted its setup and can take a prompt.
-    Ready { session: Option<String> },
+    /// The worker accepted its setup and can take a prompt. `model` is the one the CLI says it
+    /// runs, `None` when it has not said.
+    Ready {
+        session: Option<String>,
+        model: Option<String>,
+    },
     /// The agent started a tool call.
     Tool { name: String, detail: String },
     /// The agent wants permission for a tool call; answer with [`Command::Answer`].

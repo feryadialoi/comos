@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 
 use super::layout::{self, CARD_HEIGHT, Handed};
 use super::state::{App, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis};
-use crate::events::{self, call_text, fit, one_line};
+use crate::events::{self, call_text, fit, model_name, one_line};
 
 /// Event lines the open detail card asks for.
 const DETAIL_LINES: usize = 8;
@@ -22,6 +22,9 @@ const CARD_MAX: usize = 40;
 /// Columns of a tree row's state, `⏸ waiting on you 12m05s`.
 const STATE_WIDTH: usize = 23;
 const TOKENS_WIDTH: usize = 7;
+/// The widest the tree's model column gets, and what it keeps when names ask for more.
+const MODEL_MAX: usize = 24;
+const MODEL_MIN: usize = 10;
 
 fn dim() -> Style {
     Style::new().add_modifier(Modifier::DIM)
@@ -294,8 +297,19 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
         .map(|r| lead(&r.branch) + columns(app.tree.nodes[r.node].id.name()))
         .max()
         .unwrap_or(0);
-    // Names give way first, so the state and the tokens stay on an 80 column screen.
-    let name_width = widest.min(width.saturating_sub(STATE_WIDTH + TOKENS_WIDTH + 3).max(24));
+    let model_widest = app
+        .workers
+        .iter()
+        .map(|w| columns(&model_name(w.model.as_deref())))
+        .max()
+        .unwrap_or(0)
+        .min(MODEL_MAX);
+    // Models give way first, down to MODEL_MIN, then names, so the state and the tokens stay
+    // on an 80 column screen.
+    let room = width.saturating_sub(STATE_WIDTH + TOKENS_WIDTH + 3);
+    let spare = room.saturating_sub(widest + 2).max(MODEL_MIN);
+    let model_width = model_widest.min(spare);
+    let name_width = widest.min(room.saturating_sub(model_width + 2).max(24));
     let mut lines = Vec::new();
     let mut selected = (0, 1);
     for row in rows {
@@ -326,6 +340,9 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             Some(_) => state_text(app, name, now),
             None => ("supervisor".to_owned(), dim()),
         };
+        let model = worker.map_or_else(String::new, |w| model_name(w.model.as_deref()));
+        let model = cut(&model, model_width);
+        let model_pad = " ".repeat(model_width.saturating_sub(columns(&model)) + 2);
         let spent = match worker {
             Some(w) if folded => layout::tokens(app.rollup(row.node).tokens.max(w.tokens())),
             Some(w) if w.usage.is_some() => layout::tokens(w.tokens()),
@@ -338,6 +355,8 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             (format!("{glyph} "), glyph_style),
             (shown_name, name_style),
             (" ".repeat(pad + 2), Style::new()),
+            (model, if exited { dim() } else { Style::new() }),
+            (model_pad, Style::new()),
             (
                 format!(
                     "{state}{}",
@@ -392,8 +411,9 @@ fn tree_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     }
 }
 
-/// The two lines inside a graph card.
-fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 2] {
+/// The three lines inside a graph card: the state, the model under it, and the usage or what a
+/// folded branch adds up to.
+fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
     let id = &app.tree.nodes[node].id;
     let folded = app.collapsed.contains(id);
     let sum = app.rollup(node);
@@ -406,11 +426,13 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 2] {
         },
     );
     let NodeId::Worker(name) = id else {
-        return [("supervisor".into(), dim()), summary];
+        return [("supervisor".into(), dim()), summary, (String::new(), dim())];
     };
     let state = state_text(app, name, now);
+    let model = app.worker(name).and_then(|w| w.model.as_deref());
+    let model = (model_name(model), dim());
     if folded {
-        return [state, summary];
+        return [state, model, summary];
     }
     let spent = app
         .worker(name)
@@ -423,7 +445,7 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 2] {
     } else {
         format!("{spark}  {spent}")
     };
-    [state, (usage, Style::new())]
+    [state, model, (usage, Style::new())]
 }
 
 fn graph_of(app: &App, now: i64) -> layout::Graph {
@@ -441,12 +463,12 @@ fn graph_of(app: &App, now: i64) -> layout::Graph {
         })
         .collect();
     let width = |node: usize| {
-        let [a, b] = card_lines(app, node, now);
         // `╭─ ✻ name ─╮` takes the name and seven more.
         let title = columns(app.tree.nodes[node].id.name()) + 9;
-        title
-            .max(columns(&a.0) + 4)
-            .max(columns(&b.0) + 4)
+        card_lines(app, node, now)
+            .iter()
+            .map(|(text, _)| columns(text) + 4)
+            .fold(title, usize::max)
             .clamp(CARD_MIN, CARD_MAX)
     };
     layout::graph(&app.tree, &app.collapsed, width, &handed)
@@ -720,6 +742,7 @@ fn detail_card(buf: &mut Buffer, area: Rect, app: &App) {
     }
     let task = app.task_of(worker);
     let events = app.detail_events(&worker.name, task.as_deref());
+    let model = format!(" · {}", model_name(worker.model.as_deref()));
     let title = match &task {
         Some(id) => {
             let prompt = app
@@ -730,11 +753,13 @@ fn detail_card(buf: &mut Buffer, area: Rect, app: &App) {
                 .unwrap_or("");
             vec![
                 (format!("task {id}"), bold()),
+                (model, dim()),
                 (format!(" · {}", one_line(prompt)), Style::new()),
             ]
         }
         None => vec![
             (one_line(&worker.name), bold()),
+            (model, dim()),
             (" · no task yet".to_owned(), dim()),
         ],
     };
@@ -860,11 +885,17 @@ mod tests {
 
     use super::*;
     use crate::top::state::tests::*;
-    use crate::top::state::{TaskRow, Update};
+    use crate::top::state::{TaskRow, Update, WorkerRow};
 
-    /// A lead with two children, one of them waiting, one handed the other's task.
+    fn on(mut w: WorkerRow, model: &str) -> WorkerRow {
+        w.model = Some(model.into());
+        w
+    }
+
+    /// A lead with two children, one of them waiting, one handed the other's task. The lead
+    /// runs a plain model id, pi one with a provider prefix, and codex has named none.
     fn scene() -> App {
-        let workers = vec![
+        let mut workers = vec![
             spent(
                 running(
                     worker("claude.comos.w1", "human", 0),
@@ -880,6 +911,8 @@ mod tests {
                 "awaiting_approval",
             ),
         ];
+        workers[0] = on(workers[0].clone(), "claude-sonnet-5-5");
+        workers[1] = on(workers[1].clone(), "opencode-go/claude-haiku-5-5");
         let task = |id: &str, worker: &str, from: Option<&str>, secs: i64| TaskRow {
             id: id.into(),
             worker: worker.into(),
@@ -1023,8 +1056,20 @@ mod tests {
         has(&frame, "a allow · d deny · n note │");
         has(
             &frame,
-            "╭─ task task-lead-0001 · Prompt of task-lead-0001 ─",
+            "╭─ task task-lead-0001 · claude-sonnet-5-5 · Prompt of task-lead-0001 ─",
         );
+        // The model has a column of its own after the name.
+        let column = |name: &str, model: &str| {
+            let row = frame
+                .lines()
+                .find(|l| l.contains(name) && l.contains(model))
+                .unwrap_or_else(|| panic!("no {model} beside {name} in\n{frame}"));
+            columns(&row[..row.find(model).expect("model")])
+        };
+        let at = column("✻ claude.comos.w1", "claude-sonnet-5-5  ● busy");
+        assert_eq!(column("π pi.comos.w1", "claude-haiku-5-5   ○ idle"), at);
+        assert_eq!(column("◆ codex.comos.w1", "default            ⏸ waiting"), at);
+        assert!(!frame.contains("opencode-go"), "{frame}");
         // A frame of its natural height shows every event and no empty row.
         has(&frame, "10:00:00  spawned");
         assert!(
@@ -1053,6 +1098,7 @@ mod tests {
         has(&frame, "⇠ handed over from pi.comos.w1");
         has(&frame, "a allow · d deny · n note");
         has(&frame, "c cancel · h handover · q");
+        has(&frame, "claude-sonnet-…  ● busy 19m00s");
         for view in [View::Tree, View::Graph, View::Timeline] {
             let mut app = scene();
             app.view = view;
@@ -1110,6 +1156,28 @@ mod tests {
         has(&frame, "│ ● busy 19m00s");
         has(&frame, "│ ⏸ waiting on you 10m00s");
         has(&frame, "│ █  5.0k");
+        // The model is on its own line under the state, dimmed.
+        let rows: Vec<&str> = frame.lines().collect();
+        let state = rows
+            .iter()
+            .position(|l| l.contains("│ ● busy 19m00s"))
+            .expect("the lead's state");
+        assert!(rows[state + 1].contains("│ claude-sonnet-5-5 "), "{frame}");
+        has(&frame, "│ claude-haiku-5-5 ");
+        has(&frame, "│ default ");
+        assert!(!frame.contains("opencode-go"), "{frame}");
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
+        terminal.draw(|f| draw(f, &app, now())).expect("draw");
+        let buf = terminal.backend().buffer();
+        let (x, y) = text_of(buf)
+            .lines()
+            .enumerate()
+            .find_map(|(y, l)| {
+                let at = l.find("│ claude-haiku")?;
+                Some((columns(&l[..at]) as u16 + 2, y as u16))
+            })
+            .expect("pi's model");
+        assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
         has(&frame, "▼");
         has(&frame, "▲");
         has(&frame, "┈┈┈");
@@ -1121,6 +1189,26 @@ mod tests {
         assert!(!right.contains("π pi.comos.w1 ─"), "{right}");
         app.selected = Some(NodeId::Worker("pi.comos.w1".into()));
         has(&render(&app, 40, 30), "› π pi.comos.w1");
+    }
+
+    #[test]
+    fn a_long_model_id_is_cut_to_its_card_and_column() {
+        let mut app = scene();
+        let long = "provider/claude-sonnet-4-5-20250929-thinking-extended-context";
+        app.workers[0].model = Some(long.into());
+        app.view = View::Graph;
+        let frame = render(&app, 100, natural_height(&app, 100, now()));
+        // The card grows to its widest, 40 columns: 36 for the text between its margins.
+        has(&frame, "│ claude-sonnet-4-5-20250929-thinking… │");
+        assert!(!frame.contains("provider/"), "{frame}");
+
+        app.view = View::Tree;
+        let frame = render(&app, 100, natural_height(&app, 100, now()));
+        // The column stops at 24, or sooner when the names need the room.
+        has(&frame, "claude-sonnet-4-5-20250…  ● busy");
+        has(&frame, "● busy 19m00s");
+        has(&frame, "40.0k");
+        assert!(frame.lines().all(|l| columns(l) <= 100), "{frame}");
     }
 
     #[test]
@@ -1155,7 +1243,7 @@ mod tests {
         let mut app = scene();
         app.detail_open = false;
         let frame = render(&app, 100, natural_height(&app, 100, now()));
-        has(&frame, "╭─ task task-lead-0001 · Prompt");
+        has(&frame, "╭─ task task-lead-0001 · claude-sonnet-5-5 · Prompt");
         has(
             &frame,
             "▸ 3 events · enter opens · last tool Read src/lib.rs",

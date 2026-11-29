@@ -37,6 +37,7 @@ read -r init
 say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
 
 read -r prompt || exit 0
+say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5-20991231"}'
 ask a1 Bash '{"command":"echo \"hello there\""}'
 ask a2 Write '{"file_path":"@CWD@/src/lib.rs","content":"x"}'
 ask a3 Bash '{"command":"git push origin main"}'
@@ -182,6 +183,20 @@ fn events_shows_and_follows_what_workers_do() {
     dispatch("four", None);
     follow_until(&lines, &mut seen, |e| e["kind"] == "exited");
 
+    // The follower saw the model asked for, until the script's init line named the one it runs.
+    let reported = json!("claude-haiku-5-5-20991231");
+    assert_eq!(seen[0]["model"], json!("claude-sonnet-5-5"), "{}", seen[0]);
+    assert_eq!(ask["model"], reported, "{ask}");
+    for event in json_lines(&stdout_of(comos(&home).args(["events", "--json"]))) {
+        assert_eq!(event["model"], reported, "{event}");
+    }
+    let feed = stdout_of(comos(&home).arg("events"));
+    println!("{feed}");
+    // Dim in its own column after the worker name, and a long id is cut.
+    for line in feed.lines() {
+        assert!(line.contains("  claude-haiku-5-5-…  "), "{line}");
+    }
+
     // A second worker to filter out. The first spawn takes the exited worker's name again; both
     // new processes just wait for a prompt.
     let reused = call("spawn", spawn.clone())["name"].clone();
@@ -194,7 +209,19 @@ fn events_shows_and_follows_what_workers_do() {
     drop(follower);
 
     let all = json_lines(&stdout_of(comos(&home).args(["events", "--json"])));
-    assert_eq!(all, seen, "the follower saw each event once, in order");
+    // The new worker of the reused name never got a prompt, so its model is the asked one.
+    let without_model = |events: &[Value]| -> Vec<Value> {
+        let mut events = events.to_vec();
+        for event in &mut events {
+            event.as_object_mut().and_then(|e| e.remove("model"));
+        }
+        events
+    };
+    assert_eq!(
+        without_model(&all),
+        without_model(&seen),
+        "the follower saw each event once, in order"
+    );
     let seqs: Vec<i64> = all.iter().filter_map(|e| e["seq"].as_i64()).collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
 
@@ -226,7 +253,11 @@ fn events_shows_and_follows_what_workers_do() {
             let (badge, rest) = line[10..].split_at(12);
             let rest = rest.trim_start();
             let rest = rest.strip_prefix("✻ ").expect("claude's mark");
-            let detail = rest.strip_prefix(&worker).expect("worker name");
+            let rest = rest.strip_prefix(&worker).expect("worker name");
+            let detail = rest
+                .trim_start()
+                .strip_prefix("claude-sonnet-5-5 ")
+                .expect("model column");
             (badge.trim_end(), detail.trim_start())
         })
         .collect();
