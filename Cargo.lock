@@ -251,6 +251,7 @@ dependencies = [
  "comos-daemon",
  "comos-mcp",
  "comos-proto",
+ "comos-store",
  "ratatui",
  "rustix",
  "serde",

@@ -262,7 +262,7 @@ fn activity_card(buf: &mut Buffer, area: Rect, app: &App) {
             &event.kind,
             &data,
             &event.worker,
-            worker.and_then(|w| w.model.as_deref()),
+            event.model.as_deref(),
         );
         let pieces = pieces.map(|(text, color)| (text, style(color))).to_vec();
         put(buf, inside, row as u16, &line(pieces, width));
@@ -296,19 +296,24 @@ mod tests {
         let mut tasks = app.tasks.clone();
         tasks[0].check = Some("cargo test --workspace".into());
         let check = |seq, passed: bool, output: &str| {
-            event(
+            let mut check = event(
                 seq,
                 1000,
                 "claude.comos.w1",
                 "task-lead-0001",
                 "check",
                 json!({ "passed": passed, "output": output }),
-            )
+            );
+            // Recorded before the lead's model changed to the one its card shows.
+            check.model = Some("claude-asked-5".into());
+            check
         };
         let tool = |seq, secs, worker: &str, task: &str, command: &str| {
             let detail = json!({ "command": command }).to_string();
             let data = json!({ "name": "Bash", "detail": detail });
-            event(seq, secs, worker, task, "tool", data)
+            let mut call = event(seq, secs, worker, task, "tool", data);
+            call.model = Some("claude-sonnet-5-5".into());
+            call
         };
         app.apply(
             Update {
@@ -399,7 +404,7 @@ mod tests {
         );
         has(
             &frame,
-            "10:16:40  check failed  ✻ claude.comos.w1       claude-sonnet-5-5   1 test fai",
+            "10:16:40  check failed  ✻ claude.comos.w1       claude-asked-5      1 test fai",
         );
         has(&frame, "cancelled     π pi.comos.w1");
         assert!(!frame.contains("started "), "{frame}");

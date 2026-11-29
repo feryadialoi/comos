@@ -399,10 +399,16 @@ impl Daemon {
     }
 
     fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
-        if let Err(e) = self
+        // The model of this moment, empty for none: the name may later be another worker's.
+        let model = self
+            .workers()
+            .get(worker)
+            .map(|w| w.info.model.clone().unwrap_or_default());
+        let now = OffsetDateTime::now_utc();
+        let added = self
             .store()
-            .add_event(task, worker, kind, &data, OffsetDateTime::now_utc())
-        {
+            .add_event(task, worker, kind, &data, model.as_deref(), now);
+        if let Err(e) = added {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
         self.report(task, worker, kind, &data);
@@ -1241,6 +1247,7 @@ impl Daemon {
                 if p.since != 0 {
                     events.iter_mut().for_each(shorten_prompt);
                 }
+                self.resolve_models(&mut events)?;
                 let mut task = to_value(task)?;
                 if let Some(fields) = task.as_object_mut() {
                     fields.remove("prompt");
@@ -1263,13 +1270,13 @@ impl Daemon {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let events = self
+            let mut events = self
                 .store()
                 .all_events(p.since, p.worker.as_deref(), &p.kinds, limit)
                 .map_err(store_err)?;
             if !events.is_empty() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).or(p.since).unwrap_or(0);
-                let events = self.with_models(events)?;
+                self.resolve_models(&mut events)?;
                 return Ok(json!({ "events": events, "cursor": cursor }));
             }
             tokio::select! {
@@ -1279,28 +1286,27 @@ impl Daemon {
         }
     }
 
-    /// Each event with its worker's `model`: from the live worker, else from its stored row,
-    /// else null.
-    fn with_models(&self, events: Vec<comos_store::TaskEvent>) -> Result<Vec<Value>, RpcError> {
-        let mut models: HashMap<String, Option<String>> = self
-            .workers()
-            .iter()
-            .map(|(name, w)| (name.clone(), w.info.model.clone()))
-            .collect();
-        if events.iter().any(|e| !models.contains_key(&e.worker)) {
+    /// Make each event's `model` what a reader shows: the one stored with it, null for none.
+    /// A row older than the column gets the model of the live worker of its name, else of the
+    /// stored row.
+    fn resolve_models(&self, events: &mut [comos_store::TaskEvent]) -> Result<(), RpcError> {
+        if events.iter().any(|e| e.model.is_none()) {
+            let mut models: HashMap<String, Option<String>> = self
+                .workers()
+                .iter()
+                .map(|(name, w)| (name.clone(), w.info.model.clone()))
+                .collect();
             for row in self.store().workers().map_err(store_err)? {
                 models.entry(row.name).or_insert(row.model);
             }
+            for event in events.iter_mut().filter(|e| e.model.is_none()) {
+                event.model = models.get(&event.worker).cloned().flatten();
+            }
         }
-        events
-            .into_iter()
-            .map(|event| {
-                let model = models.get(&event.worker).cloned().flatten();
-                let mut event = to_value(event)?;
-                event["model"] = json!(model);
-                Ok(event)
-            })
-            .collect()
+        for event in events {
+            event.model.take_if(|m| m.is_empty());
+        }
+        Ok(())
     }
 
     /// The worker slot's command channel, after checking the caller supervises it.

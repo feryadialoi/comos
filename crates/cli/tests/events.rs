@@ -96,6 +96,173 @@ fn follow_until(
     }
 }
 
+/// Run a daemon in `home` whose claude is the shell script `body`.
+fn daemon_with(
+    dir: &Path,
+    home: &Path,
+    body: &str,
+) -> (tokio::runtime::Runtime, Paths, Client) {
+    let script = dir.join("worker.sh");
+    std::fs::write(&script, body).expect("write script");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n\n[programs]\nclaude = \"{}\"\n",
+            script.display()
+        ),
+    )
+    .expect("write config");
+    let paths = Paths::new(home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("start daemon");
+    let client = Client::new(paths.clone());
+    (rt, paths, client)
+}
+
+/// Stop the daemon in `home` and wait until it no longer answers.
+fn stop_and_wait(home: &Path, rt: &tokio::runtime::Runtime, client: &Client) {
+    common::stop_daemon(home);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rt.block_on(client.call("ping", json!(null))).is_ok() {
+        assert!(Instant::now() < deadline, "daemon did not stop");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Names its model after the first prompt and ends that turn.
+const NAMING: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r init
+say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+read -r prompt || exit 0
+say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-first-model"}'
+say '{"type":"result","is_error":false,"result":"done"}'
+while read -r line; do :; done
+"#;
+
+#[test]
+fn each_event_keeps_its_model_through_a_reused_name_and_a_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    let cwd = dir.path().join("proj");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let _guard = common::DaemonGuard::new(&home);
+    let (rt, paths, client) = daemon_with(dir.path(), &home, NAMING);
+    let call = |method: &str, params: Value| {
+        rt.block_on(client.call(method, params))
+            .unwrap_or_else(|e| panic!("{method}: {e}"))
+    };
+    // Every event of the kinds this test looks at, oldest first.
+    let events = || -> Vec<Value> {
+        let kinds = ["spawned", "ready", "turn_ended", "kill_requested", "exited"];
+        let answer = call("events", json!({ "since": 0, "kinds": kinds }));
+        answer["events"].as_array().expect("events").clone()
+    };
+    let wait_for = |worker: &str, kind: &str, count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let seen = |e: &&Value| e["worker"] == json!(worker) && e["kind"] == json!(kind);
+        while events().iter().filter(seen).count() < count {
+            assert!(Instant::now() < deadline, "no {kind} of {worker}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let spawn = |model: Option<&str>| {
+        let params = json!({ "as": "human", "kind": "claude", "cwd": cwd, "model": model });
+        call("spawn", params)["name"]
+            .as_str()
+            .expect("worker name")
+            .to_owned()
+    };
+    let kill = |worker: &str, exits: usize| {
+        call("kill", json!({ "as": "human", "worker": worker }));
+        wait_for(worker, "exited", exits);
+    };
+
+    let name = spawn(None);
+    let params = json!({ "as": "human", "worker": name, "prompt": "go" });
+    let task = call("dispatch", params)["task"].clone();
+    wait_for(&name, "turn_ended", 1);
+    kill(&name, 1);
+    let first = events();
+    let models = |events: &[Value]| -> Vec<(String, String)> {
+        events
+            .iter()
+            .map(|e| {
+                let kind = e["kind"].as_str().expect("kind").to_owned();
+                (kind, e["model"].as_str().unwrap_or("none").to_owned())
+            })
+            .collect()
+    };
+    // Asked for until the script named what it runs, which its second `ready` brought.
+    let found = models(&first);
+    assert_eq!(found[0], ("spawned".into(), "claude-sonnet-5-5".into()));
+    assert_eq!(found[1], ("ready".into(), "claude-sonnet-5-5".into()));
+    for (kind, model) in &found[2..] {
+        assert_eq!(model, "claude-first-model", "{kind}: {found:?}");
+    }
+    for kind in ["turn_ended", "kill_requested", "exited"] {
+        assert!(found.iter().any(|(k, _)| k == kind), "{found:?}");
+    }
+
+    // Another worker under the same name changes nothing about the first one's events.
+    assert_eq!(spawn(Some("claude-second-model")), name);
+    wait_for(&name, "ready", 3);
+    let both = events();
+    assert_eq!(both[..first.len()], first[..]);
+    for (kind, model) in models(&both[first.len()..]) {
+        assert_eq!(model, "claude-second-model", "{kind}");
+    }
+    let watched = call("watch", json!({ "task": task }));
+    let watched = watched["events"].as_array().expect("watched");
+    assert!(
+        watched.iter().any(|e| e["model"] == "claude-first-model"),
+        "{watched:?}"
+    );
+    assert!(
+        watched.iter().all(|e| e["model"] != "claude-second-model"),
+        "{watched:?}"
+    );
+
+    // One worker that stays, for the rows from before events kept a model.
+    let stays = spawn(Some("claude-stays-model"));
+    assert_ne!(stays, name);
+    wait_for(&stays, "ready", 1);
+    // Killed, the reused name has no stored row left, and a restart still shows every model.
+    kill(&name, 2);
+    let before = events();
+    stop_and_wait(&home, &rt, &client);
+    let store = comos_store::Store::open(&paths.db()).expect("open the stopped daemon's store");
+    for worker in [stays.as_str(), "claude.gone.w1"] {
+        let data = json!({});
+        let at = OffsetDateTime::now_utc();
+        store
+            .add_event(None, worker, "turn_ended", &data, None, at)
+            .expect("add an old row");
+    }
+    drop(store);
+    rt.block_on(comos_daemon::ensure_running(
+        &paths,
+        Path::new(env!("CARGO_BIN_EXE_comos")),
+    ))
+    .expect("restart daemon");
+    let after = events();
+    assert_eq!(after[..before.len()], before[..]);
+    // An old row falls back to the worker of its name, if there is one.
+    let old = |worker: &str| {
+        after[before.len()..]
+            .iter()
+            .find(|e| e["worker"] == json!(worker) && e["kind"] == "turn_ended")
+            .map(|e| e["model"].clone())
+    };
+    assert_eq!(old(&stays), Some(json!("claude-stays-model")));
+    assert_eq!(old("claude.gone.w1"), Some(Value::Null));
+    call("kill", json!({ "as": "human", "worker": stays }));
+}
+
 #[test]
 fn events_shows_and_follows_what_workers_do() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -183,18 +350,28 @@ fn events_shows_and_follows_what_workers_do() {
     dispatch("four", None);
     follow_until(&lines, &mut seen, |e| e["kind"] == "exited");
 
-    // The follower saw the model asked for, until the script's init line named the one it runs.
+    // `spawned` keeps the model asked for, as its detail says; what came after the script's
+    // init line has the one it named.
     let reported = json!("claude-haiku-5-5-20991231");
-    assert_eq!(seen[0]["model"], json!("claude-sonnet-5-5"), "{}", seen[0]);
     assert_eq!(ask["model"], reported, "{ask}");
     for event in json_lines(&stdout_of(comos(&home).args(["events", "--json"]))) {
-        assert_eq!(event["model"], reported, "{event}");
+        let model = match event["kind"].as_str() {
+            Some("spawned") => json!("claude-sonnet-5-5"),
+            _ => reported.clone(),
+        };
+        assert_eq!(event["model"], model, "{event}");
     }
     let feed = stdout_of(comos(&home).arg("events"));
     println!("{feed}");
-    // Dim in its own column after the worker name, and a long id is cut.
+    // In its own column after the worker name, and a long id is cut.
     for line in feed.lines() {
-        assert!(line.contains("  claude-haiku-5-5-…  "), "{line}");
+        let spawned = line.contains("  spawned  ");
+        let column = if spawned {
+            "  claude-sonnet-5-5   claude-sonnet-5-5 in "
+        } else {
+            "  claude-haiku-5-5-…  "
+        };
+        assert!(line.contains(column), "{line}");
     }
 
     // A second worker to filter out. The first spawn takes the exited worker's name again; both
@@ -209,19 +386,8 @@ fn events_shows_and_follows_what_workers_do() {
     drop(follower);
 
     let all = json_lines(&stdout_of(comos(&home).args(["events", "--json"])));
-    // The new worker of the reused name never got a prompt, so its model is the asked one.
-    let without_model = |events: &[Value]| -> Vec<Value> {
-        let mut events = events.to_vec();
-        for event in &mut events {
-            event.as_object_mut().and_then(|e| e.remove("model"));
-        }
-        events
-    };
-    assert_eq!(
-        without_model(&all),
-        without_model(&seen),
-        "the follower saw each event once, in order"
-    );
+    // Each event kept the model it was recorded with, though the name is another worker's now.
+    assert_eq!(all, seen, "the follower saw each event once, in order");
     let seqs: Vec<i64> = all.iter().filter_map(|e| e["seq"].as_i64()).collect();
     assert!(seqs.windows(2).all(|w| w[0] < w[1]), "{seqs:?}");
 
@@ -254,10 +420,11 @@ fn events_shows_and_follows_what_workers_do() {
             let rest = rest.trim_start();
             let rest = rest.strip_prefix("✻ ").expect("claude's mark");
             let rest = rest.strip_prefix(&worker).expect("worker name");
-            let detail = rest
-                .trim_start()
-                .strip_prefix("claude-sonnet-5-5 ")
-                .expect("model column");
+            let column = match badge.trim_end() {
+                "spawned" => "claude-sonnet-5-5 ",
+                _ => "claude-haiku-5-5-… ",
+            };
+            let detail = rest.trim_start().strip_prefix(column).expect("model column");
             (badge.trim_end(), detail.trim_start())
         })
         .collect();

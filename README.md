@@ -217,18 +217,21 @@ comos status
 ```
 
 `comos events --follow` is the live view of what every worker does, each kind with its own
-mark and color:
+mark and color. After the worker comes the model it ran when the event happened: until its CLI
+has named one, the model asked for, or `default`. A provider prefix is dropped and a long id
+cut; `--json` carries it whole as `model`.
 
 ```
 ╭─ ComOS events · following ──────────────────────────────────────────╮
 │ ✻ claude   ◆ codex   ▲ agy   ◇ opencode   π pi                      │
 ╰─────────────────────────────────────────────────────────────────────╯
-15:06:41  auto          ▲ agy.comos.w1          git diff --stat && git status -s
-15:06:47  ask           ✻ claude.comos.w1       git add crates/cli/src/events.rs && git commit…
-15:06:50  allow         ✻ claude.comos.w1       (by claude.comos.1)
-15:07:53  check ok      ✻ claude.comos.w1       116 passed, 0 failed
-15:08:27  done          π pi.comos.w1           Done. Report:
-15:11:40  exited        ▲ agy.comos.w1          code 0
+15:06:12  spawned       ▲ agy.comos.w1          default             in /home/me/comos
+15:06:41  auto          ▲ agy.comos.w1          gemini-4-neon-high  git diff --stat && git status -s
+15:06:47  ask           ✻ claude.comos.w1       claude-sonnet-5-5   git add crates/cli/src/events.rs &&…
+15:06:50  allow         ✻ claude.comos.w1       claude-sonnet-5-5   git push (by claude.comos.1)
+15:07:53  check ok      ✻ claude.comos.w1       claude-sonnet-5-5   116 passed, 0 failed
+15:08:27  done          π pi.comos.w1           claude-haiku-5-5    Done. Report:
+15:11:40  exited        ▲ agy.comos.w1          gemini-4-neon-high  code 0
 ```
 
 ### comos top

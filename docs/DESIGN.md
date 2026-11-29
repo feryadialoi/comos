@@ -517,6 +517,9 @@ event travels over the mesh and that host runs its own `[notify]` command.
   supervisor's subtree, as a card per worker and an activity card in the `comos events` line
   format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,
   from their latest 50 on.
+- Each event stores the model its worker ran when it was recorded (`events.model`, empty for
+  none), so a reused or killed name keeps its history; only rows from before the column take the
+  current worker's model (added 2026-11-29).
 - Test daemons stop through `common::DaemonGuard`, so a panicking test cannot leave one running.
 - The approval policy reads a request whole (a long heredoc no longer looks cut off), lets output
   go to `/dev/null` and the standard streams, and a held request's mail says why it was held.

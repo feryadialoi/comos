@@ -98,6 +98,8 @@ pub struct FeedEvent {
     pub kind: String,
     #[serde(default)]
     pub data: Value,
+    /// The model the worker ran when this happened.
+    pub model: Option<String>,
     pub at: String,
 }
 
@@ -1283,6 +1285,7 @@ pub mod tests {
             worker: worker.into(),
             kind: kind.into(),
             data,
+            model: None,
             at: at(secs),
         }
     }
