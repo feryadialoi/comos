@@ -90,8 +90,16 @@ impl Protocol for Pi {
         match str_at(&msg, "/type") {
             Some("response") if str_at(&msg, "/command") == Some("get_state") => {
                 self.session = str_at(&msg, "/data/sessionId").map(str::to_owned);
+                // Written `provider/id`, which is also how `--model` takes it.
+                let model = str_at(&msg, "/data/model/id").map(|id| {
+                    match str_at(&msg, "/data/model/provider") {
+                        Some(provider) => format!("{provider}/{id}"),
+                        None => id.to_owned(),
+                    }
+                });
                 out.event(Event::Ready {
                     session: self.session.clone(),
+                    model,
                 });
             }
             Some("response") => {
@@ -251,6 +259,20 @@ mod tests {
             text: "Refresh token expired".into(),
             usage: None,
         }));
+    }
+
+    #[test]
+    fn the_model_comes_from_the_captured_get_state_response() {
+        let mut p = Pi::new(&spec(AgentKind::Pi));
+        let line = captured(include_str!("../tests/fixtures/pi-model.jsonl")).remove(0);
+        let (_, events) = run(&mut p, vec![Step::Line(line)]);
+        assert_eq!(
+            events,
+            [Event::Ready {
+                session: Some("01a225b4-0523-72ff-b81f-5c52a95c831f".into()),
+                model: Some("opencode-go/claude-haiku-5-5".into()),
+            }]
+        );
     }
 
     #[test]

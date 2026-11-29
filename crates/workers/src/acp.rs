@@ -5,6 +5,9 @@
 //! `session/request_permission` request, and the `session/cancel` notification.
 //! Model: agy takes `session/set_model`; opencode has no such method and takes
 //! `session/set_config_option` with `configId: "model"`.
+//! Checked on 2026-11-29: agy names the running model in `models.currentModelId` of
+//! `session/new` and `session/load`, and answers `session/set_model` with `{}`. opencode has no
+//! `models` there; it and its `session/set_config_option` answer carry `configOptions`.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -26,6 +29,8 @@ pub struct Acp {
     kind: AgentKind,
     cwd: String,
     model: Option<String>,
+    /// The model the agent says it runs.
+    running: Option<String>,
     resume: Option<String>,
     can_load: bool,
     mcp: Option<crate::Mcp>,
@@ -49,6 +54,7 @@ impl Acp {
             kind: spec.kind,
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
+            running: None,
             resume: spec.resume.clone(),
             can_load: false,
             mcp: spec.mcp.clone(),
@@ -76,6 +82,7 @@ impl Acp {
         self.ready = true;
         out.event(Event::Ready {
             session: self.session.clone(),
+            model: self.running.clone(),
         });
         while let Some(c) = self.backlog.pop_front() {
             self.on_command(c, out);
@@ -186,6 +193,7 @@ impl Acp {
                     return;
                 }
                 self.session = str_at(msg, "/result/sessionId").map(str::to_owned);
+                self.running = session_model(msg);
                 let sid = self.session.clone().unwrap_or_default();
                 match self.model.clone() {
                     Some(m) if self.kind == AgentKind::Opencode => self.request(
@@ -211,6 +219,7 @@ impl Acp {
                     return;
                 }
                 self.session = self.resume.clone();
+                self.running = session_model(msg);
                 let sid = self.session.clone().unwrap_or_default();
                 if let Some(m) = self.model.clone() {
                     if self.kind == AgentKind::Opencode {
@@ -233,10 +242,12 @@ impl Acp {
                 }
             }
             Pending::SetModel => {
-                if let Some(e) = error {
-                    out.event(Event::Note {
+                match error {
+                    Some(e) => out.event(Event::Note {
                         text: format!("model not set, using the default: {e}"),
-                    });
+                    }),
+                    // An empty answer (agy) means the model asked for now runs.
+                    None => self.running = session_model(msg).or_else(|| self.model.clone()),
                 }
                 self.become_ready(out);
             }
@@ -259,6 +270,17 @@ impl Acp {
             }
         }
     }
+}
+
+/// The current model in a response that describes the session.
+fn session_model(response: &Value) -> Option<String> {
+    str_at(response, "/result/models/currentModelId")
+        .or_else(|| {
+            let options = response.pointer("/result/configOptions")?.as_array()?;
+            let model = options.iter().find(|o| str_at(o, "/id") == Some("model"))?;
+            str_at(model, "/currentValue")
+        })
+        .map(str::to_owned)
 }
 
 impl Protocol for Acp {
@@ -429,10 +451,68 @@ mod tests {
             assert_eq!(
                 events,
                 vec![Event::Ready {
-                    session: Some("S1".into())
+                    session: Some("S1".into()),
+                    // Neither handshake answer names a model, so the one just set runs.
+                    model: Some("m1".into()),
                 }]
             );
         }
+    }
+
+    /// The model of the `Ready` after `initialize`, a captured `session/new` response and, when
+    /// a model was asked for, the answer to setting it.
+    fn ready_model(kind: AgentKind, asked: Option<&str>, lines: Vec<Value>) -> Option<String> {
+        let mut s = spec(kind);
+        s.model = asked.map(str::to_owned);
+        let mut steps = vec![Step::Line(
+            json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1 } }),
+        )];
+        steps.extend(lines.into_iter().map(Step::Line));
+        run(&mut Acp::new(&s), steps)
+            .1
+            .into_iter()
+            .find_map(|e| match e {
+                Event::Ready { model, .. } => Some(model),
+                _ => None,
+            })
+            .expect("ready")
+    }
+
+    #[test]
+    fn the_model_comes_from_captured_agy_session_lines() {
+        let new = captured(include_str!("../tests/fixtures/agy-model.jsonl")).remove(0);
+        assert_eq!(
+            ready_model(AgentKind::Agy, None, vec![new.clone()]).as_deref(),
+            Some("gemini-4-neon-high")
+        );
+        let set = json!({ "jsonrpc": "2.0", "result": {}, "id": 3 });
+        assert_eq!(
+            ready_model(AgentKind::Agy, Some("gemini-3.8-flash-low"), vec![new, set]).as_deref(),
+            Some("gemini-3.8-flash-low")
+        );
+    }
+
+    #[test]
+    fn the_model_comes_from_captured_opencode_session_lines() {
+        // session/new, an accepted set_config_option and a rejected one.
+        let lines = captured(include_str!("../tests/fixtures/opencode-model.jsonl"));
+        let [new, accepted, rejected] = &lines[..] else {
+            panic!("three lines");
+        };
+        let of = |asked, set: Option<&Value>| {
+            let lines = std::iter::once(new).chain(set).cloned().collect();
+            ready_model(AgentKind::Opencode, asked, lines)
+        };
+        assert_eq!(of(None, None).as_deref(), Some("opencode/flint-40b-free"));
+        assert_eq!(
+            of(Some("anthropic/claude-haiku-5-5"), Some(accepted)).as_deref(),
+            Some("anthropic/claude-haiku-5-5")
+        );
+        // The agent keeps its own model, so that is what runs.
+        assert_eq!(
+            of(Some("claude-agent/haiku"), Some(rejected)).as_deref(),
+            Some("opencode/flint-40b-free")
+        );
     }
 
     #[test]

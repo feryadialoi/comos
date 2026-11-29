@@ -174,8 +174,10 @@ impl Protocol for Claude {
                 if str_at(&msg, "/response/request_id") == Some("comos-init") =>
             {
                 self.ready = true;
+                // The model is only told by `system`/`init`, after the first prompt.
                 out.event(Event::Ready {
                     session: self.session.clone(),
+                    model: None,
                 });
                 for c in std::mem::take(&mut self.backlog) {
                     self.on_command(c, out);
@@ -220,6 +222,7 @@ impl Protocol for Claude {
                     self.session = Some(sid.to_owned());
                     out.event(Event::Ready {
                         session: self.session.clone(),
+                        model: str_at(&msg, "/model").map(str::to_owned),
                     });
                     out.event(Event::Note {
                         text: format!("session {sid}"),
@@ -382,6 +385,17 @@ mod tests {
             })
             .collect();
         assert_eq!(ends, vec![Outcome::Done, Outcome::Cancelled]);
+    }
+
+    #[test]
+    fn the_model_comes_from_the_captured_init_line() {
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let line = captured(include_str!("../tests/fixtures/claude-model.jsonl")).remove(0);
+        let (_, events) = run(&mut p, vec![Step::Line(line)]);
+        assert!(events.contains(&Event::Ready {
+            session: Some("9e0755f6-7b89-423a-81db-12ca7fc15651".into()),
+            model: Some("claude-haiku-5-5".into()),
+        }));
     }
 
     #[test]
