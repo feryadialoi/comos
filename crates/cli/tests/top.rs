@@ -3,11 +3,13 @@
 
 mod common;
 
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use common::Mcp;
 use comos_daemon::{Client, Paths, Presence};
 use serde_json::{Value, json};
 
@@ -264,7 +266,10 @@ fn once_draws_the_workers_and_what_waits() {
     for name in [boss.name.as_str(), other.as_str(), "site"] {
         let frame = focus(name);
         println!("{frame}");
-        line_with(&frame, &format!("─ focus: ✻ {} · 2 of 2 ", boss.name));
+        line_with(
+            &frame,
+            &format!("─ focus: ✻ {} · unknown · 2 of 2 ", boss.name),
+        );
         line_with(&frame, "[ ] switch · esc all ─╮");
         line_with(&frame, "1 workers live · 0 waiting on you · 1.2k tokens │");
         line_with(&frame, &format!("╭─ › π {other} · claude-haiku-5-5 "));
@@ -338,4 +343,173 @@ fn once_draws_the_workers_and_what_waits() {
         call("kill", json!({ "as": "human", "worker": name }));
     }
     drop(presence);
+}
+
+#[test]
+fn hook_model_shows_in_peers_and_top_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("work");
+    std::fs::create_dir_all(&home).expect("create home");
+    std::fs::create_dir_all(&cwd).expect("create cwd");
+    let _guard = common::DaemonGuard::new(&home);
+
+    let helper_path = dir.path().join("helper.sh");
+    std::fs::write(&helper_path, HELPER).expect("write helper");
+    std::fs::set_permissions(&helper_path, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod helper");
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
+            helper_path.display()
+        ),
+    )
+    .expect("write config");
+
+    // Start a real `comos mcp --kind claude` child so hooks launched by this test process share
+    // its parent PID, just like a real Claude Code session.
+    let mut supervisor = Mcp::start(&home, "claude", "home", &cwd);
+    assert_eq!(
+        supervisor.tool("comos_whoami", json!({}))["name"],
+        json!("claude.home.1")
+    );
+    let spawned = supervisor.tool(
+        "comos_spawn",
+        json!({ "kind": "pi", "cwd": cwd.display().to_string() }),
+    );
+    let worker = spawned["worker"]
+        .as_str()
+        .or_else(|| spawned["name"].as_str())
+        .expect("worker name")
+        .to_owned();
+
+    let peers_model = || -> Value {
+        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .arg("peers")
+            .env("COMOS_HOME", &home)
+            .output()
+            .expect("comos peers");
+        assert!(out.status.success(), "{out:?}");
+        let list: Value = serde_json::from_slice(&out.stdout).expect("peers json");
+        list.as_array()
+            .expect("peers array")
+            .iter()
+            .find(|p| p["name"] == json!("claude.home.1"))
+            .expect("claude.home.1 in peers")["model"]
+            .clone()
+    };
+
+    // Before any hook reports a model, peers has none and `comos top --once` shows `unknown`.
+    assert_eq!(peers_model(), Value::Null);
+    let before = top(&home, None).arg("--once").output().expect("top before");
+    assert!(before.status.success(), "{before:?}");
+    let (before_frame, _) = text(&before);
+    let sup_row = line_with(&before_frame, "✻ claude.home.1");
+    assert!(sup_row.contains("unknown"), "{before_frame}");
+
+    let run_hook = |args: &[&str], stdin_bytes: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .arg("hook")
+            .args(args)
+            .env("COMOS_HOME", &home)
+            .env_remove("COMOS_MANAGED")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(stdin_bytes)
+            .expect("write stdin");
+        let out = child.wait_with_output().expect("wait hook");
+        assert!(out.status.success(), "{out:?}");
+    };
+
+    // Real captured Claude transcript shape in a temp file.
+    let transcript = dir.path().join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"session-owner","sessionId":"s1"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","stop_reason":"end_turn"}}"#,
+            "\n",
+            r#"{"type":"cost-state","sessionId":"s1"}"#,
+            "\n",
+        ),
+    )
+    .expect("write transcript");
+    let hook_stdin = json!({
+        "session_id": "s1",
+        "transcript_path": transcript,
+        "hook_event_name": "UserPromptSubmit",
+    })
+    .to_string();
+    run_hook(&["--kind", "claude", "busy"], hook_stdin.as_bytes());
+    assert_eq!(peers_model(), json!("claude-opus-5-5"));
+
+    // A hook that cannot read a model sends none and leaves the stored model alone.
+    run_hook(&["--kind", "claude", "busy"], b"");
+    assert_eq!(peers_model(), json!("claude-opus-5-5"));
+
+    let after = top(&home, None).arg("--once").output().expect("top after");
+    assert!(after.status.success(), "{after:?}");
+    let (frame, _) = text(&after);
+    println!("{frame}");
+    let sup_row = line_with(&frame, "✻ claude.home.1");
+    assert!(sup_row.contains("claude-opus-5-5"), "{frame}");
+    line_with(&frame, &format!("π {worker}"));
+
+    let focused = top(&home, None)
+        .args(["--once", "--focus", "claude.home.1"])
+        .output()
+        .expect("top focus");
+    assert!(focused.status.success(), "{focused:?}");
+    let (focus_frame, _) = text(&focused);
+    line_with(
+        &focus_frame,
+        "─ focus: ✻ claude.home.1 · claude-opus-5-5 · 1 of 1 ",
+    );
+
+    // Mid-session model switch updates on the next hook turn.
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&transcript)
+        .expect("open transcript");
+    writeln!(
+        f,
+        r#"{{"type":"assistant","message":{{"id":"msg_2","type":"message","role":"assistant","model":"claude-sonnet-5-5","stop_reason":"end_turn"}}}}"#
+    )
+    .expect("append switch");
+    drop(f);
+    run_hook(&["--kind", "claude", "busy"], hook_stdin.as_bytes());
+    assert_eq!(peers_model(), json!("claude-sonnet-5-5"));
+    let switched = top(&home, None).arg("--once").output().expect("top switch");
+    assert!(switched.status.success(), "{switched:?}");
+    let (switched_frame, _) = text(&switched);
+    assert!(
+        line_with(&switched_frame, "✻ claude.home.1").contains("claude-sonnet-5-5"),
+        "{switched_frame}"
+    );
+
+    // Explicit --model flag (as used by Pi and OpenCode extensions) also updates the endpoint.
+    run_hook(
+        &[
+            "--kind",
+            "pi",
+            "busy",
+            "--json",
+            "--model",
+            "opencode-go/claude-haiku-5-5",
+        ],
+        b"",
+    );
+    assert_eq!(peers_model(), json!("opencode-go/claude-haiku-5-5"));
+
+    supervisor.tool("comos_kill", json!({ "worker": worker }));
+    drop(supervisor);
 }

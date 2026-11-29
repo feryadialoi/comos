@@ -34,6 +34,8 @@ pub struct Endpoint {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
     pub live: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub registered_at: OffsetDateTime,
@@ -204,6 +206,7 @@ CREATE TABLE IF NOT EXISTS endpoints (
     project       TEXT NOT NULL,
     session       TEXT,
     cwd           TEXT,
+    model         TEXT,
     live          INTEGER NOT NULL,
     registered_at TEXT NOT NULL,
     last_seen     TEXT NOT NULL
@@ -286,6 +289,7 @@ fn migrate(conn: &Connection) -> Result<()> {
         add("tasks", column, "TEXT")?;
     }
     add("events", "model", "TEXT")?;
+    add("endpoints", "model", "TEXT")?;
     Ok(())
 }
 
@@ -310,6 +314,7 @@ fn endpoint_from_row(row: &Row<'_>) -> rusqlite::Result<Endpoint> {
         project: row.get("project")?,
         session: row.get("session")?,
         cwd: row.get("cwd")?,
+        model: row.get("model")?,
         live: row.get::<_, i64>("live")? != 0,
         registered_at: parse_ts(&row.get::<_, String>("registered_at")?)?,
         last_seen: parse_ts(&row.get::<_, String>("last_seen")?)?,
@@ -501,6 +506,15 @@ impl Store {
         self.conn.execute(
             "UPDATE endpoints SET session = ?2 WHERE name = ?1",
             params![name, session],
+        )?;
+        Ok(())
+    }
+
+    /// Record the model an endpoint's hooks last saw it run.
+    pub fn set_endpoint_model(&self, name: &str, model: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE endpoints SET model = ?2 WHERE name = ?1",
+            params![name, model],
         )?;
         Ok(())
     }
@@ -1370,6 +1384,48 @@ mod tests {
             .map(|e| e.model)
             .collect();
         assert_eq!(models, [None, Some("m1".into()), Some(String::new())]);
+    }
+
+    #[test]
+    fn an_old_endpoints_table_gains_the_model_column_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        {
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE endpoints (
+                    name TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    project TEXT NOT NULL,
+                    session TEXT,
+                    cwd TEXT,
+                    live INTEGER NOT NULL,
+                    registered_at TEXT NOT NULL,
+                    last_seen TEXT NOT NULL
+                );",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO endpoints (name, kind, project, session, cwd, live, registered_at, last_seen)
+                 VALUES ('claude.home.1', 'claude', 'home', NULL, '/tmp', 1, ?1, ?1)",
+                params![ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        // Opening twice migrates once and leaves the existing row with no model.
+        for _ in 0..2 {
+            let s = Store::open(&path).expect("migrate");
+            let ep = s.endpoint("claude.home.1").expect("q").expect("row");
+            assert_eq!(ep.model, None);
+        }
+        let s = Store::open(&path).expect("open");
+        s.set_endpoint_model("claude.home.1", "claude-opus-5-5")
+            .expect("set model");
+        drop(s);
+
+        let reopened = Store::open(&path).expect("reopen");
+        let ep = reopened.endpoint("claude.home.1").expect("q").expect("row");
+        assert_eq!(ep.model.as_deref(), Some("claude-opus-5-5"));
     }
 
     #[test]

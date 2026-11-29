@@ -14,10 +14,22 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 const COMOS = process.env.COMOS_BIN || "comos";
 
 type Answer = { endpoint?: string; messages?: unknown[]; superseded?: boolean; text?: string };
+type ModelRef = { id?: string; provider?: string } | undefined;
 
-function hook(event: "busy" | "idle", onChild?: (c: ChildProcess) => void): Promise<Answer> {
+function modelId(m: ModelRef): string | undefined {
+  if (!m?.id) return undefined;
+  return m.provider ? `${m.provider}/${m.id}` : m.id;
+}
+
+function hook(
+  event: "busy" | "idle",
+  model?: string,
+  onChild?: (c: ChildProcess) => void,
+): Promise<Answer> {
   return new Promise((resolve) => {
-    const child = spawn(COMOS, ["hook", "--kind", "pi", event, "--json"], {
+    const args = ["hook", "--kind", "pi", event, "--json"];
+    if (model) args.push("--model", model);
+    const child = spawn(COMOS, args, {
       stdio: ["ignore", "pipe", "ignore"],
     });
     onChild?.(child);
@@ -37,6 +49,12 @@ function hook(event: "busy" | "idle", onChild?: (c: ChildProcess) => void): Prom
 export default function (pi: ExtensionAPI) {
   let watch: ChildProcess | undefined;
   let open = false;
+  let currentModel: string | undefined;
+
+  function remember(m: ModelRef) {
+    const id = modelId(m);
+    if (id) currentModel = id;
+  }
 
   function deliver(text: string) {
     pi.sendMessage({ customType: "comos", content: text, display: true }, { triggerTurn: true });
@@ -44,7 +62,7 @@ export default function (pi: ExtensionAPI) {
 
   async function arm() {
     if (!open || watch) return;
-    const answer = await hook("idle", (c) => (watch = c));
+    const answer = await hook("idle", currentModel, (c) => (watch = c));
     watch = undefined;
     if (answer.text) {
       deliver(answer.text);
@@ -53,21 +71,28 @@ export default function (pi: ExtensionAPI) {
     }
   }
 
-  pi.on("session_start", async () => {
+  pi.on("session_start", async (_event, ctx) => {
+    remember(ctx.model);
     open = true;
     arm();
   });
 
-  pi.on("before_agent_start", async (event) => {
+  pi.on("model_select", async (event, ctx) => {
+    remember(event.model ?? ctx.model);
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    remember(ctx.model);
     // A run the watch started already carries its mail.
     if (event.messageType !== "user") return;
-    const answer = await hook("busy");
+    const answer = await hook("busy", currentModel);
     if (answer.text) {
       return { message: { customType: "comos", content: answer.text, display: true } };
     }
   });
 
-  pi.on("agent_settled", async () => {
+  pi.on("agent_settled", async (_event, ctx) => {
+    remember(ctx.model);
     arm();
   });
 
