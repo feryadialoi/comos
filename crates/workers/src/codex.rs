@@ -229,8 +229,10 @@ impl Protocol for Codex {
                         }
                         self.thread = str_at(&msg, "/result/thread/id").map(str::to_owned);
                         self.ready = true;
+                        // Answered by thread/start and thread/resume alike.
                         out.event(Event::Ready {
                             session: self.thread.clone(),
+                            model: str_at(&msg, "/result/model").map(str::to_owned),
                         });
                         for c in std::mem::take(&mut self.backlog) {
                             self.on_command(c, out);
@@ -452,6 +454,21 @@ mod tests {
     }
 
     #[test]
+    fn the_model_comes_from_the_captured_thread_start_response() {
+        let mut p = Codex::new(&spec(AgentKind::Codex));
+        let line = captured(include_str!("../tests/fixtures/codex-model.jsonl")).remove(0);
+        let init = Step::Line(json!({ "id": 1, "result": { "userAgent": "x" } }));
+        let (_, events) = run(&mut p, vec![init, Step::Line(line)]);
+        assert_eq!(
+            events,
+            [Event::Ready {
+                session: Some("01a225b4-3859-7582-8f0b-2c05b966fb38".into()),
+                model: Some("gpt-6-luna".into()),
+            }]
+        );
+    }
+
+    #[test]
     fn usage_from_captured_token_lines_is_summed_per_turn() {
         let mut p = Codex::new(&spec(AgentKind::Codex));
         let lines = captured(include_str!("../tests/fixtures/codex-usage.jsonl"));
@@ -506,7 +523,8 @@ mod tests {
                 .any(|w| w.get("method") == Some(&json!("thread/start")))
         );
         assert!(events.contains(&Event::Ready {
-            session: Some("T-old".into())
+            session: Some("T-old".into()),
+            model: None,
         }));
     }
 }

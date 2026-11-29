@@ -11,6 +11,8 @@ use time::UtcOffset;
 use time::format_description::well_known::Rfc3339;
 
 use super::layout;
+use super::request::{self, Refusal, Seen, Sight};
+use crate::events;
 
 /// How far back the timeline reaches.
 pub const WINDOW_MS: i64 = 30 * 60 * 1000;
@@ -20,6 +22,9 @@ const TURNS: usize = 8;
 
 /// Events kept for the detail card, of a task and of a worker.
 const LOG: usize = 100;
+
+/// Events kept per worker for the focused activity card.
+const ACTIVITY: usize = 50;
 
 /// How long a request that just appeared on the approval card ignores `a`, `d` and `n`, so a key
 /// aimed at what was there before cannot answer it.
@@ -46,7 +51,10 @@ impl Usage {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct WorkerRow {
     pub name: String,
+    pub project: String,
+    pub model: Option<String>,
     pub cwd: String,
+    pub branch: Option<String>,
     pub supervisor: String,
     pub state: String,
     pub current_task: Option<String>,
@@ -68,6 +76,8 @@ pub struct TaskRow {
     pub prompt: String,
     pub state: String,
     pub handed_from: Option<String>,
+    /// The done check's command.
+    pub check: Option<String>,
     pub created_at: String,
 }
 
@@ -78,6 +88,8 @@ pub struct ApprovalRow {
     pub worker: String,
     pub tool: String,
     pub detail: String,
+    /// All of the request; an older daemon does not send it.
+    pub full: Option<String>,
 }
 
 /// One event of the `events` or `watch` answer.
@@ -89,6 +101,8 @@ pub struct FeedEvent {
     pub kind: String,
     #[serde(default)]
     pub data: Value,
+    /// The model the worker ran when this happened.
+    pub model: Option<String>,
     pub at: String,
 }
 
@@ -123,6 +137,8 @@ pub struct History {
     pub task_started: Option<i64>,
     /// Tokens of the latest turns, oldest first.
     pub turns: VecDeque<u64>,
+    /// The latest done check: its task, and its result once it has ended.
+    pub check: Option<(String, Option<Value>)>,
     /// Events that belong to the worker and to no task.
     pub log: VecDeque<FeedEvent>,
 }
@@ -145,6 +161,7 @@ impl History {
                     self.incarnation = started.to_owned();
                     self.turns.clear();
                     self.log.clear();
+                    self.check = None;
                 }
             }
             self.log.push_back(event.clone());
@@ -165,7 +182,11 @@ impl History {
                 self.open.clear();
                 self.enter(at, Phase::Busy);
             }
+            "check" => {
+                self.check = event.task.clone().map(|t| (t, Some(data.clone())));
+            }
             "checking" => {
+                self.check = event.task.clone().map(|t| (t, None));
                 self.open.clear();
                 self.enter(at, Phase::Busy);
             }
@@ -452,6 +473,8 @@ pub struct Update {
     pub tasks: Option<Vec<TaskRow>>,
     /// New events of all workers.
     pub events: Vec<FeedEvent>,
+    /// Tool calls of the focused workers.
+    pub tools: Vec<FeedEvent>,
     /// New events of the watched task: its id, whether they start over, and the events.
     pub watched: Option<(String, bool, Vec<FeedEvent>)>,
 }
@@ -466,6 +489,8 @@ pub struct App {
     pub tasks: Vec<TaskRow>,
     pub tree: Tree,
     pub history: HashMap<String, History>,
+    /// Worker -> its latest feed events and, once focused, tool calls, by `seq`.
+    activity: HashMap<String, VecDeque<FeedEvent>>,
     /// Request id -> why the worktree policy held it.
     pub held: HashMap<String, String>,
     /// The task whose events were read last, and those events.
@@ -474,9 +499,21 @@ pub struct App {
     pub selected: Option<NodeId>,
     pub collapsed: HashSet<NodeId>,
     pub detail_open: bool,
+    /// The supervisor whose workers are all that shows.
+    pub focus: Option<String>,
+    /// A name to focus once the workers are read (`--focus`).
+    pub wanted_focus: Option<String>,
+    /// Focused cards side by side at the screen's width, for the up and down arrows.
+    pub per_row: usize,
     pub mode: Mode,
+    /// What the last frame showed of each request's command or path.
+    pub seen: Seen,
+    /// The request whose whole text fills the screen.
+    pub reading: Option<String>,
     /// What the last action came to, whether it failed, and when.
     notice: Option<(String, bool, i64)>,
+    /// A shorter way to say the notice.
+    notice_short: Option<&'static str>,
     /// When a poll last put another request on the approval card.
     swapped_at: Option<i64>,
 }
@@ -492,14 +529,21 @@ impl App {
             tasks: Vec::new(),
             tree: Tree::default(),
             history: HashMap::new(),
+            activity: HashMap::new(),
             held: HashMap::new(),
             watched: None,
             view: View::Tree,
             selected: None,
             collapsed: HashSet::new(),
             detail_open: true,
+            focus: None,
+            wanted_focus: None,
+            per_row: 1,
             mode: Mode::Normal,
+            seen: Seen::new(),
+            reading: None,
             notice: None,
+            notice_short: None,
             swapped_at: None,
         }
     }
@@ -524,6 +568,12 @@ impl App {
                 .entry(event.worker.clone())
                 .or_default()
                 .apply(event);
+            if events::KINDS.contains(&event.kind.as_str()) {
+                self.keep(event);
+            }
+        }
+        for event in &update.tools {
+            self.keep(event);
         }
         for history in self.history.values_mut() {
             history.prune(now - WINDOW_MS);
@@ -545,7 +595,21 @@ impl App {
                 log.drain(..extra);
             }
         }
+        // An answered request has nothing left to read.
+        let approvals = &self.approvals;
+        self.reading
+            .take_if(|id| !approvals.iter().any(|a| a.request_id == *id));
         self.tree = Tree::build(&self.workers);
+        if self.focus_root().is_none()
+            && let Some(gone) = self.focus.take()
+        {
+            self.notify(format!("{gone} has no workers any more"), true, now);
+        }
+        if let Some(name) = self.wanted_focus.take()
+            && let Err(e) = self.focus_named(&name)
+        {
+            self.notify(e, true, now);
+        }
         self.keep_selection();
         let next = self.card_approval().map(|a| a.request_id.clone());
         if next.is_some() && next != card {
@@ -671,17 +735,153 @@ impl App {
         sum
     }
 
-    /// Workers live, workers waiting on an approval, and tokens of all.
+    /// Put `event` in its worker's activity, in order and once.
+    fn keep(&mut self, event: &FeedEvent) {
+        let log = self.activity.entry(event.worker.clone()).or_default();
+        if let Err(at) = log.binary_search_by_key(&event.seq, |e| e.seq) {
+            log.insert(at, event.clone());
+            if log.len() > ACTIVITY {
+                log.pop_front();
+            }
+        }
+    }
+
+    /// The latest tool call read for `task`.
+    pub fn latest_tool(&self, worker: &str, task: &str) -> Option<&FeedEvent> {
+        self.activity
+            .get(worker)?
+            .iter()
+            .rev()
+            .find(|e| e.kind == "tool" && e.task.as_deref() == Some(task))
+    }
+
+    /// What the focused workers did, oldest first.
+    pub fn focus_activity(&self) -> Vec<&FeedEvent> {
+        let mut events: Vec<&FeedEvent> = self
+            .focus_cards()
+            .into_iter()
+            .flat_map(|(w, _)| {
+                // An earlier worker of the same name is not this one.
+                let since = millis(&w.started_at);
+                self.activity
+                    .get(&w.name)
+                    .into_iter()
+                    .flatten()
+                    .filter(move |e| millis(&e.at) >= since)
+            })
+            .collect();
+        events.sort_by_key(|e| e.seq);
+        events
+    }
+
+    fn focus_root(&self) -> Option<usize> {
+        let supervisor = self.focus.clone()?;
+        self.tree.find(&NodeId::Supervisor(supervisor))
+    }
+
+    /// The focused workers, parents before their children, each with the worker above it.
+    pub fn focus_cards(&self) -> Vec<(&WorkerRow, Option<&str>)> {
+        let Some(root) = self.focus_root() else {
+            return Vec::new();
+        };
+        self.tree
+            .descendants(root)
+            .into_iter()
+            .filter_map(|at| {
+                let node = &self.tree.nodes[at];
+                let parent = match &self.tree.nodes[node.parent?].id {
+                    NodeId::Worker(name) => Some(name.as_str()),
+                    NodeId::Supervisor(_) => None,
+                };
+                Some((self.worker(node.id.name())?, parent))
+            })
+            .collect()
+    }
+
+    /// Which supervisor is focused, counted from 1, and how many there are.
+    pub fn focus_position(&self) -> (usize, usize) {
+        let root = self.focus_root();
+        let at = self.tree.roots.iter().position(|r| Some(*r) == root);
+        (at.map_or(0, |at| at + 1), self.tree.roots.len())
+    }
+
+    /// Focus the supervisor above node `at`, or `at` itself when it is one.
+    fn focus_above(&mut self, at: usize) {
+        let root = std::iter::successors(Some(at), |n| self.tree.nodes[*n].parent).last();
+        if let Some(root) = root {
+            self.focus = Some(self.tree.nodes[root].id.name().to_owned());
+            self.keep_selection();
+        }
+    }
+
+    /// Focus what `--focus` names: a supervisor, a worker's supervisor, or the first
+    /// supervisor with a worker of that project.
+    pub fn focus_named(&mut self, name: &str) -> Result<(), String> {
+        let supervisor = self.tree.find(&NodeId::Supervisor(name.to_owned()));
+        let worker = NodeId::Worker(name.to_owned());
+        let at = if let Some(at) = supervisor {
+            self.selected = None;
+            at
+        } else if let Some(at) = self.tree.find(&worker) {
+            self.selected = Some(worker);
+            at
+        } else {
+            let of_project = |at: &usize| {
+                let worker = self.worker(self.tree.nodes[*at].id.name());
+                worker.is_some_and(|w| w.project == name)
+            };
+            let found = self
+                .tree
+                .roots
+                .iter()
+                .copied()
+                .find(|root| self.tree.descendants(*root).iter().any(of_project));
+            let at =
+                found.ok_or_else(|| format!("no supervisor, worker or project named {name}"))?;
+            self.selected = None;
+            at
+        };
+        self.focus_above(at);
+        Ok(())
+    }
+
+    /// The previous or next supervisor, around the ends.
+    fn switch_focus(&mut self, by: isize) {
+        let (at, all) = self.focus_position();
+        if at == 0 {
+            return;
+        }
+        let next = (at as isize - 1 + by).rem_euclid(all as isize) as usize;
+        let root = self.tree.roots[next];
+        self.focus = Some(self.tree.nodes[root].id.name().to_owned());
+        // Nothing selected before is in here, so a waiting card is picked, else the first.
+        self.selected = None;
+        self.keep_selection();
+    }
+
+    /// Workers live, workers waiting on an approval, and tokens: of all, or of the focused.
     pub fn totals(&self) -> (usize, usize, u64) {
-        let live = self.workers.iter().filter(|w| w.state != "exited").count();
-        let waiting = self.workers.iter().filter(|w| self.waits(&w.name)).count();
-        let tokens = self.workers.iter().map(WorkerRow::tokens).sum();
+        let shown: Vec<&WorkerRow> = match self.focus {
+            Some(_) => self.focus_cards().into_iter().map(|(w, _)| w).collect(),
+            None => self.workers.iter().collect(),
+        };
+        let live = shown.iter().filter(|w| w.state != "exited").count();
+        let waiting = shown.iter().filter(|w| self.waits(&w.name)).count();
+        let tokens = shown.iter().map(|w| w.tokens()).sum();
         (live, waiting, tokens)
     }
 
     /// The request on the approval card, which `a`, `d` and `n` answer: the selected worker's
-    /// oldest, else one from under the selected node, else the oldest of all.
+    /// oldest, else one from under the selected node, else the oldest of all. Focused, only
+    /// the selected card's. While one is read whole, that one.
     pub fn card_approval(&self) -> Option<&ApprovalRow> {
+        if let Some(id) = &self.reading {
+            return self.approvals.iter().find(|a| a.request_id == *id);
+        }
+        if self.focus.is_some() {
+            let worker = self.selected_worker()?;
+            return self.approvals.iter().find(|a| a.worker == worker.name);
+        }
         let near = self
             .selected
             .as_ref()
@@ -700,6 +900,13 @@ impl App {
 
     /// The nodes the current view lists, in order.
     fn listed(&self) -> Vec<NodeId> {
+        if self.focus.is_some() {
+            return self
+                .focus_cards()
+                .into_iter()
+                .map(|(w, _)| NodeId::Worker(w.name.clone()))
+                .collect();
+        }
         let id = |n: usize| self.tree.nodes[n].id.clone();
         match self.view {
             View::Timeline => self
@@ -820,8 +1027,38 @@ impl App {
         }
     }
 
+    /// Left and right go through the focused cards in order, up and down a row of them.
+    fn focus_arrow(&mut self, key: KeyCode) {
+        match key {
+            KeyCode::Left => self.step(-1),
+            KeyCode::Right => self.step(1),
+            KeyCode::Up | KeyCode::Down => {
+                let listed = self.listed();
+                let at = listed.iter().position(|id| Some(id) == self.selected.as_ref());
+                if let Some(at) = at {
+                    let down = key == KeyCode::Down;
+                    let next = layout::grid_step(at, listed.len(), self.per_row, down);
+                    self.selected = listed.get(next).cloned();
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn notify(&mut self, text: String, failed: bool, now: i64) {
         self.notice = Some((text, failed, now));
+        self.notice_short = None;
+    }
+
+    fn refuse(&mut self, why: Refusal, now: i64) {
+        let (long, short) = why.words();
+        self.notify(long.into(), true, now);
+        self.notice_short = Some(short);
+    }
+
+    /// What to say instead of the notice where it does not fit.
+    pub fn notice_short(&self) -> Option<&'static str> {
+        self.notice_short
     }
 
     pub fn notice(&self, now: i64) -> Option<(&str, bool)> {
@@ -831,12 +1068,18 @@ impl App {
             .map(|(text, failed, _)| (text.as_str(), *failed))
     }
 
-    /// The request `a`, `d` or `n` would answer, unless it has only just appeared.
-    fn answerable(&mut self, now: i64) -> Option<(String, String)> {
+    /// The request `a`, `d` or `n` would answer, unless it has only just appeared or the last
+    /// frame did not show enough of it.
+    fn answerable(&mut self, allow: bool, now: i64) -> Option<(String, String)> {
         let Some(card) = self.card_approval() else {
-            self.notify("no approval is open".into(), true, now);
+            let none = match self.focus {
+                Some(_) => "no approval is open on this card",
+                None => "no approval is open",
+            };
+            self.notify(none.into(), true, now);
             return None;
         };
+        let whole = card.full.is_some();
         let card = (card.request_id.clone(), card.worker.clone());
         if self.swapped_at.is_some_and(|at| now - at < SWAP_GUARD_MS) {
             self.notify(
@@ -846,7 +1089,22 @@ impl App {
             );
             return None;
         }
+        let sight = self.seen.get(&card.0).copied().unwrap_or(Sight::Hidden);
+        if let Some(why) = request::refusal(sight, allow, self.reading.is_some(), whole) {
+            self.refuse(why, now);
+            return None;
+        }
         Some(card)
+    }
+
+    /// The request enter would show whole: the one on the card, when the selected worker asks
+    /// it or the screen does not show all of it.
+    fn to_read(&self) -> Option<String> {
+        let card = self.card_approval()?;
+        let selected = self.selected_worker();
+        let asks = selected.is_some_and(|w| w.name == card.worker);
+        let short = self.seen.get(&card.request_id) != Some(&Sight::Whole) || card.full.is_none();
+        (asks || short).then(|| card.request_id.clone())
     }
 
     /// The selected worker and its running task, or a note saying there is none.
@@ -919,9 +1177,21 @@ impl App {
     }
 
     fn command(&mut self, code: KeyCode, now: i64) -> Option<Action> {
+        if self.reading.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::Esc => {
+                    self.reading = None;
+                    self.notice = None;
+                    return None;
+                }
+                KeyCode::Char('q' | 'a' | 'd' | 'n') => {}
+                // The screen shows nothing else for a key to act on.
+                _ => return None,
+            }
+        }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Char(view @ ('g' | 'w' | 't')) => {
+            KeyCode::Char(view @ ('g' | 'w' | 't')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
                     't' => View::Timeline,
@@ -929,9 +1199,29 @@ impl App {
                 };
                 self.keep_selection();
             }
-            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => self.arrow(code),
+            KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
+                if self.focus.is_some() {
+                    self.focus_arrow(code);
+                } else {
+                    self.arrow(code);
+                }
+            }
+            KeyCode::Char('f') if self.focus.is_none() => {
+                if self.view == View::Timeline {
+                    let how = "focus works from the tree and the graph";
+                    self.notify(how.into(), true, now);
+                } else if let Some(at) = self.selected_node() {
+                    self.focus_above(at);
+                }
+            }
+            KeyCode::Char('[') if self.focus.is_some() => self.switch_focus(-1),
+            KeyCode::Char(']') if self.focus.is_some() => self.switch_focus(1),
+            KeyCode::Esc if self.focus.is_some() => {
+                self.focus = None;
+                self.keep_selection();
+            }
             // The graph needs the arrows to move, so it folds with the space bar.
-            KeyCode::Char(' ') if self.view != View::Timeline => {
+            KeyCode::Char(' ') if self.focus.is_none() && self.view != View::Timeline => {
                 if let Some(at) = self.selected_node() {
                     let node = &self.tree.nodes[at];
                     if !self.collapsed.remove(&node.id) && !node.children.is_empty() {
@@ -939,9 +1229,17 @@ impl App {
                     }
                 }
             }
-            KeyCode::Enter => self.detail_open = !self.detail_open,
+            KeyCode::Enter => {
+                if let Some(id) = self.to_read() {
+                    self.reading = Some(id);
+                    // What the last screen refused says nothing about this one.
+                    self.notice = None;
+                } else if self.focus.is_none() {
+                    self.detail_open = !self.detail_open;
+                }
+            }
             KeyCode::Char(answer @ ('a' | 'd')) => {
-                let (request_id, _) = self.answerable(now)?;
+                let (request_id, _) = self.answerable(answer == 'a', now)?;
                 return Some(Action::Approve {
                     request_id,
                     allow: answer == 'a',
@@ -949,7 +1247,7 @@ impl App {
                 });
             }
             KeyCode::Char('n') => {
-                let (request_id, worker) = self.answerable(now)?;
+                let (request_id, worker) = self.answerable(false, now)?;
                 self.mode = Mode::Note {
                     request_id,
                     worker,
@@ -1006,7 +1304,10 @@ pub mod tests {
     pub fn worker(name: &str, supervisor: &str, started: i64) -> WorkerRow {
         WorkerRow {
             name: name.into(),
+            project: "p".into(),
+            model: None,
             cwd: "/w".into(),
+            branch: None,
             supervisor: supervisor.into(),
             state: "idle".into(),
             current_task: None,
@@ -1035,7 +1336,17 @@ pub mod tests {
             worker: worker.into(),
             tool: "Bash".into(),
             detail: json!({ "command": command }).to_string(),
+            full: Some(json!({ "command": command }).to_string()),
         }
+    }
+
+    /// As after a frame that showed every open request whole.
+    pub fn see_all(app: &mut App) {
+        app.seen = app
+            .approvals
+            .iter()
+            .map(|a| (a.request_id.clone(), Sight::Whole))
+            .collect();
     }
 
     pub fn event(
@@ -1052,6 +1363,7 @@ pub mod tests {
             worker: worker.into(),
             kind: kind.into(),
             data,
+            model: None,
             at: at(secs),
         }
     }
@@ -1065,6 +1377,7 @@ pub mod tests {
         };
         // Long ago, so the approval card is settled.
         app.apply(update, 0);
+        see_all(&mut app);
         app
     }
 
@@ -1259,6 +1572,7 @@ pub mod tests {
             prompt: "p".into(),
             state: state.into(),
             handed_from: from.map(str::to_owned),
+            check: None,
             created_at: at(at_s),
         };
         let mut app = app(
@@ -1417,6 +1731,90 @@ pub mod tests {
     }
 
     #[test]
+    fn a_d_and_n_need_the_request_on_the_screen() {
+        let mut app = app(family(), vec![approval("r1", "codex.p.w1", "git push")]);
+        let why = |app: &App| app.notice(10_000).expect("notice").0.to_owned();
+        // Not drawn at all: nothing answers it.
+        app.seen.clear();
+        for key in ['a', 'd', 'n'] {
+            assert_eq!(press(&mut app, KeyCode::Char(key), 10_000), None, "{key}");
+            assert!(why(&app).contains("not on screen"), "{}", why(&app));
+            assert_eq!(app.mode, Mode::Normal);
+        }
+        // Cut: it may be denied, not allowed.
+        app.seen.insert("r1".into(), Sight::Cut);
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        assert_eq!(
+            why(&app),
+            "allow needs the whole command on screen: widen the terminal or press enter for detail"
+        );
+        assert_eq!(
+            app.notice_short(),
+            Some("allow needs the whole command: press enter")
+        );
+        assert!(press(&mut app, KeyCode::Char('d'), 10_000).is_some());
+        press(&mut app, KeyCode::Char('n'), 10_000);
+        assert!(matches!(app.mode, Mode::Note { .. }));
+        press(&mut app, KeyCode::Esc, 10_000);
+        // A frame of another request says nothing about this one.
+        app.seen = Seen::from([("r0".to_owned(), Sight::Whole)]);
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        see_all(&mut app);
+        assert!(press(&mut app, KeyCode::Char('a'), 10_000).is_some());
+        // A daemon that sends only the shortened copy allows nothing here.
+        app.approvals[0].full = None;
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        assert!(why(&app).contains("only part"), "{}", why(&app));
+        app.notify("done".into(), false, 10_000);
+        assert_eq!(app.notice_short(), None);
+    }
+
+    #[test]
+    fn enter_reads_a_request_whole_until_it_is_closed_or_answered() {
+        let mut app = app(family(), vec![approval("r1", "agy.p.w1", "git push")]);
+        // Shown whole and asked by another worker: enter still opens the events.
+        app.selected = Some(NodeId::Worker("claude.p.w1".into()));
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!((app.reading.as_deref(), app.detail_open), (None, false));
+        press(&mut app, KeyCode::Enter, 0);
+        // Not shown whole: enter shows it.
+        app.seen.insert("r1".into(), Sight::Cut);
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.reading.as_deref(), Some("r1"));
+        // Nothing else moves while it is read, and esc closes it before anything else.
+        for key in [KeyCode::Down, KeyCode::Char('f'), KeyCode::Char('c'), KeyCode::Char('t')] {
+            assert_eq!(press(&mut app, key, 0), None);
+        }
+        assert_eq!((app.focus.as_deref(), app.view), (None, View::Tree));
+        press(&mut app, KeyCode::Esc, 0);
+        assert_eq!((app.reading.as_deref(), app.detail_open), (None, true));
+
+        // The asking worker's enter shows its request, in focus too.
+        app.selected = Some(NodeId::Worker("agy.p.w1".into()));
+        see_all(&mut app);
+        press(&mut app, KeyCode::Char('f'), 0);
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.reading.as_deref(), Some("r1"));
+        press(&mut app, KeyCode::Esc, 0);
+        assert!(app.focus.is_some(), "the first esc closes the request");
+        press(&mut app, KeyCode::Enter, 0);
+        // Another request arriving does not take its place.
+        let two = vec![
+            approval("r0", "codex.p.w1", "ls"),
+            approval("r1", "agy.p.w1", "git push"),
+        ];
+        let update = |approvals| Update {
+            workers: family(),
+            approvals,
+            ..Update::default()
+        };
+        app.apply(update(two), 20_000);
+        assert_eq!(app.card_approval().map(|a| a.request_id.as_str()), Some("r1"));
+        app.apply(update(vec![]), 21_000);
+        assert_eq!(app.reading, None);
+    }
+
+    #[test]
     fn a_request_that_just_appeared_is_not_answered_by_the_key_in_flight() {
         let mut app = app(family(), vec![approval("r1", "codex.p.w1", "ls")]);
         app.apply(
@@ -1427,6 +1825,7 @@ pub mod tests {
             },
             50_000,
         );
+        see_all(&mut app);
         assert_eq!(press(&mut app, KeyCode::Char('a'), 50_100), None);
         assert!(
             app.notice(50_100)
@@ -1435,6 +1834,218 @@ pub mod tests {
                 .contains("just changed")
         );
         assert!(press(&mut app, KeyCode::Char('a'), 51_000).is_some());
+    }
+
+    fn cards(app: &App) -> Vec<(&str, Option<&str>)> {
+        app.focus_cards()
+            .into_iter()
+            .map(|(w, parent)| (w.name.as_str(), parent))
+            .collect()
+    }
+
+    #[test]
+    fn f_focuses_the_supervisor_above_the_selection_and_esc_leaves() {
+        let mut app = app(family(), vec![]);
+        // From a nested worker, in the graph: the whole of human's subtree.
+        press(&mut app, KeyCode::Char('g'), 0);
+        app.selected = Some(NodeId::Worker("agy.p.w1".into()));
+        press(&mut app, KeyCode::Char('f'), 0);
+        assert_eq!(app.focus.as_deref(), Some("human"));
+        assert_eq!(selected(&app), "agy.p.w1");
+        assert_eq!(app.focus_position(), (1, 2));
+        assert_eq!(
+            cards(&app),
+            [
+                ("claude.p.w1", None),
+                ("codex.p.w1", Some("claude.p.w1")),
+                ("pi.p.w1", Some("claude.p.w1")),
+                ("agy.p.w1", Some("pi.p.w1")),
+            ]
+        );
+        assert_eq!(app.totals(), (4, 0, 1230));
+        // The views and folding wait until focus is left.
+        for key in [KeyCode::Char('t'), KeyCode::Char(' '), KeyCode::Enter] {
+            press(&mut app, key, 0);
+        }
+        assert_eq!((app.view, app.detail_open), (View::Graph, true));
+        assert!(app.collapsed.is_empty());
+        press(&mut app, KeyCode::Esc, 0);
+        assert_eq!((app.focus.as_deref(), app.view), (None, View::Graph));
+        assert_eq!(selected(&app), "agy.p.w1");
+        assert_eq!(app.totals(), (5, 0, 1230));
+
+        // From the supervisor itself: its first card is selected.
+        app.selected = Some(NodeId::Supervisor("claude.p.1".into()));
+        press(&mut app, KeyCode::Char('f'), 0);
+        assert_eq!(app.focus.as_deref(), Some("claude.p.1"));
+        assert_eq!(cards(&app), [("opencode.p.w1", None)]);
+        assert_eq!(selected(&app), "opencode.p.w1");
+
+        // A folded branch shows whole when focused. The timeline does not focus.
+        press(&mut app, KeyCode::Esc, 0);
+        app.collapsed.insert(NodeId::Worker("claude.p.w1".into()));
+        app.selected = Some(NodeId::Worker("claude.p.w1".into()));
+        press(&mut app, KeyCode::Char('f'), 0);
+        assert_eq!(cards(&app).len(), 4);
+        press(&mut app, KeyCode::Esc, 0);
+        press(&mut app, KeyCode::Char('t'), 0);
+        press(&mut app, KeyCode::Char('f'), 0);
+        assert_eq!(app.focus, None);
+        assert!(app.notice(0).expect("notice").0.contains("tree and the graph"));
+    }
+
+    #[test]
+    fn brackets_switch_supervisors_and_pick_a_waiting_card() {
+        let mut rows = family();
+        rows.push(worker("pi.q.w1", "claude.p.1", 5));
+        let mut app = app(rows, vec![approval("r1", "pi.q.w1", "git push")]);
+        app.selected = Some(NodeId::Worker("claude.p.w1".into()));
+        press(&mut app, KeyCode::Char('['), 0);
+        assert_eq!(app.focus, None, "only while focused");
+        press(&mut app, KeyCode::Char('f'), 0);
+        assert_eq!(app.card_approval().map(|a| a.worker.as_str()), None);
+        press(&mut app, KeyCode::Char(']'), 0);
+        assert_eq!(app.focus.as_deref(), Some("claude.p.1"));
+        assert_eq!((app.focus_position(), selected(&app)), ((2, 2), "pi.q.w1"));
+        assert_eq!(app.totals(), (2, 1, 0));
+        press(&mut app, KeyCode::Char(']'), 0);
+        assert_eq!(app.focus.as_deref(), Some("human"), "around the end");
+        assert_eq!(selected(&app), "claude.p.w1");
+        press(&mut app, KeyCode::Char('['), 0);
+        assert_eq!(app.focus.as_deref(), Some("claude.p.1"));
+    }
+
+    #[test]
+    fn focused_arrows_move_between_cards_and_keys_act_on_the_selected_one() {
+        let mut rows = family();
+        rows[1] = running(rows[1].clone(), "task-codex", "busy");
+        let mut app = app(rows, vec![approval("r1", "agy.p.w1", "git push")]);
+        app.selected = Some(NodeId::Worker("claude.p.w1".into()));
+        press(&mut app, KeyCode::Char('f'), 0);
+        app.per_row = 2;
+        // claude codex / pi agy
+        for (key, on) in [
+            (KeyCode::Right, "codex.p.w1"),
+            (KeyCode::Down, "agy.p.w1"),
+            (KeyCode::Down, "agy.p.w1"),
+            (KeyCode::Left, "pi.p.w1"),
+            (KeyCode::Up, "claude.p.w1"),
+            (KeyCode::Up, "claude.p.w1"),
+            (KeyCode::Left, "claude.p.w1"),
+        ] {
+            press(&mut app, key, 0);
+            assert_eq!(selected(&app), on, "{key:?}");
+        }
+        // A request under the selected worker is not this card's.
+        assert_eq!(press(&mut app, KeyCode::Char('a'), 10_000), None);
+        assert!(app.notice(10_000).expect("notice").0.contains("on this card"));
+        assert_eq!(press(&mut app, KeyCode::Char('c'), 10_000), None);
+        assert_eq!(app.mode, Mode::Normal);
+
+        press(&mut app, KeyCode::Right, 0);
+        press(&mut app, KeyCode::Char('c'), 0);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('y'), 0),
+            Some(Action::Cancel {
+                task: "task-codex".into()
+            })
+        );
+        press(&mut app, KeyCode::Char('h'), 0);
+        type_in(&mut app, "pi");
+        assert_eq!(
+            press(&mut app, KeyCode::Enter, 10_000),
+            Some(Action::Handover {
+                task: "task-codex".into(),
+                to: "pi".into()
+            })
+        );
+        press(&mut app, KeyCode::Down, 0);
+        assert_eq!(
+            press(&mut app, KeyCode::Char('d'), 10_000),
+            Some(Action::Approve {
+                request_id: "r1".into(),
+                allow: false,
+                note: None
+            })
+        );
+        // Esc closes a prompt before it leaves focus.
+        press(&mut app, KeyCode::Char('n'), 10_000);
+        press(&mut app, KeyCode::Esc, 10_000);
+        assert!(app.focus.is_some());
+    }
+
+    #[test]
+    fn focus_takes_a_supervisor_a_worker_or_a_project_and_ends_with_its_workers() {
+        let mut rows = family();
+        rows[4].project = "other".into();
+        let mut app = app(rows.clone(), vec![]);
+        for (name, supervisor, on) in [
+            ("claude.p.1", "claude.p.1", "opencode.p.w1"),
+            ("agy.p.w1", "human", "agy.p.w1"),
+            ("other", "claude.p.1", "opencode.p.w1"),
+            ("p", "human", "claude.p.w1"),
+            ("human", "human", "claude.p.w1"),
+        ] {
+            app.focus_named(name).expect(name);
+            assert_eq!(app.focus.as_deref(), Some(supervisor), "{name}");
+            assert_eq!(selected(&app), on, "{name}");
+        }
+        assert_eq!(
+            app.focus_named("nobody"),
+            Err("no supervisor, worker or project named nobody".into())
+        );
+        assert_eq!(app.focus.as_deref(), Some("human"));
+        assert_eq!(selected(&app), "claude.p.w1", "a failed lookup changes nothing");
+
+        // `--focus` waits for the first read.
+        let mut later = App::new("box".into(), UtcOffset::UTC);
+        later.wanted_focus = Some("other".into());
+        let update = |workers| Update {
+            workers,
+            ..Update::default()
+        };
+        later.apply(update(rows.clone()), 0);
+        assert_eq!(later.focus.as_deref(), Some("claude.p.1"));
+        rows.pop();
+        later.apply(update(rows), 0);
+        assert_eq!(later.focus, None);
+        assert!(later.notice(0).expect("notice").0.contains("no workers any more"));
+    }
+
+    #[test]
+    fn activity_is_of_the_focused_workers_in_order_and_once() {
+        let mut app = app(family(), vec![]);
+        let tool = |seq, worker: &str, task: &str, command: &str| {
+            event(seq, 100, worker, task, "tool", json!({ "name": command }))
+        };
+        let update = Update {
+            workers: family(),
+            events: vec![
+                event(1, -5, "pi.p.w1", "", "exited", json!({})),
+                event(3, 100, "pi.p.w1", "t1", "approval_needed", json!({})),
+                event(4, 100, "pi.p.w1", "t1", "started", json!({})),
+                event(6, 100, "opencode.p.w1", "t9", "turn_ended", json!({})),
+            ],
+            tools: vec![tool(5, "pi.p.w1", "t1", "b"), tool(2, "pi.p.w1", "t1", "a")],
+            ..Update::default()
+        };
+        app.apply(update, 0);
+        let again = Update {
+            workers: family(),
+            tools: vec![tool(5, "pi.p.w1", "t1", "b")],
+            ..Update::default()
+        };
+        app.apply(again, 0);
+        app.focus_named("human").expect("focus");
+        let seqs: Vec<i64> = app.focus_activity().iter().map(|e| e.seq).collect();
+        // Not the earlier worker of the same name (1), not `started`, not another subtree (6).
+        assert_eq!(seqs, [2, 3, 5]);
+        assert_eq!(app.latest_tool("pi.p.w1", "t1").map(|e| e.seq), Some(5));
+        assert_eq!(app.latest_tool("pi.p.w1", "t2").map(|e| e.seq), None);
+        for seq in 10..100 {
+            app.keep(&tool(seq, "pi.p.w1", "t1", "c"));
+        }
+        assert_eq!(app.focus_activity().len(), ACTIVITY);
     }
 
     #[test]

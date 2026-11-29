@@ -1,5 +1,6 @@
 //! Reading the daemon, and doing what the keys ask. Runs beside the screen, never inside it.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use comos_daemon::Client;
@@ -51,6 +52,8 @@ pub struct Poller {
     tasks_read: bool,
     /// The task to watch, and the cursor in its events.
     watch: Option<(String, i64)>,
+    /// The focused workers, each with the cursor in its tool calls; `None` before the first read.
+    tools: HashMap<String, Option<i64>>,
 }
 
 impl Poller {
@@ -59,6 +62,41 @@ impl Poller {
         if self.watch.as_ref().map(|(t, _)| t) != task.as_ref() {
             self.watch = task.map(|t| (t, 0));
         }
+    }
+
+    /// Read the tool calls of these workers, and of no others.
+    pub fn focus(&mut self, workers: Vec<String>) {
+        self.tools = workers
+            .into_iter()
+            .map(|w| {
+                let cursor = self.tools.get(&w).copied().flatten();
+                (w, cursor)
+            })
+            .collect();
+    }
+
+    /// The focused workers' new tool calls. At first only the latest, as a long history of
+    /// them is of no use. A worker that cannot be read is tried again next time.
+    async fn read_tools(&mut self, client: &Client) -> Vec<FeedEvent> {
+        let mut calls = Vec::new();
+        for (worker, cursor) in &mut self.tools {
+            loop {
+                let params = json!({ "since": *cursor, "worker": worker, "kinds": ["tool"], "timeout_s": 0 });
+                let Ok(mut answer) = call(client, "events", params).await else {
+                    break;
+                };
+                let Ok(page) = parse::<Vec<FeedEvent>>(answer["events"].take()) else {
+                    break;
+                };
+                let more = cursor.is_some() && page.len() == PAGE;
+                *cursor = answer["cursor"].as_i64().or(*cursor);
+                calls.extend(page);
+                if !more {
+                    break;
+                }
+            }
+        }
+        calls
     }
 
     /// The watched task's new events: its id, whether they start over, and the events.
@@ -113,6 +151,7 @@ impl Poller {
         // The rest of the screen does not depend on the one watched task, so a task that cannot
         // be watched only leaves its card without events.
         let watched = self.read_watch(client).await.ok().flatten();
+        let tools = self.read_tools(client).await;
         self.cursor = cursor;
         self.tasks_read = true;
         Ok(Update {
@@ -120,6 +159,7 @@ impl Poller {
             approvals,
             tasks,
             events,
+            tools,
             watched,
         })
     }

@@ -5,6 +5,7 @@
 //! one, copies what it needs, and releases it.
 
 use std::collections::VecDeque;
+use std::ops::{Deref, DerefMut};
 
 use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
@@ -36,12 +37,63 @@ pub(super) struct WorkerSlot {
     wrapping: Option<Uuid>,
 }
 
+/// The worker slots by name, which this derefs to, and the names reserved beside them. One
+/// lock holds both, so a name is checked and reserved in one step.
+#[derive(Default)]
+pub(super) struct Workers {
+    slots: HashMap<String, WorkerSlot>,
+    /// Names no new worker may have, whatever the slots say: a spawn's, from when it is chosen
+    /// until its worker has a slot, and an exiting worker's, until its end is recorded (its
+    /// stored row and its supervisor are found by name).
+    reserved: HashSet<String>,
+}
+
+impl Workers {
+    /// Reserve `name`, if no worker has it or is about to.
+    fn reserve(&mut self, name: &str) -> bool {
+        let held = self
+            .slots
+            .get(name)
+            .is_some_and(|w| w.info.state != "exited");
+        !held && self.reserved.insert(name.to_owned())
+    }
+
+    fn release(&mut self, name: &str) {
+        self.reserved.remove(name);
+    }
+}
+
+impl Deref for Workers {
+    type Target = HashMap<String, WorkerSlot>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.slots
+    }
+}
+
+impl DerefMut for Workers {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.slots
+    }
+}
+
+/// What an exiting worker leaves to record, read as it was marked exited.
+struct Exiting {
+    /// Its model, as [`Daemon::event_of`] takes it.
+    model: Option<String>,
+    /// Its unfinished tasks.
+    orphans: Vec<Uuid>,
+}
+
 struct Approval {
     /// The driver's own request id.
     request: String,
     task: Uuid,
     tool: String,
+    /// Shortened by the driver.
     detail: String,
+    /// All of the request, for whoever must read it before allowing it.
+    full: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -50,6 +102,7 @@ pub(super) struct WorkerInfo {
     kind: AgentKind,
     project: String,
     cwd: String,
+    /// What the CLI says it runs; until it says, the model asked for.
     model: Option<String>,
     effort: Option<String>,
     worktree: Option<String>,
@@ -64,6 +117,13 @@ pub(super) struct WorkerInfo {
     usage: Option<Usage>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
+}
+
+impl WorkerInfo {
+    /// The model as an event keeps it, empty for none.
+    fn stamp(&self) -> String {
+        self.model.clone().unwrap_or_default()
+    }
 }
 
 /// What a worker is steered with before a cancel with wrap-up (DESIGN.md section 9.7).
@@ -333,6 +393,33 @@ fn worktree_place(root: &str, worker: &str) -> (std::path::PathBuf, String) {
     (path, format!("comos/{worker}"))
 }
 
+/// Take away the worktree and branch a spawn made for a worker that never started. Neither is
+/// forced: git keeps whatever holds work.
+fn remove_worktree(root: &str, worker: &str) {
+    let (path, branch) = worktree_place(root, worker);
+    let remove = [
+        std::ffi::OsStr::new("worktree"),
+        "remove".as_ref(),
+        path.as_os_str(),
+    ];
+    let delete = ["branch".as_ref(), "-d".as_ref(), branch.as_ref()];
+    for args in [remove, delete] {
+        let output = std::process::Command::new("git")
+            .args(["-C", root])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output();
+        let failed = match output {
+            Ok(o) if o.status.success() => continue,
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_owned(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("comosd: could not clean up after the failed spawn of {worker}: {failed}");
+    }
+}
+
 /// Whether a worker named `worker` could get a fresh worktree: neither its directory nor its
 /// branch is left over from an earlier worker of that name.
 fn worktree_free(root: &str, worker: &str) -> bool {
@@ -388,7 +475,7 @@ fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcErro
 }
 
 impl Daemon {
-    fn workers(&self) -> MutexGuard<'_, HashMap<String, WorkerSlot>> {
+    fn workers(&self) -> MutexGuard<'_, Workers> {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -398,10 +485,26 @@ impl Daemon {
     }
 
     fn event(self: &Arc<Self>, task: Option<Uuid>, worker: &str, kind: &str, data: Value) {
-        if let Err(e) = self
+        // The model of this moment: the name may later be another worker's.
+        let model = self.workers().get(worker).map(|w| w.info.stamp());
+        self.event_of(task, worker, model.as_deref(), kind, data);
+    }
+
+    /// [`Daemon::event`] of a worker that ran `model`: empty for none, `None` when no worker
+    /// of that name is known.
+    fn event_of(
+        self: &Arc<Self>,
+        task: Option<Uuid>,
+        worker: &str,
+        model: Option<&str>,
+        kind: &str,
+        data: Value,
+    ) {
+        let now = OffsetDateTime::now_utc();
+        let added = self
             .store()
-            .add_event(task, worker, kind, &data, OffsetDateTime::now_utc())
-        {
+            .add_event(task, worker, kind, &data, model, now);
+        if let Err(e) = added {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
         self.report(task, worker, kind, &data);
@@ -563,42 +666,76 @@ impl Daemon {
         let project = project_of(&cwd);
         let model = self.cfg.model_for(kind, &choice);
         let root = if worktree { Some(repo_root(&cwd)?) } else { None };
-        // The first name no live worker holds and, for a worktree, whose directory and branch
-        // are not left over from an earlier worker (git runs outside the workers lock).
+        // The first name that can be reserved and, for a worktree, whose directory and branch
+        // are not left over from an earlier worker.
         let name = (1u32..)
             .map(|n| format!("{kind}.{project}.w{n}"))
-            .find(|n| {
-                let free = self
-                    .workers()
-                    .get(n)
-                    .is_none_or(|w| w.info.state == "exited");
-                free && root.as_deref().is_none_or(|r| worktree_free(r, n))
-            })
+            .find(|n| self.reserve_name(n, root.as_deref()))
             .unwrap_or_default();
-        let (worker_cwd, worktree, branch) = if let Some(root) = &root {
-            let (path, branch) = create_worktree(root, &name)?;
-            (path.clone(), Some(path), Some(branch))
-        } else {
-            (cwd, None, None)
-        };
         let row = comos_store::Worker {
-            name,
+            name: name.clone(),
             kind,
             project,
-            cwd: worker_cwd,
+            cwd,
             model: model.model.clone(),
             effort: model.effort.clone(),
             supervisor,
             session: None,
-            worktree,
-            branch,
+            worktree: None,
+            branch: None,
             exited: false,
             started_at: OffsetDateTime::now_utc(),
         };
-        self.store().insert_worker(&row).map_err(store_err)?;
-        self.launch_worker(&row, None, choice).inspect_err(|_| {
-            let _ = self.store().delete_worker(&row.name);
-        })
+        // A spawn that fails gives the name back. One that works has handed it to its slot.
+        self.start_reserved(row, root.as_deref(), choice)
+            .inspect_err(|_| self.workers().release(&name))
+    }
+
+    /// Reserve `name` for a spawn, which with `root` needs a fresh worktree there.
+    fn reserve_name(&self, name: &str, root: Option<&str>) -> bool {
+        if !self.workers().reserve(name) {
+            return false;
+        }
+        // git runs outside the workers lock; the reservation keeps the name meanwhile.
+        let usable = root.is_none_or(|r| worktree_free(r, name));
+        if !usable {
+            self.workers().release(name);
+        }
+        usable
+    }
+
+    /// Everything of a spawn that can fail, for a `row` whose name is reserved: make its
+    /// worktree in `root` if there is one, persist it, launch it.
+    fn start_reserved(
+        self: &Arc<Self>,
+        mut row: comos_store::Worker,
+        root: Option<&str>,
+        choice: ModelChoice,
+    ) -> Result<WorkerInfo, RpcError> {
+        if let Some(root) = root {
+            // git can fail after making both, as when the repository's checkout hook does.
+            // Neither was there when the name was reserved, so what is there now is ours.
+            let (path, branch) = create_worktree(root, &row.name).inspect_err(|_| {
+                if !worktree_free(root, &row.name) {
+                    remove_worktree(root, &row.name);
+                }
+            })?;
+            row.cwd.clone_from(&path);
+            row.worktree = Some(path);
+            row.branch = Some(branch);
+        }
+        // A statement of its own, so the store is unlocked before the launch.
+        let inserted = self.store().insert_worker(&row).map_err(store_err);
+        let started = inserted.and_then(|()| {
+            self.launch_worker(&row, None, choice).inspect_err(|_| {
+                let _ = self.store().delete_worker(&row.name);
+            })
+        });
+        // A leftover worktree would keep the name from the next worktree spawn.
+        if let (Err(_), Some(root)) = (&started, root) {
+            remove_worktree(root, &row.name);
+        }
+        started
     }
 
     pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
@@ -606,7 +743,7 @@ impl Daemon {
             if row.exited {
                 continue;
             }
-            // The tier is not stored; the exact model the worker ran with is.
+            // The tier is not stored; the model the worker ran, or was asked to, is.
             let choice = ModelChoice {
                 tier: None,
                 model: row.model.clone(),
@@ -698,7 +835,11 @@ impl Daemon {
             usage: None,
             started_at: row.started_at,
         };
-        self.workers().insert(
+        let mut workers = self.workers();
+        // From here the slot holds the name. Released in the same locked step, and before
+        // anything the process says is handled, so this cannot undo its exit's reservation.
+        workers.release(&row.name);
+        workers.insert(
             row.name.clone(),
             WorkerSlot {
                 info: info.clone(),
@@ -714,6 +855,7 @@ impl Daemon {
                 wrapping: None,
             },
         );
+        drop(workers);
         self.note_activity();
         eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
         self.event(None, &row.name, "spawned", to_value(&info)?);
@@ -732,18 +874,31 @@ impl Daemon {
     fn on_worker_event(self: Arc<Self>, name: &str, ev: Event) {
         let current = self.workers().get(name).and_then(|w| w.info.current_task);
         match ev {
-            Event::Ready { session } => {
+            Event::Ready { session, model } => {
                 if let Some(w) = self.workers().get_mut(name) {
                     w.ready = true;
                     if session.is_some() {
                         w.info.session = session.clone();
+                    }
+                    if model.is_some() {
+                        w.info.model = model.clone();
                     }
                     if w.info.state == "starting" {
                         w.info.state = "idle";
                     }
                 }
                 let _ = self.store().worker_session(name, session.as_deref());
-                self.event(None, name, "ready", json!({ "session": session }));
+                if let Some(model) = &model
+                    && let Err(e) = self.store().worker_model(name, model)
+                {
+                    eprintln!("comosd: could not store the model of {name}: {e}");
+                }
+                self.event(
+                    None,
+                    name,
+                    "ready",
+                    json!({ "session": session, "model": model }),
+                );
                 self.start_next(name);
             }
             Event::Tool { name: tool, detail } => {
@@ -812,6 +967,7 @@ impl Daemon {
                             task,
                             tool: tool.clone(),
                             detail: detail.clone(),
+                            full,
                         },
                     );
                     w.info.state = "awaiting_approval";
@@ -881,60 +1037,92 @@ impl Daemon {
             }
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
             Event::Exited { code, stderr } => {
-                let orphans: Vec<Uuid> = match self.workers().get_mut(name) {
-                    Some(w) => {
-                        w.info.state = "exited";
-                        w.ready = false;
-                        w.approvals.clear();
-                        w.walls.clear();
-                        // Stops a running check; its task fails below with the others.
-                        w.check = None;
-                        w.wrapping = None;
-                        w.info.queued = 0;
-                        w.info
-                            .current_task
-                            .take()
-                            .into_iter()
-                            .chain(w.queue.drain(..))
-                            .collect()
-                    }
-                    None => Vec::new(),
-                };
-                let tail: String = stderr
-                    .trim()
-                    .chars()
-                    .rev()
-                    .take(500)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                let why = format!("worker {name} exited (code {code:?}): {tail}");
-                for t in orphans {
-                    let _ = self.store().set_task_state(
-                        t,
-                        "failed",
-                        Some(&why),
-                        OffsetDateTime::now_utc(),
-                    );
-                    self.event(
-                        Some(t),
-                        name,
-                        "turn_ended",
-                        json!({ "outcome": "failed", "text": why }),
-                    );
-                }
-                eprintln!("comosd: {why}");
-                let _ = self.store().set_worker_exited(name, true);
-                self.event(
-                    None,
-                    name,
-                    "exited",
-                    json!({ "code": code, "stderr": tail }),
-                );
-                self.activity_ended();
+                let exiting = self.mark_exited(name);
+                self.record_exit(name, exiting, code, &stderr);
             }
         }
+    }
+
+    /// Mark the worker exited, and take what is left to record about it.
+    fn mark_exited(&self, name: &str) -> Exiting {
+        let mut workers = self.workers();
+        let Workers { slots, reserved } = &mut *workers;
+        let Some(w) = slots.get_mut(name) else {
+            return Exiting {
+                model: None,
+                orphans: Vec::new(),
+            };
+        };
+        reserved.insert(name.to_owned());
+        w.info.state = "exited";
+        w.ready = false;
+        w.approvals.clear();
+        w.walls.clear();
+        // Stops a running check; its task fails with the others.
+        w.check = None;
+        w.wrapping = None;
+        w.info.queued = 0;
+        Exiting {
+            model: Some(w.info.stamp()),
+            orphans: w
+                .info
+                .current_task
+                .take()
+                .into_iter()
+                .chain(w.queue.drain(..))
+                .collect(),
+        }
+    }
+
+    /// Fail the tasks an exited worker leaves and record its end, all under its own model, and
+    /// then free its name.
+    fn record_exit(
+        self: &Arc<Self>,
+        name: &str,
+        exiting: Exiting,
+        code: Option<i32>,
+        stderr: &str,
+    ) {
+        let model = exiting.model.as_deref();
+        let tail: String = stderr
+            .trim()
+            .chars()
+            .rev()
+            .take(500)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let why = format!("worker {name} exited (code {code:?}): {tail}");
+        for t in exiting.orphans {
+            let _ = self.store().set_task_state(
+                t,
+                "failed",
+                Some(&why),
+                OffsetDateTime::now_utc(),
+            );
+            self.event_of(
+                Some(t),
+                name,
+                model,
+                "turn_ended",
+                json!({ "outcome": "failed", "text": why }),
+            );
+        }
+        eprintln!("comosd: {why}");
+        let _ = self.store().set_worker_exited(name, true);
+        self.event_of(
+            None,
+            name,
+            model,
+            "exited",
+            json!({ "code": code, "stderr": tail }),
+        );
+        // Only what `mark_exited` reserved, which with no worker of the name was nothing.
+        if model.is_some() {
+            self.workers().release(name);
+        }
+        self.activity_ended();
     }
 
     /// Put `env` in the inbox of `supervisor`: stored here, or for `<endpoint>@<host>` sent
@@ -1175,7 +1363,7 @@ impl Daemon {
 
     /// Open approval requests across all workers, oldest first.
     pub(super) fn approvals(&self) -> RpcResult {
-        let mut open: Vec<(String, String, Uuid, String, String)> = self
+        let mut open: Vec<(String, String, Uuid, String, String, String)> = self
             .workers()
             .iter()
             .flat_map(|(name, w)| {
@@ -1186,17 +1374,18 @@ impl Daemon {
                         a.task,
                         a.tool.clone(),
                         a.detail.clone(),
+                        a.full.clone(),
                     )
                 })
             })
             .collect();
         open.sort(); // request ids are UUIDv7, so this is by age
         let mut out = Vec::with_capacity(open.len());
-        for (request_id, worker, task, tool, detail) in open {
+        for (request_id, worker, task, tool, detail, full) in open {
             let approvals = self.task_row(task)?.approvals;
             out.push(json!({
                 "request_id": request_id, "worker": worker, "task": task,
-                "tool": tool, "detail": detail, "approvals": approvals,
+                "tool": tool, "detail": detail, "full": full, "approvals": approvals,
             }));
         }
         Ok(Value::Array(out))
@@ -1227,6 +1416,7 @@ impl Daemon {
                 if p.since != 0 {
                     events.iter_mut().for_each(shorten_prompt);
                 }
+                self.resolve_models(&mut events)?;
                 let mut task = to_value(task)?;
                 if let Some(fields) = task.as_object_mut() {
                     fields.remove("prompt");
@@ -1249,12 +1439,13 @@ impl Daemon {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let events = self
+            let mut events = self
                 .store()
                 .all_events(p.since, p.worker.as_deref(), &p.kinds, limit)
                 .map_err(store_err)?;
             if !events.is_empty() || Instant::now() >= deadline {
                 let cursor = events.last().map(|e| e.seq).or(p.since).unwrap_or(0);
+                self.resolve_models(&mut events)?;
                 return Ok(json!({ "events": events, "cursor": cursor }));
             }
             tokio::select! {
@@ -1262,6 +1453,29 @@ impl Daemon {
                 _ = tokio::time::sleep_until(deadline) => {}
             }
         }
+    }
+
+    /// Make each event's `model` what a reader shows: the one stored with it, null for none.
+    /// A row older than the column gets the model of the live worker of its name, else of the
+    /// stored row.
+    fn resolve_models(&self, events: &mut [comos_store::TaskEvent]) -> Result<(), RpcError> {
+        if events.iter().any(|e| e.model.is_none()) {
+            let mut models: HashMap<String, Option<String>> = self
+                .workers()
+                .iter()
+                .map(|(name, w)| (name.clone(), w.info.model.clone()))
+                .collect();
+            for row in self.store().workers().map_err(store_err)? {
+                models.entry(row.name).or_insert(row.model);
+            }
+            for event in events.iter_mut().filter(|e| e.model.is_none()) {
+                event.model = models.get(&event.worker).cloned().flatten();
+            }
+        }
+        for event in events {
+            event.model.take_if(|m| m.is_empty());
+        }
+        Ok(())
     }
 
     /// The worker slot's command channel, after checking the caller supervises it.
@@ -1699,6 +1913,343 @@ impl Daemon {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A daemon that serves nothing: a store in memory and no workers yet.
+    fn daemon(home: &std::path::Path) -> Arc<Daemon> {
+        let paths = Paths::new(home);
+        let cfg = Config::load(&paths.config()).expect("default config");
+        let mesh = mesh::MeshState::new(&paths, None).expect("mesh");
+        Arc::new(Daemon {
+            store: Mutex::new(Store::open_in_memory().expect("store")),
+            notify: Notify::new(),
+            wake_slots: Semaphore::new(1),
+            cfg,
+            home: paths.home.clone(),
+            exe: "comos".into(),
+            wakes_per_thread: Mutex::new(HashMap::new()),
+            waking: Mutex::new(HashSet::new()),
+            workers: Mutex::default(),
+            mesh,
+            nudges: nudge::NudgeState::default(),
+            policy_hold: Vec::new(),
+            connections: AtomicUsize::new(0),
+            activity_seq: AtomicU64::new(0),
+            idle_notify: Notify::new(),
+        })
+    }
+
+    /// A runtime to enter and never run: what a daemon needs can be made in it, and no spawned
+    /// task runs, so nothing a worker process says is handled behind a test's back.
+    fn idle_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+    }
+
+    /// A daemon whose claude is the program at `claude`, and a git repository `p` for its
+    /// workers.
+    fn spawning_daemon(home: &std::path::Path, claude: &str) -> (Arc<Daemon>, String) {
+        let config = format!("[programs]\nclaude = \"{claude}\"\n");
+        std::fs::write(home.join("config.toml"), config).expect("write config");
+        let repo = home.join("p");
+        std::fs::create_dir(&repo).expect("create repo");
+        let hooks = repo.join(".git/hooks").display().to_string();
+        for args in [
+            &["init", "-q", "-b", "scratch"][..],
+            &["config", "user.name", "t"],
+            &["config", "user.email", "t@example.invalid"],
+            &["config", "commit.gpgsign", "false"],
+            &["config", "core.hooksPath", &hooks],
+            &["commit", "-q", "--allow-empty", "-m", "start"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?}");
+        }
+        (daemon(home), repo.display().to_string())
+    }
+
+    fn spawn_in(
+        d: &Arc<Daemon>,
+        cwd: &str,
+        model: &str,
+        supervisor: &str,
+        worktree: bool,
+    ) -> Result<String, RpcError> {
+        let choice = ModelChoice {
+            tier: None,
+            model: Some(model.into()),
+        };
+        d.start_worker(AgentKind::Claude, cwd.into(), choice, supervisor.into(), worktree)
+            .map(|w| w.name)
+    }
+
+    fn write_program(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write program");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A busy worker running `model`, with one task current and one queued; no process.
+    fn slot(name: &str, model: &str, current: Uuid, queued: Uuid) -> WorkerSlot {
+        WorkerSlot {
+            info: WorkerInfo {
+                name: name.into(),
+                kind: AgentKind::Claude,
+                project: "p".into(),
+                cwd: "/w".into(),
+                model: Some(model.into()),
+                effort: None,
+                worktree: None,
+                branch: None,
+                supervisor: HUMAN.into(),
+                state: "busy",
+                current_task: Some(current),
+                queued: 1,
+                session: None,
+                usage: None,
+                started_at: OffsetDateTime::now_utc(),
+            },
+            commands: mpsc::unbounded_channel().0,
+            kill: None,
+            ready: true,
+            queue: VecDeque::from([queued]),
+            walls: HashMap::new(),
+            current_wall: None,
+            check: None,
+            approvals: HashMap::new(),
+            choice: ModelChoice::default(),
+            wrapping: None,
+        }
+    }
+
+    #[test]
+    fn an_exiting_workers_last_events_keep_its_model_when_its_name_is_taken() {
+        // The mesh endpoint needs a runtime to be made in.
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let d = daemon(home.path());
+        let name = "claude.p.w1";
+        let (current, queued) = (Uuid::now_v7(), Uuid::now_v7());
+        let add = |model: &str, current, queued| {
+            let worker = slot(name, model, current, queued);
+            d.workers().insert(name.into(), worker);
+        };
+        add("old-model", current, queued);
+        let exiting = d.mark_exited(name);
+        assert_eq!(d.workers()[name].info.state, "exited");
+        // Another worker under the name before the old one's end is recorded. No spawn does
+        // this while the name is reserved; the events must not depend on that.
+        add("new-model", Uuid::now_v7(), Uuid::now_v7());
+        d.record_exit(name, exiting, Some(3), "boom");
+        d.event(None, name, "ready", json!({}));
+
+        let kinds = ["turn_ended", "exited", "ready"].map(String::from);
+        let recorded: Vec<(String, Option<Uuid>, Option<String>)> = d
+            .store()
+            .all_events(Some(0), None, &kinds, 10)
+            .expect("events")
+            .into_iter()
+            .map(|e| (e.kind, e.task, e.model))
+            .collect();
+        let of = |kind: &str, task, model: &str| (kind.to_owned(), task, Some(model.to_owned()));
+        assert_eq!(
+            recorded,
+            [
+                of("turn_ended", Some(current), "old-model"),
+                of("turn_ended", Some(queued), "old-model"),
+                of("exited", None, "old-model"),
+                // A lookup by name would have given the old events this one.
+                of("ready", None, "new-model"),
+            ]
+        );
+        // The new worker is untouched by the old one's end.
+        let new = &d.workers()[name];
+        assert_eq!((new.info.state, new.queue.len()), ("busy", 1));
+    }
+
+    #[test]
+    fn an_exiting_workers_name_is_reserved_until_its_end_is_recorded() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        // `true` stands in for the claude CLI.
+        let (d, cwd) = spawning_daemon(home.path(), "true");
+        let spawn = |model: &str, supervisor: &str| {
+            spawn_in(&d, &cwd, model, supervisor, false).expect("spawn")
+        };
+
+        let old = spawn("old-model", "claude.old.1");
+        assert_eq!(old, "claude.p.w1");
+        let exiting = d.mark_exited(&old);
+        // In the gap the name is not to be had, and nothing waits for it.
+        let during = spawn("during-model", "claude.during.1");
+        assert_eq!(during, "claude.p.w2");
+        d.record_exit(&old, exiting, Some(3), "boom");
+
+        // The notice went to the old worker's supervisor and to nobody else.
+        let mail = d.store().log(None, 100).expect("mail");
+        let notices: Vec<(&str, bool)> = mail
+            .iter()
+            .map(|m| {
+                let text = m.envelope.body.text.as_str();
+                let exited = text.starts_with("worker claude.p.w1: exited\n");
+                (m.to_endpoint.as_str(), exited)
+            })
+            .collect();
+        assert_eq!(notices, [("claude.old.1", true)]);
+        // The row marked exited is the old worker's.
+        let rows = || -> Vec<(String, Option<String>, bool)> {
+            d.store()
+                .workers()
+                .expect("rows")
+                .into_iter()
+                .map(|w| (w.name, w.model, w.exited))
+                .collect()
+        };
+        let row = |name: &str, model: &str, exited| (name.to_owned(), Some(model.into()), exited);
+        assert_eq!(
+            rows(),
+            [
+                row("claude.p.w1", "old-model", true),
+                row("claude.p.w2", "during-model", false),
+            ]
+        );
+
+        // Recorded, the name can be had again.
+        assert_eq!(spawn("after-model", "claude.after.1"), "claude.p.w1");
+        assert_eq!(
+            rows(),
+            [
+                row("claude.p.w1", "after-model", false),
+                row("claude.p.w2", "during-model", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn spawns_whose_launches_overlap_get_different_names() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let (d, cwd) = spawning_daemon(home.path(), "true");
+        // git runs this in a new worktree. In w1's it says so, then holds that spawn between
+        // choosing its name and launching until the test lets it go.
+        let (reached, go) = (home.path().join("reached"), home.path().join("go"));
+        let hook = format!(
+            "#!/bin/sh\ncase \"$PWD\" in */claude.p.w1)\n  : > '{}'\n  n=0\n  \
+             while [ ! -e '{}' ]; do n=$((n+1)); [ $n -gt 1200 ] && exit 1; sleep 0.05; done\n\
+             esac\n",
+            reached.display(),
+            go.display(),
+        );
+        write_program(&std::path::Path::new(&cwd).join(".git/hooks/post-checkout"), &hook);
+
+        let (first, second, third) = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                let _inside = runtime.handle().enter();
+                spawn_in(&d, &cwd, "m1", HUMAN, true)
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while !reached.exists() {
+                assert!(std::time::Instant::now() < deadline, "the hook never ran");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(d.workers().is_empty(), "the first spawn has no worker yet");
+            let second = spawn_in(&d, &cwd, "m2", HUMAN, false);
+            let third = spawn_in(&d, &cwd, "m3", HUMAN, true);
+            std::fs::write(&go, "").expect("let the first spawn go on");
+            (first.join().expect("first spawn"), second, third)
+        });
+        assert_eq!(
+            [first, second, third].map(|name| name.expect("spawn")),
+            ["claude.p.w1", "claude.p.w2", "claude.p.w3"]
+        );
+        // Each name is its slot's now.
+        assert!(d.workers().reserved.is_empty());
+        assert_eq!(d.workers().len(), 3);
+    }
+
+    #[test]
+    fn a_spawn_that_fails_at_any_step_frees_its_name() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let cli = home.path().join("claude-cli");
+        let (d, cwd) = spawning_daemon(home.path(), &cli.display().to_string());
+        // A store on disk, so that a second connection can make it refuse a row.
+        let db = home.path().join("comos.db");
+        *d.store() = Store::open(&db).expect("store");
+        let worktrees = std::path::Path::new(&cwd).join(".comos/worktrees");
+        let branch_exists = || {
+            let root = std::path::Path::new(&cwd);
+            root.join(".git/refs/heads/comos/claude.p.w1").exists()
+        };
+        let nothing_left = |after: &str| {
+            assert!(d.workers().reserved.is_empty(), "{after}");
+            assert!(d.workers().is_empty(), "{after}");
+            assert!(d.store().workers().expect("rows").is_empty(), "{after}");
+            assert!(!worktrees.join("claude.p.w1").exists(), "{after}");
+            assert!(!branch_exists(), "{after}");
+        };
+        let fail = |worktree: bool| {
+            spawn_in(&d, &cwd, "m", HUMAN, worktree).expect_err("the spawn must fail")
+        };
+
+        // The launch: there is no CLI yet.
+        for worktree in [false, true] {
+            assert_eq!(fail(worktree).reason(), Some("spawn_failed"));
+            nothing_left("spawn_failed");
+        }
+        write_program(&cli, "#!/bin/sh\n");
+
+        // The worktree: a file is where its parent directory goes.
+        std::fs::remove_dir(&worktrees).expect("the empty parent");
+        std::fs::write(&worktrees, "").expect("block the parent");
+        assert_eq!(fail(true).reason(), Some("worktree_failed"));
+        assert!(d.workers().reserved.is_empty(), "worktree_failed");
+        std::fs::remove_file(&worktrees).expect("unblock");
+        nothing_left("worktree_failed");
+
+        // The worktree again, failing only once git has made it: the repository's hook says no.
+        let hook = std::path::Path::new(&cwd).join(".git/hooks/post-checkout");
+        write_program(&hook, "#!/bin/sh\nexit 1\n");
+        assert_eq!(fail(true).reason(), Some("worktree_failed"));
+        nothing_left("a failing hook");
+        std::fs::remove_file(&hook).expect("remove the hook");
+
+        // The store.
+        let other = rusqlite::Connection::open(&db).expect("second connection");
+        other
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON workers
+                 BEGIN SELECT RAISE(ABORT, 'refused by the test'); END;",
+            )
+            .expect("trigger");
+        for worktree in [false, true] {
+            let error = fail(worktree);
+            assert!(error.message.contains("refused by the test"), "{error:?}");
+            nothing_left("store error");
+        }
+        other.execute_batch("DROP TRIGGER refuse").expect("drop");
+
+        // After all of that the first name is still the next one, worktree and all.
+        let name = spawn_in(&d, &cwd, "m", HUMAN, true).expect("spawn");
+        assert_eq!(name, "claude.p.w1");
+        assert!(worktrees.join(&name).exists() && branch_exists());
+        assert!(d.workers().reserved.is_empty());
+    }
+
     #[test]
     fn held_approval_mail_says_why_the_policy_held_it() {
         let data = serde_json::json!({ "request_id": "r1", "tool": "Bash", "detail": "git push",

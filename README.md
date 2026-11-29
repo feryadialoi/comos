@@ -217,18 +217,21 @@ comos status
 ```
 
 `comos events --follow` is the live view of what every worker does, each kind with its own
-mark and color:
+mark and color. After the worker comes the model it ran when the event happened: until its CLI
+has named one, the model asked for, or `default`. A provider prefix is dropped and a long id
+cut; `--json` carries it whole as `model`.
 
 ```
 ╭─ ComOS events · following ──────────────────────────────────────────╮
 │ ✻ claude   ◆ codex   ▲ agy   ◇ opencode   π pi                      │
 ╰─────────────────────────────────────────────────────────────────────╯
-15:06:41  auto          ▲ agy.comos.w1          git diff --stat && git status -s
-15:06:47  ask           ✻ claude.comos.w1       git add crates/cli/src/events.rs && git commit…
-15:06:50  allow         ✻ claude.comos.w1       (by claude.comos.1)
-15:07:53  check ok      ✻ claude.comos.w1       116 passed, 0 failed
-15:08:27  done          π pi.comos.w1           Done. Report:
-15:11:40  exited        ▲ agy.comos.w1          code 0
+15:06:12  spawned       ▲ agy.comos.w1          default             in /home/me/comos
+15:06:41  auto          ▲ agy.comos.w1          gemini-4-neon-high  git diff --stat && git status -s
+15:06:47  ask           ✻ claude.comos.w1       claude-sonnet-5-5   git add crates/cli/src/events.rs &&…
+15:06:50  allow         ✻ claude.comos.w1       claude-sonnet-5-5   git push (by claude.comos.1)
+15:07:53  check ok      ✻ claude.comos.w1       claude-sonnet-5-5   116 passed, 0 failed
+15:08:27  done          π pi.comos.w1           claude-haiku-5-5    Done. Report:
+15:11:40  exited        ▲ agy.comos.w1          gemini-4-neon-high  code 0
 ```
 
 ### comos top
@@ -237,39 +240,85 @@ mark and color:
 what the selected worker is doing, read from the daemon about once a second.
 
 ```
-╭─ ComOS ─ laptop ─────────────────────────────────────────────────────────────╮
-│                             3 workers live · 1 waiting on you · 45.0k tokens │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭─ tree · who supervises whom ─────────────────────────────────────────────────╮
-│   ▾ • human                 supervisor                                       │
-│ › └─ ▾ ✻ claude.comos.w1    ● busy 19m00s            40.0k                   │
-│      ├─   π pi.comos.w1     ○ idle                    5.0k                   │
-│      └─   ◆ codex.comos.w1  ⏸ waiting on you 10m00s                          │
-│             ⇠ handed over from pi.comos.w1                                   │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭─ ⏸ ◆ codex.comos.w1 wants to run ──────── held: matched hold rule: git push ─╮
-│ git push origin main                               a allow · d deny · n note │
-╰──────────────────────────────────────────────────────────────────────────────╯
-╭─ task 0193… · Add tests for parse() ─────────────────────────────────────────╮
-│ 10:01:02  tool          Bash cargo test                                      │
-│ 10:01:03  tool          Read src/lib.rs                                      │
-╰──────────────────────────────────────────────────────────────────────────────╯
-g graph · w tree · t timeline  ←↑↓→ move · enter · c cancel · h handover · q
+╭─ ComOS ─ mac ────────────────────────────────────────────────────────────────────────────────────╮
+│                                                 3 workers live · 1 waiting on you · 45.0k tokens │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ tree · who supervises whom ─────────────────────────────────────────────────────────────────────╮
+│   ▾ • human                                    supervisor                                        │
+│ › └─ ▾ ✻ claude.comos.w1    claude-sonnet-5-5  ● busy 19m00s            40.0k                    │
+│      ├─   π pi.comos.w1     claude-haiku-5-5   ○ idle                    5.0k                    │
+│      └─   ◆ codex.comos.w1  default            ⏸ waiting on you 10m00s                           │
+│             ⇠ handed over from pi.comos.w1                                                       │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ ⏸ ◆ codex.comos.w1 wants to run ──────────────────────────── held: matched hold rule: git push ─╮
+│ git push origin main                                                   a allow · d deny · n note │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ task 0193… · claude-sonnet-5-5 · Add tests for parse() ─────────────────────────────────────────╮
+│ 10:00:00  spawned       in /w                                                                    │
+│ 10:01:02  tool          Bash cargo test                                                          │
+│ 10:01:03  tool          Read src/lib.rs                                                          │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q
 ```
 
 | Key | Does |
 |---|---|
 | `w`, `g`, `t` | the tree; the same hierarchy as a graph of cards (solid arrows supervise, dotted ones hand over); the last 30 minutes of each worker |
 | arrows | move; in the tree `←` and `→` also collapse and expand, in the graph the space bar does. A collapsed branch sums up its workers, waiting approvals and tokens |
-| `enter` | open or close the selected worker's detail card |
-| `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card |
+| `enter` | open or close the selected worker's detail card. When that worker is asking, or the screen cuts or hides the request, show the whole request wrapped over the screen (`enter` or `esc` back); `a` works there once all of the command or path fits |
+| `f`, `esc` | in the tree or graph, focus the supervisor of the selection; show everything again |
+| `[`, `]` | while focused, the previous or next supervisor |
+| `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card. Only what is on screen is answered: `a` needs the whole command or path shown, uncut; `d` and `n` need part of it |
 | `c`, `h` | cancel the selected worker's task (asks y/n), or hand it over with wrap-up to a kind or worker |
 | `q` | quit |
+
+With several supervisors at once, such as one per project, `f` focuses one: a card for each
+worker under it (what it runs now, its done check, usage and branch, or the command that waits
+on you and why), parents before the workers they spawned, and the activity of those workers
+only, tool calls included, in the lines of `comos events`. `a`, `d`, `n`, `c` and `h` act on
+the selected card. `comos top --focus <name>` opens focused, by supervisor, worker or project.
+
+```
+╭─ ComOS ─ mac ─ focus: • human · 1 of 2 ─────────────────────────────────── [ ] switch · esc all ─╮
+│                                                 3 workers live · 1 waiting on you · 45.0k tokens │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ focus · a card per worker ──────────────────────────────────────────────────────────────────────╮
+│ ╭─ › ✻ claude.comos.w1 · claude-sonnet-5-5 ────────────────────────────────────────────────────╮ │
+│ │ ● busy 19m00s  task 7c1e9a40 Add tests for parse()                                           │ │
+│ │ now Bash cargo clippy                                                                        │ │
+│ │ check cargo test --workspace · failed: 1 test failed                                         │ │
+│ │ 40.0k · comos/claude.comos.w1                                                                │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ ╭─ π pi.comos.w1 · claude-haiku-5-5 · under claude.comos.w1 ───────────────────────────────────╮ │
+│ │ ○ idle  task 2b8d06f3 Sketch the parser                                                      │ │
+│ │ now no tool call yet                                                                         │ │
+│ │ no done check                                                                                │ │
+│ │ █  5.0k · no worktree                                                                        │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ ╭─ ◆ codex.comos.w1 · default · under claude.comos.w1 ─────────────────────────────────────────╮ │
+│ │ ⏸ waiting on you 10m00s  task e5a1c97b Finish the parser                                     │ │
+│ │ git push origin main                                                                         │ │
+│ │ held: matched hold rule: git push                                                            │ │
+│ │ no usage yet · no worktree                                                                   │ │
+│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+╭─ activity · these workers only ──────────────────────────────────────────────────────────────────╮
+│ 10:00:00  spawned       ✻ claude.comos.w1       claude-sonnet-5-5   in /w                        │
+│ 10:00:01  spawned       π pi.comos.w1           claude-haiku-5-5    in /w                        │
+│ 10:00:02  spawned       ◆ codex.comos.w1        default             in /w                        │
+│ 10:01:30  cancelled     π pi.comos.w1           claude-haiku-5-5                                 │
+│ 10:15:00  ask           ◆ codex.comos.w1        default             git push origin main         │
+│ 10:15:50  tool          ✻ claude.comos.w1       claude-sonnet-5-5   Bash cargo build             │
+│ 10:16:40  check failed  ✻ claude.comos.w1       claude-sonnet-5-5   1 test failed                │
+│ 10:18:20  tool          ✻ claude.comos.w1       claude-sonnet-5-5   Bash cargo clippy            │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
+←↑↓→ move · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q
+```
 
 It acts as `human`, like the other commands. Token totals count input, output and cached tokens,
 and restart from zero with the daemon, as in `comos status`. `comos top --once` prints one frame
 without color (at the terminal's width, else `COLUMNS`, else 100) and fails when no daemon
-answers.
+answers, or when `--focus` names nothing.
 
 <details>
 <summary>Get notified yourself</summary>

@@ -26,6 +26,7 @@ unicode-width.workspace = true
 
 [dev-dependencies]
 comos-adapters.workspace = true
+comos-store.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 time.workspace = true

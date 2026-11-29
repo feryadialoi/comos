@@ -110,6 +110,10 @@ pub struct TaskEvent {
     pub worker: String,
     pub kind: String,
     pub data: serde_json::Value,
+    /// The model the worker ran when this was recorded: empty when it had none to name, and
+    /// `None` in a row older than the column.
+    #[serde(default)]
+    pub model: Option<String>,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
 }
@@ -124,6 +128,7 @@ fn event_from_row(r: &Row<'_>) -> rusqlite::Result<TaskEvent> {
         kind: r.get(3)?,
         data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
         at: parse_ts(&r.get::<_, String>(5)?)?,
+        model: r.get(6)?,
     })
 }
 
@@ -240,7 +245,8 @@ CREATE TABLE IF NOT EXISTS events (
     worker TEXT NOT NULL,
     kind   TEXT NOT NULL,
     data   TEXT NOT NULL,
-    at     TEXT NOT NULL
+    at     TEXT NOT NULL,
+    model  TEXT
 );
 CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
 CREATE TABLE IF NOT EXISTS hosts (
@@ -279,6 +285,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     for column in ["policy", "usage", "check", "handoff", "handed_from"] {
         add("tasks", column, "TEXT")?;
     }
+    add("events", "model", "TEXT")?;
     Ok(())
 }
 
@@ -354,6 +361,14 @@ impl Store {
         self.conn.execute(
             "UPDATE workers SET session=COALESCE(?2, session) WHERE name=?1",
             params![name, session],
+        )?;
+        Ok(())
+    }
+    /// Keep the model the worker's CLI says it runs, so a restart asks for it again.
+    pub fn worker_model(&self, name: &str, model: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE workers SET model = ?2 WHERE name = ?1",
+            params![name, model],
         )?;
         Ok(())
     }
@@ -617,16 +632,19 @@ impl Store {
         worker: &str,
         kind: &str,
         data: &serde_json::Value,
+        model: Option<&str>,
         now: OffsetDateTime,
     ) -> Result<i64> {
         self.conn.execute(
-            "INSERT INTO events (task, worker, kind, data, at) VALUES (?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO events (task, worker, kind, data, at, model)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 task.map(|t| t.to_string()),
                 worker,
                 kind,
                 data.to_string(),
-                ts(now)?
+                ts(now)?,
+                model
             ],
         )?;
         Ok(self.conn.last_insert_rowid())
@@ -635,7 +653,7 @@ impl Store {
     /// Events of one task after cursor `since`, oldest first.
     pub fn events(&self, task: Uuid, since: i64, limit: u32) -> Result<Vec<TaskEvent>> {
         let mut stmt = self.conn.prepare(
-            "SELECT seq, task, worker, kind, data, at FROM events
+            "SELECT seq, task, worker, kind, data, at, model FROM events
              WHERE task = ?1 AND seq > ?2 ORDER BY seq LIMIT ?3",
         )?;
         let rows = stmt
@@ -656,7 +674,7 @@ impl Store {
     ) -> Result<Vec<TaskEvent>> {
         let order = if since.is_some() { "ASC" } else { "DESC" };
         let mut stmt = self.conn.prepare(&format!(
-            "SELECT seq, task, worker, kind, data, at FROM events
+            "SELECT seq, task, worker, kind, data, at, model FROM events
              WHERE seq > ?1 AND (?2 IS NULL OR worker = ?2)
                AND kind IN (SELECT value FROM json_each(?3))
              ORDER BY seq {order} LIMIT ?4"
@@ -962,6 +980,12 @@ mod tests {
             s.workers().expect("workers")[0].session.as_deref(),
             Some("session-1")
         );
+        s.worker_model(&worker.name, "claude-haiku-5-5")
+            .expect("set model");
+        assert_eq!(
+            s.workers().expect("workers")[0].model.as_deref(),
+            Some("claude-haiku-5-5")
+        );
         s.set_worker_exited(&worker.name, true)
             .expect("mark exited");
         assert!(s.workers().expect("workers")[0].exited);
@@ -1235,6 +1259,7 @@ mod tests {
                 "pi.x.w1",
                 "tool",
                 &serde_json::json!({ "n": 1 }),
+                Some("m1"),
                 now(),
             )
             .expect("ev");
@@ -1243,10 +1268,11 @@ mod tests {
             "pi.x.w1",
             "turn_ended",
             &serde_json::json!({ "n": 2 }),
+            None,
             now(),
         )
         .expect("ev");
-        s.add_event(None, "pi.x.w1", "ready", &serde_json::json!({}), now())
+        s.add_event(None, "pi.x.w1", "ready", &serde_json::json!({}), None, now())
             .expect("ev");
         let all = s.events(t.id, 0, 10).expect("events");
         assert_eq!(all.len(), 2);
@@ -1254,7 +1280,7 @@ mod tests {
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].kind, "turn_ended");
 
-        s.add_event(None, "pi.x.w2", "ready", &serde_json::json!({}), now())
+        s.add_event(None, "pi.x.w2", "ready", &serde_json::json!({}), None, now())
             .expect("ev");
         let kinds = ["tool".to_owned(), "ready".to_owned()];
         let seqs = |since, worker, limit| -> Vec<i64> {
@@ -1306,6 +1332,44 @@ mod tests {
             s.task(t.id).expect("task").expect("row").check.as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn an_old_events_table_gains_the_model_column_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        {
+            // The events table as comosd made it before events kept a model.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, task TEXT,
+                 worker TEXT NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL,
+                 at TEXT NOT NULL);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO events (worker, kind, data, at) VALUES ('w', 'spawned', '{}', ?1)",
+                params![ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        // Opening twice migrates once.
+        for _ in 0..2 {
+            Store::open(&path).expect("migrate");
+        }
+        let s = Store::open(&path).expect("open");
+        for (kind, model) in [("ready", Some("m1")), ("exited", Some(""))] {
+            s.add_event(None, "w", kind, &serde_json::json!({}), model, now())
+                .expect("add");
+        }
+        let kinds: Vec<String> = ["spawned", "ready", "exited"].map(String::from).into();
+        let models: Vec<Option<String>> = s
+            .all_events(None, None, &kinds, 10)
+            .expect("events")
+            .into_iter()
+            .map(|e| e.model)
+            .collect();
+        assert_eq!(models, [None, Some("m1".into()), Some(String::new())]);
     }
 
     #[test]

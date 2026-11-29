@@ -58,7 +58,7 @@ struct Daemon {
     /// them is refused; otherwise the sender gets two replies.
     waking: Mutex<HashSet<Uuid>>,
     /// Persistent workers (DESIGN.md section 9). They die with the daemon.
-    workers: Mutex<HashMap<String, control::WorkerSlot>>,
+    workers: Mutex<control::Workers>,
     /// Paired hosts and their QUIC connections (DESIGN.md section 12.1).
     mesh: mesh::MeshState,
     /// Which endpoint a hook belongs to, and the armed idle watches (DESIGN.md section 8).
@@ -175,7 +175,7 @@ pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), Serv
         exe,
         wakes_per_thread: Mutex::new(HashMap::new()),
         waking: Mutex::new(HashSet::new()),
-        workers: Mutex::new(HashMap::new()),
+        workers: Mutex::default(),
         mesh,
         nudges: nudge::NudgeState::default(),
         policy_hold,

@@ -188,7 +188,9 @@ async fn resume_keeps_context_for_each_real_cli() {
         {
             log.push(format!("{ev:?}"));
             match ev {
-                Event::Ready { session: Some(s) } => session = Some(s),
+                Event::Ready {
+                    session: Some(s), ..
+                } => session = Some(s),
                 Event::TurnEnded {
                     outcome: Outcome::Done,
                     ..
@@ -220,7 +222,9 @@ async fn resume_keeps_context_for_each_real_cli() {
             .expect("resumed turn timeout")
         {
             match ev {
-                Event::Ready { session: Some(s) } => {
+                Event::Ready {
+                    session: Some(s), ..
+                } => {
                     assert_eq!(s, session);
                     saw_ready = true;
                 }
