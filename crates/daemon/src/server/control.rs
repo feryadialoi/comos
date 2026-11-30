@@ -1113,14 +1113,32 @@ impl Daemon {
             prepare_base(&repo_root(&cwd)?, base)?;
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
+        // No model for this tier and kind: the CLI's own default runs, often its costliest.
+        let tier = serde_json::to_value(choice.tier.unwrap_or(self.cfg.defaults.tier))
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let unmapped = self.cfg.model_for(p.kind, &choice).model.is_none();
+        let kind = p.kind;
         let mut out = to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
+        let mut notes = Vec::new();
+        if unmapped {
+            notes.push(format!(
+                "tier {tier} has no model for {kind} in [tiers.{kind}] of config.toml, so it runs \
+                 {kind}'s own default model, which is often its most costly; tell your user"
+            ));
+        }
         if deep {
-            out["note"] = json!(
+            notes.push(
                 "tier deep runs the most capable and most costly model (Opus for claude, about \
                  5x standard per token). Keep it for open design decisions and reviews; spawn \
                  implementation, tests and research on standard, and log reading on fast."
+                    .to_owned(),
             );
+        }
+        if !notes.is_empty() {
+            out["note"] = json!(notes.join(" "));
         }
         Ok(out)
     }

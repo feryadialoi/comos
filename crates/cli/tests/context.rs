@@ -41,7 +41,8 @@ fn a_heavy_worker_warns_and_fresh_starts_a_new_session_in_its_directory() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\npi = \"{}\"\n",
+            script.display(),
             script.display()
         ),
     )
@@ -56,6 +57,11 @@ fn a_heavy_worker_warns_and_fresh_starts_a_new_session_in_its_directory() {
     let note = deep["note"].as_str().expect("a note on deep");
     assert!(note.contains("5x standard") && note.contains("design"), "{deep}");
     sup.tool("comos_kill", json!({ "worker": deep["name"] }));
+    // A kind whose tier names no model in config: the spawn says it runs the CLI's default.
+    let unmapped = sup.tool("comos_spawn", json!({ "kind": "pi", "cwd": work, "tier": "standard" }));
+    let note = unmapped["note"].as_str().expect("a note on an unmapped tier");
+    assert!(note.contains("tier standard has no model for pi in [tiers.pi]"), "{unmapped}");
+    sup.tool("comos_kill", json!({ "worker": unmapped["name"] }));
     let state = |sup: &mut Mcp, task: &Value| {
         let got = sup.tool("comos_watch", json!({ "task": task, "timeout_s": 0 }));
         got["task"]["state"].as_str().unwrap_or("").to_owned()
