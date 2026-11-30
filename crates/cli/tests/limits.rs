@@ -272,9 +272,17 @@ impl Daemon {
         (task, request)
     }
 
+    /// Kill `worker` and wait for its `exited` event, which comes once its name is free.
     fn kill(&self, worker: &str) {
+        let exits = || {
+            let params = json!({ "since": 0, "worker": worker, "kinds": ["exited"] });
+            let answer = self.call("events", params);
+            answer["events"].as_array().map_or(0, Vec::len)
+        };
+        let before = exits();
         self.call("kill", json!({ "as": "human", "worker": worker }));
         self.until_exited(worker);
+        wait_for(&format!("the exit of {worker}"), || exits() > before);
     }
 }
 

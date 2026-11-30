@@ -48,6 +48,36 @@ pub struct Outcome {
     pub session: Option<String>,
 }
 
+/// The tokens a woken turn used, as its CLI reports them, counted as the workers count a
+/// task's (`comos_workers::Usage`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Usage {
+    /// Input tokens that did not come through the prompt cache.
+    pub input_tokens: u64,
+    /// Output tokens, reasoning included.
+    pub output_tokens: u64,
+    /// Input tokens read from or written to the prompt cache.
+    pub cached_tokens: u64,
+    pub cost_usd: Option<f64>,
+    /// The model that answered, where the output names it.
+    pub model: Option<String>,
+}
+
+impl Usage {
+    fn add(&mut self, more: Usage) {
+        self.input_tokens += more.input_tokens;
+        self.output_tokens += more.output_tokens;
+        self.cached_tokens += more.cached_tokens;
+        self.cost_usd = match (self.cost_usd, more.cost_usd) {
+            (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        if self.model.is_none() {
+            self.model = more.model;
+        }
+    }
+}
+
 /// Whether this kind's CLI can load an MCP server for one session only.
 /// agy and pi read MCP servers only from their user config (`agy mcp add`, `pi mcp add`); see
 /// [`mcp_from_user_config`].
@@ -374,6 +404,117 @@ pub fn parse(kind: AgentKind, stdout: &str) -> Result<Outcome, String> {
     }
 }
 
+fn count(v: &Value, ptr: &str) -> u64 {
+    v.pointer(ptr).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// The usage a run's output reports, a failed run's too. `None` when it reports none. Each
+/// shape was read from a real run of the CLI on 2026-11-30 (`tests/fixtures/*.ok.out`).
+pub fn usage(kind: AgentKind, stdout: &str) -> Option<Usage> {
+    let mut sum: Option<Usage> = None;
+    let mut add = |more: Usage| match &mut sum {
+        Some(s) => s.add(more),
+        None => sum = Some(more),
+    };
+    match kind {
+        // One document. Thinking is inside output_tokens; modelUsage names the model.
+        AgentKind::Claude => {
+            let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+            let u = v.get("usage")?;
+            let models = v.get("modelUsage").and_then(Value::as_object);
+            add(Usage {
+                input_tokens: count(u, "/input_tokens"),
+                output_tokens: count(u, "/output_tokens"),
+                cached_tokens: count(u, "/cache_read_input_tokens")
+                    + count(u, "/cache_creation_input_tokens"),
+                cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
+                model: models
+                    .filter(|m| m.len() == 1)
+                    .and_then(|m| m.keys().next().cloned()),
+            });
+        }
+        // One `turn.completed` per turn; the cached tokens are inside input_tokens.
+        AgentKind::Codex => {
+            for ev in json_lines(stdout) {
+                if str_at(&ev, "/type") != Some("turn.completed") {
+                    continue;
+                }
+                let Some(u) = ev.get("usage") else { continue };
+                let cached =
+                    count(u, "/cached_input_tokens") + count(u, "/cache_write_input_tokens");
+                add(Usage {
+                    input_tokens: count(u, "/input_tokens").saturating_sub(cached),
+                    output_tokens: count(u, "/output_tokens"),
+                    cached_tokens: cached,
+                    cost_usd: None,
+                    model: None,
+                });
+            }
+        }
+        // One document. Thinking is inside output_tokens, as total_tokens is input + output;
+        // the cache reads are taken as inside input_tokens, as Gemini's prompt count has them.
+        AgentKind::Agy => {
+            let v: Value = serde_json::from_str(stdout.trim()).ok()?;
+            let u = v.get("usage")?;
+            let cached = count(u, "/cache_read_tokens");
+            add(Usage {
+                input_tokens: count(u, "/input_tokens").saturating_sub(cached),
+                output_tokens: count(u, "/output_tokens"),
+                cached_tokens: cached,
+                cost_usd: None,
+                model: None,
+            });
+        }
+        // One `step_finish` per model call, reasoning apart from output.
+        AgentKind::Opencode => {
+            for ev in json_lines(stdout) {
+                if str_at(&ev, "/type") != Some("step_finish") {
+                    continue;
+                }
+                let Some(t) = ev.pointer("/part/tokens") else {
+                    continue;
+                };
+                add(Usage {
+                    input_tokens: count(t, "/input"),
+                    output_tokens: count(t, "/output") + count(t, "/reasoning"),
+                    cached_tokens: count(t, "/cache/read") + count(t, "/cache/write"),
+                    cost_usd: ev.pointer("/part/cost").and_then(Value::as_f64),
+                    model: None,
+                });
+            }
+        }
+        // One assistant `message_end` per model call, which names provider and model.
+        AgentKind::Pi => {
+            for ev in json_lines(stdout) {
+                if str_at(&ev, "/type") != Some("message_end")
+                    || str_at(&ev, "/message/role") != Some("assistant")
+                {
+                    continue;
+                }
+                let Some(u) = ev.pointer("/message/usage") else {
+                    continue;
+                };
+                let model = match (
+                    str_at(&ev, "/message/provider"),
+                    str_at(&ev, "/message/model"),
+                ) {
+                    (Some(p), Some(m)) => Some(format!("{p}/{m}")),
+                    (None, Some(m)) => Some(m.to_owned()),
+                    _ => None,
+                };
+                add(Usage {
+                    input_tokens: count(u, "/input"),
+                    output_tokens: count(u, "/output"),
+                    cached_tokens: count(u, "/cacheRead") + count(u, "/cacheWrite"),
+                    cost_usd: u.pointer("/cost/total").and_then(Value::as_f64),
+                    model,
+                });
+            }
+        }
+    }
+    sum
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,6 +534,56 @@ mod tests {
             assert_eq!(out.text, "pong", "{kind}");
             assert!(out.session.is_some(), "{kind} session id");
         }
+    }
+
+    #[test]
+    fn reads_the_usage_of_every_kind_as_the_workers_count_it() {
+        let u = |input, output, cached, cost: Option<f64>, model: Option<&str>| Usage {
+            input_tokens: input,
+            output_tokens: output,
+            cached_tokens: cached,
+            cost_usd: cost,
+            model: model.map(str::to_owned),
+        };
+        let want = [
+            (
+                AgentKind::Claude,
+                u(2, 4, 49_921, Some(0.00773737), Some("claude-haiku-5-5")),
+            ),
+            (AgentKind::Codex, u(5_526, 5, 10_752, None, None)),
+            (AgentKind::Agy, u(12_334, 24, 0, None, None)),
+            (AgentKind::Opencode, u(4, 4, 14_920, Some(0.0), None)),
+            (
+                AgentKind::Pi,
+                u(
+                    4,
+                    4,
+                    13_046,
+                    Some(0.0),
+                    Some("opencode-go/claude-haiku-5-5"),
+                ),
+            ),
+        ];
+        for (kind, want) in want {
+            let got = usage(kind, &fixture(&format!("{kind}.ok.out")));
+            assert_eq!(got, Some(want), "{kind}");
+        }
+        // A failed run reports what it used; output with no usage reports none.
+        assert_eq!(
+            usage(AgentKind::Pi, &fixture("pi.err.out")).map(|u| u.cached_tokens),
+            Some(12_882)
+        );
+        assert_eq!(
+            usage(AgentKind::Opencode, &fixture("opencode.err.out")),
+            None
+        );
+        assert_eq!(usage(AgentKind::Claude, "not json"), None);
+        // Two turns of one run add up.
+        let two = format!(
+            "{0}\n{0}",
+            r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":1}}"#
+        );
+        assert_eq!(usage(AgentKind::Codex, &two), Some(u(12, 2, 8, None, None)));
     }
 
     #[test]

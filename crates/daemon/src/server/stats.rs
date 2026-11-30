@@ -209,6 +209,26 @@ impl Daemon {
         Self::measured("wake", added);
     }
 
+    /// The tokens the woken turn used, as its CLI reported them, and the model: the one it was
+    /// asked to use, else the one the output names.
+    pub(super) fn wake_usage(
+        &self,
+        ask: Uuid,
+        model: Option<&str>,
+        usage: Option<adapters::Usage>,
+    ) {
+        let Some(u) = usage else { return };
+        let more = json!({
+            "model": model.map(str::to_owned).or(u.model),
+            "usage": {
+                "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+                "cached_tokens": u.cached_tokens, "cost_usd": u.cost_usd,
+            },
+        });
+        let added = self.store().metric_add("wake", &ask.to_string(), &more);
+        Self::measured("wake", added);
+    }
+
     /// The wake ended now, with the turn's text or with `error`.
     pub(super) fn wake_ended(&self, ask: Uuid, error: Option<&str>) {
         let outcome = match error {
@@ -331,6 +351,7 @@ impl Wakes {
 #[derive(Default)]
 struct Tokens {
     tasks: u64,
+    wakes: u64,
     input: u64,
     output: u64,
     cached: u64,
@@ -338,9 +359,14 @@ struct Tokens {
 }
 
 impl Tokens {
-    fn add(&mut self, usage: &Value) {
+    /// Add the usage of a task, or of a woken turn when `wake`.
+    fn add(&mut self, usage: &Value, wake: bool) {
         let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        self.tasks += 1;
+        if wake {
+            self.wakes += 1;
+        } else {
+            self.tasks += 1;
+        }
         self.input += count("input_tokens");
         self.output += count("output_tokens");
         self.cached += count("cached_tokens");
@@ -351,7 +377,7 @@ impl Tokens {
 
     fn report(&self) -> Value {
         json!({
-            "tasks": self.tasks, "input": self.input, "output": self.output,
+            "tasks": self.tasks, "wakes": self.wakes, "input": self.input, "output": self.output,
             "cached": self.cached, "cost_usd": self.cost,
         })
     }
@@ -378,6 +404,7 @@ fn report(rows: &[Metric]) -> Value {
     let mut tokens = Tokens::default();
     let mut by_model: BTreeMap<(String, String), Tokens> = BTreeMap::new();
     let mut by_root: BTreeMap<String, Tokens> = BTreeMap::new();
+    let mut woken_tokens = Tokens::default();
     let mut refusals: BTreeMap<&str, u64> = LIMITS.map(|l| (l, 0)).into();
 
     for row in rows {
@@ -396,9 +423,19 @@ fn report(rows: &[Metric]) -> Value {
             "wake" => {
                 wakes.add(row);
                 let kind = text_of(row, "agent").to_owned();
+                let kind_of_wake = kind.clone();
                 wakes_by_kind.entry(kind).or_default().add(row);
                 if let Some(first) = time_of(row, "first_output_ms") {
                     cold_start.0.push(first);
+                }
+                // A woken turn is under no supervisor: its tokens are in all, by model and
+                // woken.
+                let usage = &row.data["usage"];
+                if usage.is_object() {
+                    tokens.add(usage, true);
+                    woken_tokens.add(usage, true);
+                    let model = (kind_of_wake, text_of(row, "model").to_owned());
+                    by_model.entry(model).or_default().add(usage, true);
                 }
             }
             "task" => {
@@ -420,14 +457,14 @@ fn report(rows: &[Metric]) -> Value {
                 }
                 let usage = &row.data["usage"];
                 if usage.is_object() {
-                    tokens.add(usage);
+                    tokens.add(usage, false);
                     let model = (
                         text_of(row, "agent").to_owned(),
                         text_of(row, "model").to_owned(),
                     );
-                    by_model.entry(model).or_default().add(usage);
+                    by_model.entry(model).or_default().add(usage, false);
                     let root = text_of(row, "root").to_owned();
-                    by_root.entry(root).or_default().add(usage);
+                    by_root.entry(root).or_default().add(usage, false);
                 }
             }
             "approval" => {
@@ -487,6 +524,7 @@ fn report(rows: &[Metric]) -> Value {
             row
         })
         .collect();
+    tokens_report["woken"] = woken_tokens.report();
     json!({
         "asks": asks_report,
         "wakes": wakes_report,
@@ -588,7 +626,7 @@ mod tests {
             row(
                 "wake",
                 1000,
-                json!({ "agent": "codex", "started": 1200, "ended": 3200, "outcome": "ok", "first_output_ms": 300 }),
+                json!({ "agent": "codex", "started": 1200, "ended": 3200, "outcome": "ok", "first_output_ms": 300, "model": "gpt-x", "usage": usage(7, None) }),
             ),
             row(
                 "wake",
@@ -682,14 +720,16 @@ mod tests {
         assert_eq!(
             got["tokens"],
             json!({
-                "tasks": 2, "input": 300, "output": 20, "cached": 2, "cost_usd": 0.5,
+                "tasks": 2, "wakes": 1, "input": 307, "output": 30, "cached": 3, "cost_usd": 0.5,
                 "by_model": [
-                    { "kind": "pi", "model": "m1", "tasks": 2, "input": 300, "output": 20, "cached": 2, "cost_usd": 0.5 },
+                    { "kind": "codex", "model": "gpt-x", "tasks": 0, "wakes": 1, "input": 7, "output": 10, "cached": 1, "cost_usd": null },
+                    { "kind": "pi", "model": "m1", "tasks": 2, "wakes": 0, "input": 300, "output": 20, "cached": 2, "cost_usd": 0.5 },
                 ],
                 "by_supervisor": [
-                    { "supervisor": "claude.x.1", "tasks": 1, "input": 200, "output": 10, "cached": 1, "cost_usd": null },
-                    { "supervisor": "human", "tasks": 1, "input": 100, "output": 10, "cached": 1, "cost_usd": 0.5 },
+                    { "supervisor": "claude.x.1", "tasks": 1, "wakes": 0, "input": 200, "output": 10, "cached": 1, "cost_usd": null },
+                    { "supervisor": "human", "tasks": 1, "wakes": 0, "input": 100, "output": 10, "cached": 1, "cost_usd": 0.5 },
                 ],
+                "woken": { "tasks": 0, "wakes": 1, "input": 7, "output": 10, "cached": 1, "cost_usd": null },
             })
         );
         assert_eq!(

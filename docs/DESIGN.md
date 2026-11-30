@@ -537,6 +537,9 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
   `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
   `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
+- An exited worker's name is freed before its `exited` event is recorded (2026-11-30), so whoever
+  sees that event can spawn the name again. Before, the state showed `exited` while the name was
+  still held, and a spawn right after it could get the next name.
 
 ## 10. Loop and cost safety
 
@@ -725,7 +728,7 @@ value of a field stays, so a second read or reply changes nothing.
 | Kind | `at` | `data` |
 |---|---|---|
 | `message` | created (`created_at` of the envelope) | `kind` (ask, tell, reply, error), `delivered` (stored in the inbox), `read`, and for an ask `replied` and `error` (whether the answer was an error), `woken` when it woke an agent, `remote` when the inbox is on a paired host |
-| `wake` | queued (waiting for a wake slot) | `agent`, `started`, `ended`, `outcome` (ok, error, timeout), `first_output_ms` |
+| `wake` | queued (waiting for a wake slot) | `agent`, `started`, `ended`, `outcome` (ok, error, timeout), `first_output_ms`, `model` and `usage` (section 16.4) |
 | `task` | queued (dispatched) | `worker`, `agent`, `root`, `model`, `started`, `ended`, `outcome`, `check_started`, `check_ended`, `check_passed`, `usage` |
 | `approval` | asked | `task`, `worker`, `by` (policy, supervisor, human), `rule` of the policy, `allow`, `answered` |
 | `refusal` | refused | `limit` (hop_limit, depth_limit, supervisor_limit, machine_limit, budget_exceeded) |
@@ -759,9 +762,10 @@ time, as one still under way, is counted and is in no percentile.
   cancelled check counts as neither.
 - `approvals`: `automatic` (the policy), `asked`, `allowed`, `denied`, `open`, `by_supervisor`,
   `by_human`, `p50_ms` to the answer.
-- `tokens`: `input`, `output`, `cached`, `cost_usd` and `tasks`, in all, `by_model` (agent kind
-  and model) and `by_supervisor` (the root supervisor). These are the worker tasks' usage; the
-  wake adapters read no usage, so a woken turn's tokens are not in it.
+- `tokens`: `input`, `output`, `cached`, `cost_usd`, `tasks` and `wakes`, in all, `by_model`
+  (agent kind and model), `by_supervisor` (the root supervisor) and `woken`. These are the
+  worker tasks' usage and, since section 16.4, the woken turns'; a woken turn is under no
+  supervisor, so it is in `woken` and not in `by_supervisor`.
 - `refusals`: a count per limit.
 
 Three readers use the one method: `comos stats [--since] [--json]` prints it to read or as JSON,
@@ -773,3 +777,28 @@ agent the compact JSON, so a supervisor can check its own cost under `tokens.by_
 else changes. What was stored before has no measures and is not in the report; reading or
 answering it later measures nothing. The report covers this machine's daemon only; it does not
 cross the mesh. The table is not pruned.
+
+### 16.4 Woken turns report their tokens (2026-11-30)
+
+The wake adapters read only the final text and the session id, so `stats` covered worker tasks
+only. `comos_adapters::usage(kind, stdout)` now reads the usage each headless CLI prints, a
+failed run's too, counted as the workers count a task's (input without the cached tokens,
+output with reasoning, cached as cache reads plus writes). The shapes were read from a real
+fast tier run of each CLI on 2026-11-30 (claude 2.1.332, codex-cli 0.172.0, opencode 2.2.5,
+pi 1.4.0, agy 1.5.20); the fixtures keep only the fields read.
+
+| Kind | Where | Cost | Model |
+|---|---|---|---|
+| claude | `usage` of the result: `input_tokens`, `output_tokens`, cache read plus creation | `total_cost_usd` | the one key of `modelUsage` |
+| codex | each `turn.completed` `usage`; `cached_input_tokens` is inside `input_tokens` | none | none |
+| agy | `usage`: `input_tokens`, `output_tokens` (thinking inside), `cache_read_tokens` taken as inside input | none | none |
+| opencode | each `step_finish` `part.tokens`: output plus reasoning, cache read plus write | `part.cost` | none |
+| pi | each assistant `message_end` `usage`: input, output, `cacheRead` plus `cacheWrite` | `cost.total` | `provider/model` |
+
+comosd adds `usage` and `model` (the one it asked for, else the one the output names) to the
+wake's measure when the process has ended, before parsing its text. A wake that timed out was
+killed and printed no usage, so it adds none. The report counts them in `tokens` as described
+in section 16.3; `comos stats` prints a `woken turns` row when there are any.
+
+Not verified: whether agy's `input_tokens` includes its `cache_read_tokens`; both runs read no
+cache.

@@ -1378,6 +1378,11 @@ impl Daemon {
         }
         eprintln!("comosd: {why}");
         let _ = self.store().set_worker_exited(name, true);
+        // Only what `mark_exited` reserved, which with no worker of the name was nothing. Freed
+        // before the `exited` event, so whoever sees that event can have the name.
+        if model.is_some() {
+            self.workers().release(name);
+        }
         self.event_of(
             None,
             name,
@@ -1385,10 +1390,6 @@ impl Daemon {
             "exited",
             json!({ "code": code, "stderr": tail }),
         );
-        // Only what `mark_exited` reserved, which with no worker of the name was nothing.
-        if model.is_some() {
-            self.workers().release(name);
-        }
         self.activity_ended();
     }
 

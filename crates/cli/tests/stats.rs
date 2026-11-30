@@ -20,6 +20,7 @@ use common::{DaemonGuard, Mcp};
 const WOKEN: &str = r#"#!/bin/sh
 printf '%s\n' '{"type":"thread.started","thread_id":"t1"}'
 printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"woken answer"}}'
+printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":30,"output_tokens":5}}'
 "#;
 
 /// A pi worker that serves any number of turns, each using 1234 tokens.
@@ -212,6 +213,17 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     assert!(wakes["cold_start_p50_ms"].as_i64().is_some(), "{wakes}");
     assert_eq!(stats["tasks"]["count"], json!(0));
     assert_eq!(stats["window_s"], json!(3600));
+    // The woken codex reported its tokens: they are in all, by model and woken, and under no
+    // supervisor. The agy that printed nothing reported none.
+    let tokens = &stats["tokens"];
+    let woken = json!({ "tasks": 0, "wakes": 1, "input": 70, "output": 5, "cached": 30, "cost_usd": null });
+    assert_eq!(tokens["woken"], woken, "{tokens}");
+    let mut by_model = woken.clone();
+    by_model["kind"] = json!("codex");
+    by_model["model"] = json!("");
+    assert_eq!(tokens["by_model"], json!([by_model]), "{tokens}");
+    assert_eq!(tokens["by_supervisor"], json!([]), "{tokens}");
+    assert_eq!((&tokens["wakes"], &tokens["input"]), (&json!(1), &json!(70)));
 
     // The tool answers one compact line; the CLI the same numbers, as JSON or to read.
     let call = json!({ "name": "comos_stats", "arguments": {} });
@@ -246,6 +258,8 @@ fn asks_between_two_endpoints_are_counted_by_live_session_and_woken() {
     has_line(&text, "  all           2 wakes ·    1 failed · p50 ");
     has_line(&text, "  codex         1 wakes ·    0 failed · p50 ");
     has_line(&text, "  cold start p50 ");
+    has_line(&text, "  codex default                    70 in ·      5 out ·     30 cached ·      -");
+    has_line(&text, "  woken turns                      70 in ·      5 out ·     30 cached ·      -");
     let bad = h.comos(&["stats", "--since", "soon"]);
     assert!(!bad.status.success(), "{bad:?}");
     let why = String::from_utf8_lossy(&bad.stderr).into_owned();

@@ -167,6 +167,10 @@ pub fn sections(report: &Value) -> Vec<Section> {
         let label = format!("under {}", root.unwrap_or("?"));
         token_lines.push(tokens_line(&label, row));
     }
+    // Woken turns are under no supervisor.
+    if count(&used["woken"]["wakes"]) > 0 {
+        token_lines.push(tokens_line("woken turns", &used["woken"]));
+    }
 
     let refusals = &report["refusals"];
     let refusal = |limit: &str| count(&refusals[limit]);
@@ -283,6 +287,7 @@ pub(crate) mod tests {
                     { "supervisor": "claude.comos.1", "tasks": 7, "input": 410_000, "output": 38_000, "cached": 2_950_000, "cost_usd": 4.2 },
                     { "supervisor": "human", "tasks": 1, "input": 2_000, "output": 500, "cached": 0, "cost_usd": null },
                 ],
+                "woken": { "tasks": 0, "wakes": 2, "input": 1_500, "output": 300, "cached": 9_000, "cost_usd": 0.02 },
             },
             "refusals": {
                 "hop_limit": 0, "depth_limit": 1, "supervisor_limit": 0, "machine_limit": 0,
@@ -314,6 +319,7 @@ pub(crate) mod tests {
             "  pi opencode-go/claude-haiku…  12.0k in ·   8.5k out ·  50.0k cached ·      -",
             "  under claude.comos.1         410.0k in ·  38.0k out ·   3.0M cached ·  $4.20",
             "  under human                    2.0k in ·    500 out ·      0 cached ·      -",
+            "  woken turns                    1.5k in ·    300 out ·   9.0k cached ·  $0.02",
             "  hop 0 · depth 1 · supervisor 0 · machine 0 · budget 2",
         ] {
             assert!(

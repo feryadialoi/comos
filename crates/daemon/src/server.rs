@@ -872,6 +872,7 @@ impl Daemon {
             .map_err(|e| e.to_string())?;
         self.wake_first_output(ask.id, job.kind, first_output);
         let stdout = String::from_utf8_lossy(&out.stdout);
+        self.wake_usage(ask.id, model.model.as_deref(), adapters::usage(job.kind, &stdout));
         adapters::parse(job.kind, &stdout).map_err(|e| {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let tail: String = stderr

@@ -370,6 +370,7 @@ tokens · by kind and model, and under each top supervisor
   pi opencode-go/claude-haiku…  12.0k in ·   8.5k out ·  50.0k cached ·      -
   under claude.comos.1         410.0k in ·  38.0k out ·   3.0M cached ·  $4.20
   under human                    2.0k in ·    500 out ·      0 cached ·      -
+  woken turns                    1.5k in ·    300 out ·   9.0k cached ·  $0.02
 
 refusals by limit
   hop 0 · depth 1 · supervisor 0 · machine 0 · budget 2
@@ -377,7 +378,8 @@ refusals by limit
 
 A row counts in the window it began in (created, queued or asked). Something still under way,
 or stored before a time was measured, is counted but is in no percentile. Tokens and cost are
-those of worker tasks, as each CLI reports them; a woken turn's usage is not measured. The
+those of worker tasks and woken turns, as each CLI reports them; a woken turn is under no
+supervisor, so it has its own `woken turns` row. The
 same report is the `s` view of `comos top` for the last hour, and the MCP tool `comos_stats`
 (`since`) gives it to an agent as compact JSON, so a supervisor can check its own cost.
 Measuring starts with the build that has it: an older database is kept as it is and what it
