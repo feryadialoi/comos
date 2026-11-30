@@ -495,7 +495,10 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
 `rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
-(decided 2026-11-28): workers keep test homes and notes there. Each automatic answer is an
+(decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
+commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
+(`edit_in_temp`) when the path, normalized and with its links resolved, stays in one of them,
+never under `~/.comos`; a link that leads out, or to nothing, is held. Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`

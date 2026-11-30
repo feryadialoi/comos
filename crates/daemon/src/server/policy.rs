@@ -173,15 +173,45 @@ fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
     if paths.is_empty() {
         return Decision::Ask("no path found in file edit detail".into());
     }
+    let mut rule = "edit_in_cwd";
     for raw in &paths {
-        if is_under_real_comos(raw, home) {
+        // Joined, so that a relative path which climbs out of cwd is judged by where it lands.
+        let target = cwd.join(expand_home(raw, home));
+        if is_under_real_comos(&target.to_string_lossy(), home) {
             return Decision::Ask(format!("path targets ~/.comos: {raw}"));
         }
-        if !path_inside_cwd(cwd, raw, home) {
+        if path_inside_cwd(cwd, raw, home) {
+            continue;
+        }
+        if !is_in_temp_dir(&target) {
             return Decision::Ask(format!("path outside cwd: {raw}"));
         }
+        rule = "edit_in_temp";
     }
-    Decision::Allow("edit_in_cwd".into())
+    Decision::Allow(rule.into())
+}
+
+/// Scratch space belongs to no project: workers keep test homes and notes there.
+const TEMP_DIRS: [&str; 4] = [
+    "/tmp",
+    "/private/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
+
+fn under_temp_dir(path: &Path) -> bool {
+    TEMP_DIRS.iter().any(|dir| path.starts_with(dir))
+}
+
+/// Whether a file edit of `path` lands in a temp directory. A write follows symlinks, so where
+/// the path leads has to be there too, not only how it is spelled. A link to nothing is refused,
+/// as writing through it creates a file wherever it points.
+fn is_in_temp_dir(path: &Path) -> bool {
+    let norm = lexical_normalize(path);
+    let dangling = norm.ancestors().any(|a| a.is_symlink() && !a.exists());
+    under_temp_dir(&norm)
+        && !dangling
+        && canonicalize_deepest(&norm).is_some_and(|real| under_temp_dir(&real))
 }
 
 fn decide_shell(cwd: &Path, detail: &str, hold: &[Regex], home: Option<&Path>) -> Decision {
@@ -677,18 +707,16 @@ fn is_allowed_system_path(raw: &str, home: Option<&Path>) -> bool {
     let home_base = home
         .map(lexical_normalize)
         .unwrap_or_else(|| PathBuf::from("/__home__"));
+    if under_temp_dir(&norm) {
+        // Dangerous commands there (rm -r of an absolute path) are still hold rules.
+        return true;
+    }
     let allowed = [
         PathBuf::from("/usr"),
         PathBuf::from("/bin"),
         PathBuf::from("/opt/homebrew"),
         home_base.join(".cargo"),
         home_base.join(".rustup"),
-        // Scratch space belongs to no project: workers keep test homes and notes there.
-        // Dangerous commands there (rm -r of an absolute path) are still hold rules.
-        PathBuf::from("/tmp"),
-        PathBuf::from("/private/tmp"),
-        PathBuf::from("/var/folders"),
-        PathBuf::from("/private/var/folders"),
     ];
     // The standard streams and the null device are where output goes, not files a command
     // reaches into.
@@ -838,7 +866,7 @@ mod tests {
 
         // NotebookEdit uses notebook_path.
         let nb_in = "/Users/tester/Project/comos/.comos/worktrees/w1/nb.ipynb";
-        let nb_out = "/tmp/nb.ipynb";
+        let nb_out = "/Users/tester/nb.ipynb";
         assert_allow(eval(
             "NotebookEdit",
             &json!({ "notebook_path": nb_in }).to_string(),
@@ -883,14 +911,76 @@ mod tests {
     }
 
     #[test]
+    fn edit_tools_may_write_in_the_temp_dirs() {
+        let write = |path: &str| eval("Write", &json!({ "file_path": path }).to_string());
+        for path in [
+            "/tmp/a/b.sh",
+            "/private/tmp/a/b.sh",
+            "/var/folders/x/T/y",
+            "/private/var/folders/x/T/y",
+        ] {
+            for tool in ["Write", "Edit"] {
+                let got = eval(tool, &json!({ "file_path": path }).to_string());
+                assert_eq!(got, Decision::Allow("edit_in_temp".into()), "{path}");
+            }
+        }
+        for path in [
+            "/etc/hosts",
+            "~/.ssh/config",
+            "/tmp/../etc/passwd",
+            "/var/folders/../../etc/passwd",
+            "/tmpfile",
+            "~/.comos/config.toml",
+        ] {
+            assert_ask(write(path));
+        }
+        // Every file of a change has to be allowed.
+        let both = json!({ "changes": { "/tmp/a": {}, "/etc/hosts": {} } });
+        assert_ask(eval("fileChange", &both.to_string()));
+        // A home in a temp directory still keeps its ~/.comos, by any spelling.
+        let home = Path::new("/tmp/home");
+        for path in ["~/.comos/x", "/tmp/home/.comos/x", "../home/.comos/x"] {
+            let detail = json!({ "file_path": path }).to_string();
+            let cwd = Path::new("/tmp/work");
+            let got = decide_with_home(cwd, "Write", &detail, &default_hold(), Some(home));
+            assert!(
+                matches!(&got, Decision::Ask(why) if why.contains("~/.comos")),
+                "{path}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_out_of_the_temp_dirs_is_held() {
+        let dir = tempfile::Builder::new()
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let link = |name: &str, to: &str| {
+            let at = dir.path().join(name);
+            std::os::unix::fs::symlink(to, &at).expect("symlink");
+            at
+        };
+        for path in [
+            link("etc", "/etc").join("hosts"),
+            link("hosts", "/etc/hosts"),
+            // Writing through a link to nothing creates its target.
+            link("dangling", "/etc/comos-no-such-file"),
+        ] {
+            assert_ask(eval("Write", &json!({ "file_path": path }).to_string()));
+        }
+        let plain = dir.path().join("new/file");
+        assert_allow(eval("Write", &json!({ "file_path": plain }).to_string()));
+    }
+
+    #[test]
     fn edit_tool_symlink_escape_and_macos_canonical_cwd() {
         let dir = tempfile::tempdir().expect("tempdir");
         let work = dir.path().join("work");
-        let outside = dir.path().join("outside");
+        // Not a temp directory, which a link may lead to.
+        let outside = Path::new("/etc");
         std::fs::create_dir_all(&work).expect("work");
-        std::fs::create_dir_all(&outside).expect("outside");
         let link = work.join("escape");
-        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        std::os::unix::fs::symlink(outside, &link).expect("symlink");
 
         let hold = default_hold();
         // Normal new file inside worktree is allowed.

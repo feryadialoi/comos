@@ -195,7 +195,7 @@ sequenceDiagram
 | Start a worker | `comos_spawn` with `kind`, `tier`, and `worktree: true` for its own branch under `<repo>/.comos/worktrees` |
 | Give it work | `comos_dispatch` with `prompt`; tasks queue while it is busy |
 | Prove it is done | `check`: a shell command run after the turn; a non-zero exit fails the task |
-| Let it work alone | `policy: "worktree"`: edits and commands inside its directory are approved; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
+| Let it work alone | `policy: "worktree"`: edits and commands inside its directory or the system temp directories are approved; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
 | Hear back | the result arrives as mail on thread = task id; `comos_wait` on it, no polling |
 | Change course | `comos_steer` mid-turn; `comos_cancel`, with `wrap_up` to commit WIP and write a handoff note first |
 | Hand it on | `comos_handover` to another worker or kind: wrap-up, then a new task with the note and the commit |
