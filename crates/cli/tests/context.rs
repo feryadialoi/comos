@@ -48,10 +48,14 @@ fn a_heavy_worker_warns_and_fresh_starts_a_new_session_in_its_directory() {
     .expect("config");
     let _guard = DaemonGuard::new(&home);
     let mut sup = Mcp::start(&home, "pi", "p", &work);
-    let old = sup.tool("comos_spawn", json!({ "kind": "claude", "cwd": work }))["name"]
-        .as_str()
-        .expect("name")
-        .to_owned();
+    let spawned = sup.tool("comos_spawn", json!({ "kind": "claude", "cwd": work }));
+    // The default tier is standard, and says nothing; deep says what it costs.
+    assert!(spawned.get("note").is_none(), "{spawned}");
+    let old = spawned["name"].as_str().expect("name").to_owned();
+    let deep = sup.tool("comos_spawn", json!({ "kind": "claude", "cwd": work, "tier": "deep" }));
+    let note = deep["note"].as_str().expect("a note on deep");
+    assert!(note.contains("5x standard") && note.contains("design"), "{deep}");
+    sup.tool("comos_kill", json!({ "worker": deep["name"] }));
     let state = |sup: &mut Mcp, task: &Value| {
         let got = sup.tool("comos_watch", json!({ "task": task, "timeout_s": 0 }));
         got["task"]["state"].as_str().unwrap_or("").to_owned()

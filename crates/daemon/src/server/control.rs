@@ -1112,7 +1112,17 @@ impl Daemon {
         if let Some(base) = &base {
             prepare_base(&repo_root(&cwd)?, base)?;
         }
-        to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)
+        let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
+        let mut out = to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)?;
+        // Said where the choice is made: the tier is most of a worker's cost.
+        if deep {
+            out["note"] = json!(
+                "tier deep runs the most capable and most costly model (Opus for claude, about \
+                 5x standard per token). Keep it for open design decisions and reviews; spawn \
+                 implementation, tests and research on standard, and log reading on fast."
+            );
+        }
+        Ok(out)
     }
 
     /// Start a new worker: name it, give it a worktree when asked, persist it, launch it.

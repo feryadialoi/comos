@@ -77,18 +77,22 @@ that answered you there, resumed with its context, so send only what is new.
 
 | Tier | For | Model class |
 |---|---|---|
-| `deep` | design, planning, review, hard debugging | Opus |
-| `standard` | ordinary coding | Sonnet |
-| `fast` | mechanical edits, lookups, quick checks | Haiku |
+| `standard` (the default) | implementation, fixes, tests, rebases, PRs, research | Sonnet |
+| `deep` | only an open design decision or a code review | Opus |
+| `fast` | running tests, reading logs, greps, mechanical edits | Haiku |
 
-`model` names an exact model and wins over `tier`.
+Deep costs about five times standard per token, and a worker pays it on every turn of every
+task it is given. Choose each worker's tier when you plan the work, not when you spawn it: a
+plan that says "all on Opus" is the costly mistake. `model` names an exact model and wins over
+`tier`.
 
 ## Supervise workers
 
 A worker is a persistent agent you drive across several tasks.
 
 1. `comos_spawn` with `kind` (and `tier`, `cwd`, `worktree`): returns its name, such as
-   `codex.myproject.w1`.
+   `codex.myproject.w1`. Leave `tier` at its default, standard, unless the task is a design
+   decision or a review (see Pick a tier).
 2. `comos_dispatch` with `worker` and `prompt`: returns a `task`.
 3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. The worker's
    mail arrives there as a `tell` when the task ends (first line `task <id> on <worker>: done`,

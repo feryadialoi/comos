@@ -551,7 +551,7 @@ fn tools() -> Value {
                 "expects": { "type": "string", "enum": ["json"], "description": "Answer as JSON data." },
                 "shape": text("Its shape, briefly."),
                 "deadline_s": { "type": "integer", "minimum": 1, "description": "Unanswered by then: fails with code timeout." },
-                "tier": tier("Model class: deep (Opus), standard, fast (Haiku)."),
+                "tier": tier("deep (Opus), standard (default), fast (Haiku)."),
                 "model": text("Exact model id; wins over tier."),
                 "wait_s": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Wait this long here for the reply." },
             }),
@@ -587,7 +587,7 @@ fn tools() -> Value {
             "Start a persistent worker you supervise; returns its name.",
             json!({
                 "kind": kind(),
-                "tier": tier("As in comos_ask."),
+                "tier": tier("Default standard; deep only to design or review."),
                 "model": s(),
                 "cwd": text("Default yours; with host, a dir there."),
                 "host": s(),
@@ -643,7 +643,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_cancel",
-            "Cancel a queued or running task; the worker stays.",
+            "Cancel a task; the worker stays.",
             json!({
                 "task": s(),
                 "wrap_up": flag("First the worker commits and writes a handoff note (task's handoff)."),
