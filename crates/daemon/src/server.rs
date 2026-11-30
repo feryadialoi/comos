@@ -203,6 +203,7 @@ pub async fn serve_in(
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
     daemon.restore_queued(queued_tasks);
+    daemon.spawn_metrics_pruning();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;

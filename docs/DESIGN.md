@@ -776,7 +776,7 @@ agent the compact JSON, so a supervisor can check its own cost under `tokens.by_
 **Old databases** migrate in place: the table and its indexes are created on open and nothing
 else changes. What was stored before has no measures and is not in the report; reading or
 answering it later measures nothing. The report covers this machine's daemon only; it does not
-cross the mesh. The table is not pruned.
+cross the mesh. Rows older than `[metrics] keep_days` are pruned (section 16.5).
 
 ### 16.4 Woken turns report their tokens (2026-11-30)
 
@@ -802,3 +802,14 @@ in section 16.3; `comos stats` prints a `woken turns` row when there are any.
 
 Not verified: whether agy's `input_tokens` includes its `cache_read_tokens`; both runs read no
 cache.
+
+### 16.5 Metrics retention (2026-11-30)
+
+`metrics` grew without end. `[metrics] keep_days` (default 30; 0 keeps every row) now bounds
+it: the daemon deletes the rows whose `at` (when the measure began) is more than that many days
+before its clock, when it starts and then once a day. It looks at its clock every hour and
+prunes when a day has passed since it last did, so a clock that jumps (a laptop that slept)
+prunes at the next look. Each `DELETE` takes at most 500 rows, oldest first, and lets go of the
+store lock before the next one, so a large first prune never holds up a call for long. Task
+events (`events`) are not touched, nor anything else; `comos stats` windows longer than
+`keep_days` report only what is kept.

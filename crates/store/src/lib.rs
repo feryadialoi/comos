@@ -849,6 +849,16 @@ impl Store {
         Ok(rows)
     }
 
+    /// Delete at most `batch` of the measures that began before `before`, oldest first, and
+    /// say how many went. Nothing else is touched: task events are kept.
+    pub fn prune_metrics(&self, before: OffsetDateTime, batch: u32) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM metrics WHERE seq IN
+                (SELECT seq FROM metrics WHERE at < ?1 ORDER BY at, seq LIMIT ?2)",
+            params![unix_ms(before), batch],
+        )?)
+    }
+
     pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
         self.metric_add(
             "message",
@@ -1682,6 +1692,35 @@ mod tests {
         let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
         let task = all.iter().find(|m| m.kind == "task").expect("task");
         assert_eq!(task.data, serde_json::json!({ "worker": "w", "started": 5 }));
+    }
+
+    #[test]
+    fn old_measures_are_pruned_in_batches_and_events_are_kept() {
+        let s = Store::open_in_memory().expect("open");
+        let day = OffsetDateTime::UNIX_EPOCH + time::Duration::days(100);
+        for n in 0..5 {
+            let at = day - time::Duration::days(10 - n);
+            let id = format!("old{n}");
+            s.metric_start("task", &id, at, &serde_json::json!({})).expect("old");
+        }
+        s.metric_start("task", "new", day, &serde_json::json!({})).expect("new");
+        let task = Uuid::now_v7();
+        let old = day - time::Duration::days(50);
+        s.add_event(Some(task), "w", "note", &serde_json::json!({}), None, old)
+            .expect("event");
+
+        // Two at a time, the oldest first; what began at `before` stays.
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 2);
+        let left = |s: &Store| -> Vec<String> {
+            let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+            all.into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(left(&s), ["old2", "old3", "old4", "new"]);
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 2);
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 1);
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 0);
+        assert_eq!(left(&s), ["new"]);
+        assert_eq!(s.events(task, 0, 10).expect("events").len(), 1);
     }
 
     #[test]

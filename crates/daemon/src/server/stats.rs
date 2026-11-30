@@ -52,6 +52,55 @@ fn window(since: &str) -> Result<i64, RpcError> {
     count.checked_mul(seconds).ok_or_else(bad)
 }
 
+/// Measures deleted under one hold of the store lock, so pruning never holds up a call for long.
+const PRUNE_BATCH: u32 = 500;
+
+/// How often the daemon looks at its clock to see whether a day has passed since it pruned.
+const PRUNE_CHECK: Duration = Duration::from_secs(3600);
+
+/// When the measures are pruned: at start, then once a day by the daemon's clock.
+#[derive(Default)]
+pub(super) struct Pruning {
+    last: Option<OffsetDateTime>,
+}
+
+impl Pruning {
+    /// Whether to prune at `now`; when so, `now` is the last time.
+    fn due(&mut self, now: OffsetDateTime) -> bool {
+        if self
+            .last
+            .is_some_and(|last| now - last < time::Duration::days(1))
+        {
+            return false;
+        }
+        self.last = Some(now);
+        true
+    }
+}
+
+/// Delete the measures older than `keep_days` before `now`, `batch` at a time with the lock let
+/// go between batches, and say how many went. `keep_days` 0 keeps all.
+fn prune_metrics(
+    store: &Mutex<Store>,
+    now: OffsetDateTime,
+    keep_days: u32,
+    batch: u32,
+) -> comos_store::Result<usize> {
+    if keep_days == 0 {
+        return Ok(0);
+    }
+    let before = now - time::Duration::days(i64::from(keep_days));
+    let mut pruned = 0;
+    loop {
+        let store = store.lock().unwrap_or_else(|p| p.into_inner());
+        let n = store.prune_metrics(before, batch)?;
+        pruned += n;
+        if n < batch as usize {
+            return Ok(pruned);
+        }
+    }
+}
+
 /// Whether a kind's headless CLI prints as it works, so the time to its first output says how
 /// long it took to start. claude and agy print one JSON document when the turn has ended.
 fn streams(kind: AgentKind) -> bool {
@@ -103,6 +152,30 @@ impl Daemon {
         if let Err(e) = done {
             eprintln!("comosd: could not measure {what}: {e}");
         }
+    }
+
+    /// Prune the measures past `[metrics] keep_days` now and then once a day, for as long as
+    /// the daemon runs (DESIGN.md section 16.5).
+    pub(super) fn spawn_metrics_pruning(self: &Arc<Self>) {
+        let keep_days = self.cfg.metrics.keep_days;
+        if keep_days == 0 {
+            return;
+        }
+        let d = self.clone();
+        tokio::spawn(async move {
+            let mut pruning = Pruning::default();
+            loop {
+                let now = (d.clock)();
+                if pruning.due(now) {
+                    match prune_metrics(&d.store, now, keep_days, PRUNE_BATCH) {
+                        Ok(0) => {}
+                        Ok(n) => eprintln!("comosd: pruned {n} measures over {keep_days} days old"),
+                        Err(e) => eprintln!("comosd: could not prune measures: {e}"),
+                    }
+                }
+                tokio::time::sleep(PRUNE_CHECK).await;
+            }
+        });
     }
 
     /// Measure what a worker event says about its task or approval. Every event passes here
@@ -557,6 +630,56 @@ mod tests {
             at,
             data,
         }
+    }
+
+    #[test]
+    fn measures_past_keep_days_are_pruned_at_start_and_once_a_day() {
+        let start = OffsetDateTime::UNIX_EPOCH + time::Duration::days(1000);
+        let hours = |n: i64| start + time::Duration::hours(n);
+        // The clock, set by hand: at start, and as the hourly checks see it.
+        let mut pruning = Pruning::default();
+        let due: Vec<bool> = [0, 1, 23, 24, 25, 47, 48]
+            .map(|h| pruning.due(hours(h)))
+            .into();
+        assert_eq!(due, [true, false, false, true, false, false, true]);
+
+        let store = Mutex::new(Store::open_in_memory().expect("store"));
+        let measure = |id: &str, days_ago: i64| {
+            let at = start - time::Duration::days(days_ago);
+            let s = store.lock().expect("store");
+            s.metric_start("task", id, at, &json!({})).expect("measure");
+        };
+        for n in 0..5 {
+            measure(&format!("old{n}"), 31 + n);
+        }
+        measure("kept", 29);
+        let task = Uuid::now_v7();
+        let long_ago = start - time::Duration::days(90);
+        let s = store.lock().expect("store");
+        s.add_event(Some(task), "w", "note", &json!({}), None, long_ago)
+            .expect("event");
+        drop(s);
+        let left = || -> Vec<String> {
+            let s = store.lock().expect("store");
+            let all = s
+                .metrics_since(OffsetDateTime::UNIX_EPOCH)
+                .expect("metrics");
+            all.into_iter().map(|m| m.id).collect()
+        };
+
+        // 0 keeps everything.
+        assert_eq!(prune_metrics(&store, start, 0, 2).expect("prune"), 0);
+        assert_eq!(left().len(), 6);
+        // 30 days: the five older ones go, two at a time, and the task event stays.
+        assert_eq!(prune_metrics(&store, start, 30, 2).expect("prune"), 5);
+        assert_eq!(left(), ["kept"]);
+        let s = store.lock().expect("store");
+        assert_eq!(s.events(task, 0, 10).expect("events").len(), 1);
+        drop(s);
+        // A day later by the clock, the one kept is 30 days old: not yet older than that.
+        assert_eq!(prune_metrics(&store, hours(24), 30, 2).expect("prune"), 0);
+        assert_eq!(prune_metrics(&store, hours(25), 30, 2).expect("prune"), 1);
+        assert!(left().is_empty());
     }
 
     #[test]

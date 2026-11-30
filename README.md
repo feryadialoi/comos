@@ -383,7 +383,8 @@ supervisor, so it has its own `woken turns` row. The
 same report is the `s` view of `comos top` for the last hour, and the MCP tool `comos_stats`
 (`since`) gives it to an agent as compact JSON, so a supervisor can check its own cost.
 Measuring starts with the build that has it: an older database is kept as it is and what it
-holds is not in the report.
+holds is not in the report. Measures are kept 30 days (`[metrics] keep_days` in
+`config.toml`, 0 keeps them all); older ones are dropped when the daemon starts and once a day.
 
 <details>
 <summary>Get notified yourself</summary>

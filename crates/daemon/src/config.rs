@@ -38,6 +38,9 @@
 //! # when there is one. Killed after 30 s.
 //! command = ["/home/me/bin/comos-notify"]
 //!
+//! [metrics]             # DESIGN.md section 16.5
+//! keep_days = 30        # drop measures older than this, at start and once a day (0 keeps all)
+//!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
@@ -169,10 +172,25 @@ impl Default for DaemonConfig {
     }
 }
 
+/// How long telemetry is kept (DESIGN.md section 16.5).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Days of `metrics` rows to keep; 0 keeps every row.
+    pub keep_days: u32,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        MetricsConfig { keep_days: 30 }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub daemon: DaemonConfig,
+    pub metrics: MetricsConfig,
     pub mesh: MeshConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,
@@ -369,5 +387,13 @@ mod tests {
         let disabled: Config = toml::from_str("[daemon]\nidle_exit_s = 0\n").expect("parse");
         assert_eq!(disabled.daemon.idle_exit_s, 0);
         assert!(toml::from_str::<Config>("[daemon]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn metrics_config_defaults_and_override() {
+        assert_eq!(Config::default().metrics.keep_days, 30);
+        let all: Config = toml::from_str("[metrics]\nkeep_days = 0\n").expect("parse");
+        assert_eq!(all.metrics.keep_days, 0);
+        assert!(toml::from_str::<Config>("[metrics]\nkeep = 1\n").is_err());
     }
 }
