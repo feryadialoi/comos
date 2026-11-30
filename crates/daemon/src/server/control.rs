@@ -2764,6 +2764,7 @@ mod tests {
                 queued: 1,
                 session: None,
                 usage: None,
+                context_tokens: None,
                 started_at: OffsetDateTime::now_utc(),
             },
             commands: mpsc::unbounded_channel().0,
