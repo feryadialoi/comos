@@ -25,7 +25,18 @@ pub fn compile_hold(patterns: &[String]) -> Result<Vec<Regex>, regex::Error> {
 }
 
 /// Decide whether a worker permission request may be allowed automatically under `worktree`.
-pub fn decide(cwd: &Path, tool: &str, detail: &str, hold: &[Regex]) -> Decision {
+/// A tool named in `allow_tools` (`[policy] allow_tools`, matched exactly) is allowed whatever
+/// it carries.
+pub fn decide(
+    cwd: &Path,
+    tool: &str,
+    detail: &str,
+    hold: &[Regex],
+    allow_tools: &[String],
+) -> Decision {
+    if allow_tools.iter().any(|allowed| allowed == tool) {
+        return Decision::Allow("allowed_tool".into());
+    }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
@@ -994,6 +1005,26 @@ mod tests {
             &hold,
             Some(test_home()),
         ));
+    }
+
+    #[test]
+    fn a_tool_in_allow_tools_is_allowed_by_its_exact_name() {
+        let allow = vec!["mcp__memoryos__commit_facts".to_owned()];
+        let decide_tool = |tool: &str, allow: &[String]| {
+            let detail = json!({ "facts": ["x"] }).to_string();
+            decide(test_cwd(), tool, &detail, &default_hold(), allow)
+        };
+        assert_eq!(
+            decide_tool("mcp__memoryos__commit_facts", &allow),
+            Decision::Allow("allowed_tool".into())
+        );
+        // Exactly: no prefix, no other case, no other tool of the same server.
+        assert_ask(decide_tool("mcp__memoryos__commit_facts_now", &allow));
+        assert_ask(decide_tool("mcp__memoryos__commit", &allow));
+        assert_ask(decide_tool("MCP__memoryos__commit_facts", &allow));
+        assert_ask(decide_tool("mcp__memoryos__recall_candidates", &allow));
+        // By default nothing is allowed by name.
+        assert_ask(decide_tool("mcp__memoryos__commit_facts", &[]));
     }
 
     #[test]

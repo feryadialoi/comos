@@ -146,3 +146,46 @@ fn a_workers_own_config_mcp_server_registers_as_the_worker() {
     assert_eq!(other.tool("comos_whoami", json!({}))["name"], json!("pi.proj.1"));
     assert_eq!(names(&d).len(), 2);
 }
+
+/// A claude-protocol worker that asks for `mcp__memoryos__commit_facts`, and once that is
+/// answered for `mcp__memoryos__forget`, and waits.
+const TOOL_ASKER: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+ask() { say '{"type":"control_request","request_id":"'"$1"'","request":{"subtype":"can_use_tool","tool_name":"'"$2"'","input":{"facts":["x"]}}}'; }
+read -r init
+say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+read -r prompt || exit 0
+say '{"type":"system","subtype":"init","session_id":"c1","model":"claude-haiku-5-5"}'
+ask a1 mcp__memoryos__commit_facts
+read -r answer || exit 0
+printf '%s\n' "$answer" > "$(dirname "$0")/answer"
+ask a2 mcp__memoryos__forget
+while read -r line; do :; done
+"#;
+
+#[test]
+fn a_tool_in_allow_tools_is_approved_and_recorded_as_allowed_tool() {
+    let config = "[policy]\nallow_tools = [\"mcp__memoryos__commit_facts\"]\n";
+    let d = Daemon::start(&[("claude", TOOL_ASKER)], config);
+    let worker = d.spawn("claude");
+    let params = json!({ "as": "human", "worker": worker, "prompt": "save", "policy": "worktree" });
+    let task = d.call("dispatch", params)["task"].clone();
+    // The second tool is not listed, so it is held: by then the first was answered.
+    let open = || d.call("approvals", json!({})).as_array().cloned().expect("approvals");
+    wait_for("the tool that is not listed to be held", || !open().is_empty());
+    let held = open();
+    assert_eq!(held.len(), 1, "{held:?}");
+    assert_eq!(held[0]["tool"], json!("mcp__memoryos__forget"), "{held:?}");
+
+    let watched = d.call("watch", json!({ "task": task }));
+    let events = watched["events"].as_array().expect("events");
+    let auto: Vec<&Value> = events.iter().filter(|e| e["kind"] == json!("approval_auto")).collect();
+    assert_eq!(auto.len(), 1, "{events:?}");
+    assert_eq!(auto[0]["data"]["rule"], json!("allowed_tool"), "{auto:?}");
+    assert_eq!(auto[0]["data"]["tool"], json!("mcp__memoryos__commit_facts"), "{auto:?}");
+    // The worker got an allow for it.
+    let answer = std::fs::read_to_string(d.home.parent().expect("base").join("answer"));
+    let answer: Value = serde_json::from_str(&answer.expect("the answer")).expect("json");
+    assert_eq!(answer["response"]["request_id"], json!("a1"), "{answer}");
+    assert_eq!(answer["response"]["response"]["behavior"], json!("allow"), "{answer}");
+}

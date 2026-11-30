@@ -1135,6 +1135,7 @@ impl Daemon {
                             &tool,
                             &full,
                             &self.policy_hold,
+                            &self.cfg.policy.allow_tools,
                         ) {
                             policy::Decision::Allow(rule) => {
                                 let _ = commands.send(Command::Answer {

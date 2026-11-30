@@ -496,7 +496,8 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
 `rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
-(decided 2026-11-28): workers keep test homes and notes there. Each automatic answer is an
+(decided 2026-11-28): workers keep test homes and notes there. `[policy] allow_tools = [...]`
+names tools allowed without asking, matched exactly (section 16). Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
@@ -693,3 +694,8 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   field) is now a read, rule `read`: allowed inside the worker's directory, the read-only system
   paths and the temp directories, and held elsewhere (`~/.ssh`, the real `~/.comos`). A tool
   named as an edit, or a request that is not a whole JSON object, is never a read.
+- **`[policy] allow_tools`.** Tool names the policy allows without asking, matched exactly (for
+  example `"mcp__memoryos__commit_facts"`), default none. The policy otherwise answers only file
+  and shell calls, so every memory or search tool of a worker went to its supervisor. An allowed
+  tool is an `approval_auto` event with the rule `allowed_tool`. The name is all that is
+  matched: listing a shell tool (`Bash`) would allow every command, hold rules included.

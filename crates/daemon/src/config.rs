@@ -41,6 +41,8 @@
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
 //! hold = ["\\bgit\\s+push\\b"]
+//! # Tool names allowed without asking under `policy: "worktree"`, matched exactly. Default none.
+//! allow_tools = ["mcp__memoryos__commit_facts", "mcp__memoryos__recall_candidates"]
 //! ```
 
 use std::collections::HashMap;
@@ -108,12 +110,15 @@ pub struct NotifyConfig {
 pub struct PolicyConfig {
     /// Regexes matched against shell commands; any match holds the request for the supervisor.
     pub hold: Vec<String>,
+    /// Tool names the policy allows without asking, matched exactly.
+    pub allow_tools: Vec<String>,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
             hold: default_hold_rules(),
+            allow_tools: Vec::new(),
         }
     }
 }
@@ -353,6 +358,12 @@ mod tests {
         let custom: Config =
             toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
         assert_eq!(custom.policy.hold, vec!["custom-rule"]);
+        assert!(def.policy.allow_tools.is_empty() && custom.policy.allow_tools.is_empty());
+        let tools: Config =
+            toml::from_str("[policy]\nallow_tools = [\"mcp__memoryos__commit_facts\"]\n")
+                .expect("parse");
+        assert_eq!(tools.policy.allow_tools, vec!["mcp__memoryos__commit_facts"]);
+        assert!(!tools.policy.hold.is_empty(), "the default hold rules stay");
         assert!(toml::from_str::<Config>("[policy]\nunknown = []\n").is_err());
     }
 

@@ -201,6 +201,14 @@ sequenceDiagram
 | Hand it on | `comos_handover` to another worker or kind: wrap-up, then a new task with the note and the commit |
 | See it all | `comos_status` (state, model, token usage), `comos_watch` for one task |
 
+The policy answers file and shell tools. Tools it should also allow without asking are named in
+`config.toml`, matched exactly, and each such answer is recorded with the rule `allowed_tool`:
+
+```toml
+[policy]
+allow_tools = ["mcp__memoryos__commit_facts", "mcp__memoryos__recall_candidates"]
+```
+
 Workers survive a daemon restart and resume their sessions. A worker runs in its own process
 group, so stopping it stops everything it started.
 
