@@ -173,6 +173,12 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     })
 }
 
+/// When a measure ended, as SQL over a `metrics` row, NULL while it has not: an ask when it was
+/// answered, an approval when it was answered, a wake or task when it ended. A tell, a reply
+/// and a refusal never end, so they count by their start. The same text as the expression of
+/// the `metrics_end` index, so that index serves it.
+const METRIC_END: &str = "CASE kind WHEN 'message' THEN json_extract(data, '$.replied') WHEN 'approval' THEN json_extract(data, '$.answered') ELSE json_extract(data, '$.ended') END";
+
 /// One measured thing, for `comos stats` (DESIGN.md section 16.3): a message, a wake, a task,
 /// an approval or a refusal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -289,6 +295,7 @@ CREATE TABLE IF NOT EXISTS metrics (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS metrics_id ON metrics (kind, id);
 CREATE INDEX IF NOT EXISTS metrics_at ON metrics (at);
+CREATE INDEX IF NOT EXISTS metrics_end ON metrics ((CASE kind WHEN 'message' THEN json_extract(data, '$.replied') WHEN 'approval' THEN json_extract(data, '$.answered') ELSE json_extract(data, '$.ended') END));
 CREATE TABLE IF NOT EXISTS outbox (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     id       TEXT NOT NULL UNIQUE,
@@ -830,11 +837,15 @@ impl Store {
         Ok(())
     }
 
-    /// What began at `since` or later, oldest first.
+    /// What is in the window from `since` on, oldest first: what ended at `since` or later
+    /// (see [`METRIC_END`]), and what has not ended and began at `since` or later.
     pub fn metrics_since(&self, since: OffsetDateTime) -> Result<Vec<Metric>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT kind, id, at, data FROM metrics WHERE at >= ?1 ORDER BY at, seq")?;
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT kind, id, at, data, seq FROM metrics WHERE at >= ?1 AND ({METRIC_END}) IS NULL
+             UNION ALL
+             SELECT kind, id, at, data, seq FROM metrics WHERE ({METRIC_END}) >= ?1
+             ORDER BY at, seq"
+        ))?;
         let rows = stmt
             .query_map(params![unix_ms(since)], |r| {
                 let data: String = r.get(3)?;
@@ -1679,7 +1690,7 @@ mod tests {
         s.insert(&far, "b.p.1@vps").expect("insert");
         assert_eq!(of(&s, far.id).data["remote"], true);
 
-        // Measures begin once, take what is added, and are read from a time on.
+        // Measures begin once and take what is added.
         s.metric_start("task", "t1", ask.created_at, &serde_json::json!({ "worker": "w" }))
             .expect("start");
         s.metric_start("task", "t1", read_at, &serde_json::json!({ "worker": "other" }))
@@ -1687,11 +1698,74 @@ mod tests {
         s.metric_add("task", "t1", &serde_json::json!({ "started": 5, "worker": "x" }))
             .expect("add");
         s.metric_add("task", "none", &serde_json::json!({ "started": 5 })).expect("add to none");
-        let later = s.metrics_since(ask.created_at + time::Duration::seconds(1)).expect("metrics");
-        assert!(later.iter().all(|m| m.kind == "message"), "{later:?}");
         let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
         let task = all.iter().find(|m| m.kind == "task").expect("task");
         assert_eq!(task.data, serde_json::json!({ "worker": "w", "started": 5 }));
+    }
+
+    #[test]
+    fn a_finished_measure_is_in_the_window_of_its_end_and_an_open_one_of_its_start() {
+        let s = Store::open_in_memory().expect("open");
+        let from = OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let (before, after) = (
+            from - time::Duration::hours(1),
+            from + time::Duration::hours(1),
+        );
+        let (ms_before, ms_after) = (unix_ms(before), unix_ms(after));
+        let rows = [
+            // Began before the window and ended in it: in.
+            ("task", "ended_in", before, serde_json::json!({ "ended": ms_after })),
+            ("wake", "woke_in", before, serde_json::json!({ "ended": ms_after })),
+            ("message", "replied_in", before, serde_json::json!({ "kind": "ask", "replied": ms_after })),
+            ("approval", "answered_in", before, serde_json::json!({ "answered": ms_after })),
+            // Ended at the window's first moment: in. Ended before it: out.
+            ("task", "ended_at_from", before, serde_json::json!({ "ended": unix_ms(from) })),
+            ("task", "ended_before", before, serde_json::json!({ "ended": ms_before })),
+            // Open: by its start.
+            ("task", "open_before", before, serde_json::json!({ "started": ms_before })),
+            ("task", "open_in", after, serde_json::json!({})),
+            ("approval", "asked_before", before, serde_json::json!({})),
+            // These never end: by their start.
+            ("message", "tell_before", before, serde_json::json!({ "kind": "tell" })),
+            ("message", "tell_in", after, serde_json::json!({ "kind": "tell" })),
+            ("refusal", "refused_in", after, serde_json::json!({})),
+            // A message's end is its reply, not an `ended` field.
+            ("message", "ask_open", before, serde_json::json!({ "kind": "ask", "ended": ms_after })),
+        ];
+        for (kind, id, at, data) in &rows {
+            s.metric_start(kind, id, *at, data).expect("measure");
+        }
+        let mut ids: Vec<String> = s
+            .metrics_since(from)
+            .expect("metrics")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        let want = [
+            "answered_in",
+            "ended_at_from",
+            "ended_in",
+            "open_in",
+            "refused_in",
+            "replied_in",
+            "tell_in",
+            "woke_in",
+        ];
+        assert_eq!(ids, want);
+
+        // Both halves are served by an index, the ended ones by the end's.
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT seq FROM metrics WHERE ({METRIC_END}) >= 0"
+            ))
+            .expect("plan")
+            .query_map([], |r| r.get::<_, String>(3))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan rows");
+        assert!(plan.iter().any(|p| p.contains("metrics_end")), "{plan:?}");
     }
 
     #[test]

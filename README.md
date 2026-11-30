@@ -376,8 +376,10 @@ refusals by limit
   hop 0 · depth 1 · supervisor 0 · machine 0 · budget 2
 ```
 
-A row counts in the window it began in (created, queued or asked). Something still under way,
-or stored before a time was measured, is counted but is in no percentile. Tokens and cost are
+Something finished counts in the window it ended in (answered or ended), something still
+under way in the one it began in (created, queued or asked), so a long task that ends today is
+in today's report. Something still under way, or stored before a time was measured, is counted
+but is in no percentile. Tokens and cost are
 those of worker tasks and woken turns, as each CLI reports them; a woken turn is under no
 supervisor, so it has its own `woken turns` row. The
 same report is the `s` view of `comos top` for the last hour, and the MCP tool `comos_stats`

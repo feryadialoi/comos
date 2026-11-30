@@ -3,7 +3,8 @@
 //!
 //! Every measure is one row of the store's `metrics` table: a message, a wake, a task, an
 //! approval or a refusal, with the time it began and, as they come, its later times. The
-//! report reads the rows that began in its window and counts them here.
+//! report reads the rows in its window (finished ones by their end, unfinished ones by their
+//! start) and counts them here.
 
 use std::collections::BTreeMap;
 
@@ -315,7 +316,7 @@ impl Daemon {
         Self::measured("wake", added);
     }
 
-    /// The report of what began in the window `since`, which the CLI, `comos top` and the
+    /// The report of what is in the window `since`, which the CLI, `comos top` and the
     /// `comos_stats` tool all show.
     pub(super) fn stats(&self, p: StatsParams) -> RpcResult {
         let since = p.since.as_deref().unwrap_or(DEFAULT_SINCE);

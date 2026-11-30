@@ -749,9 +749,10 @@ Where it is written:
   requests.
 
 **The report.** The daemon method `stats { since? }` (default `24h`; a number and `s`, `m`, `h`
-or `d`) reads the rows that began in the window and counts them in Rust. Percentiles are by
-nearest rank over the window. A row belongs to the window it began in. A row without the later
-time, as one still under way, is counted and is in no percentile.
+or `d`) reads the rows in the window and counts them in Rust. Percentiles are by nearest rank
+over the window. A row belongs to the window it ended in, or while it has not ended to the one
+it began in (section 16.6). A row without the later time, as one still under way, is counted
+and is in no percentile.
 
 - `asks`: `count`, `answered`, `errors`, `p50_ms` and `p95_ms` from ask to reply, and the same
   for `live` (a live session got it), `woken` and `remote`.
@@ -813,3 +814,18 @@ prunes at the next look. Each `DELETE` takes at most 500 rows, oldest first, and
 store lock before the next one, so a large first prune never holds up a call for long. Task
 events (`events`) are not touched, nor anything else; `comos stats` windows longer than
 `keep_days` report only what is kept.
+
+### 16.6 Window rule: finished by the end, unfinished by the start (2026-11-30)
+
+A report counted a row in the window it began in, so a task queued yesterday and done today
+was in no report of today, and its run time was missing from the percentiles of the window it
+finished in. Now `metrics_since(from)` returns what ended at `from` or later, and what has not
+ended and began at `from` or later. The end of a row is `replied` for a message (an ask's
+answer, an error too), `answered` for an approval, and `ended` for a wake or a task; tells,
+replies and refusals never end and count by their start. That end is one SQL expression
+(`METRIC_END` in the store), and an expression index `metrics_end` over it, created on open
+like the other indexes, serves the ended half of the query as `metrics_at` serves the other.
+
+Tests changed with the rule: the store test that read measures "from a time on" by their start
+now only checks that a measure begins once and takes what is added; a new store test covers
+the rule for each kind, the boundary and the index.
