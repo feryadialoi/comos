@@ -245,9 +245,16 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         "comos_send" | "comos_ask" => {
             let kind = if name == "comos_ask" { "ask" } else { "tell" };
             // A follow-up ask names its thread and may leave `to` out.
+            // Several targets come as a list or as one comma-separated string: a schema of
+            // one type is what every client takes.
             let to = match args.get("to") {
                 None if kind == "ask" && args.get("thread").is_some() => Value::Null,
-                _ => json!(str_arg(&args, "to")?),
+                Some(Value::Array(list)) => json!(list),
+                _ => {
+                    let to = str_arg(&args, "to")?;
+                    let many: Vec<&str> = to.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+                    if many.len() > 1 { json!(many) } else { json!(to) }
+                }
             };
             let p = json!({
                 "to": to,
@@ -277,7 +284,8 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         }
         "comos_wait" => {
             let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
-            let p = json!({ "thread": args.get("thread"), "timeout_s": timeout });
+            let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
+            let p = json!({ "thread": args.get("thread"), "timeout_s": timeout, "all": all });
             state.call_as("wait", p).await
         }
         "comos_inbox" => state.call_as("inbox", json!({})).await,
@@ -371,7 +379,7 @@ fn lean_mail(v: &Value, out: &mut Value) {
         out["messages"] = msgs.iter().map(lean_message).collect();
     }
     // Where the caller's open ask on the thread is (DESIGN.md section 5.1).
-    for k in ["state", "progress"] {
+    for k in ["state", "progress", "waiting_on"] {
         if let Some(x) = v.get(k) {
             out[k] = x.clone();
         }
@@ -420,6 +428,8 @@ fn lean(tool: &str, mut v: Value) -> Value {
             if v["woken"] == json!(true) {
                 out["woken"] = json!(true);
             }
+            // A fan-out: the targets that could not be asked, and why.
+            out["failed"] = v.get("failed").cloned().unwrap_or(Value::Null);
             lean_mail(&v, &mut out);
             v = out;
         }
@@ -480,13 +490,13 @@ fn tools() -> Value {
         tool("comos_whoami", "Your endpoint name, kind and project.", json!({}), &[]),
         tool(
             "comos_peers",
-            "Endpoints and whether each is live; with host, a paired machine's (send to their address).",
+            "Endpoints, live or not; with host, a paired machine's (use their address).",
             json!({ "kind": kind(), "project": s(), "host": s() }),
             &[],
         ),
         tool(
             "comos_send",
-            "Tell another agent something. No reply is expected and nobody is woken.",
+            "Tell an agent something: no reply expected, nobody woken.",
             json!({ "to": text("An address, as in comos_ask."), "text": s(), "refs": refs("As in comos_ask.") }),
             &["to", "text"],
         ),
@@ -494,7 +504,7 @@ fn tools() -> Value {
             "comos_ask",
             "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, or pending: then comos_wait on it.",
             json!({
-                "to": text("claude.comos.1, codex@comos, pi; pi@@vps on host vps."),
+                "to": text("claude.comos.1, codex@comos, pi, pi@@vps (host vps). Up to 5, comma-separated, for one thread."),
                 "text": s(),
                 "thread": text("Follow up there; to defaults to who answered you."),
                 "refs": refs("Instead of pasting: {path, lines?}, {commit} or {task}."),
@@ -506,8 +516,8 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Wait up to timeout_s (max 50, default 30) for messages to you, on thread if given; marks them read. pending=true: none yet (state, progress: where your ask is); call again.",
-            json!({ "thread": s(), "timeout_s": secs() }),
+            "Wait up to timeout_s (max 50, default 30) for messages to you (on thread, if given) and mark them read. pending=true: none yet; state, progress, waiting_on say where your asks are.",
+            json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end.") }),
             &[],
         ),
         tool("comos_inbox", "Unread messages to you, now; marks them read.", json!({}), &[]),
@@ -543,7 +553,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_dispatch",
-            "Give a worker a task (queued if busy); returns the task id. Mail when it ends or needs approval comes on thread = task id: comos_wait on it.",
+            "Give a worker a task (queued if busy); returns its id. Its mail (ended, needs approval) comes on thread = task id.",
             json!({
                 "worker": text("<worker>, or <worker>@<host>."),
                 "prompt": s(),
@@ -562,7 +572,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_watch",
-            "A task's events after cursor since (tool calls, approval_needed, turn_ended with the final text). Blocks up to timeout_s (max 50); pass back the returned cursor.",
+            "A task's events after cursor since (tool calls, approval_needed, turn_ended with final text); blocks up to timeout_s (max 50). Pass back the cursor.",
             json!({ "task": s(), "since": int(), "timeout_s": secs(), "host": s() }),
             &["task"],
         ),
@@ -595,7 +605,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_handover",
-            "Move an unfinished task to another worker: the old one commits and writes a handoff note, the new one gets prompt, note and commit. Keep answering the old task's approvals.",
+            "Move an unfinished task to another worker: the old one commits and writes a handoff note for the new one. Keep answering the old task's approvals.",
             json!({
                 "task": s(),
                 "to": text("A kind (spawned in the same directory) or a worker."),

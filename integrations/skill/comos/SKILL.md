@@ -47,6 +47,11 @@ takes `{path, lines?}` (a relative path is made absolute from your directory), `
 `{task}`. The receiver sees them as a short list under the text. A file ref to another machine
 arrives marked remote, since that agent cannot open it: quote what matters there.
 
+To ask several agents the same thing, give `to` up to 5 addresses, comma-separated: one
+thread, one ask each. `comos_wait` there returns replies as they come plus `waiting_on` (who is
+still open, and where); `all: true` waits until every ask has ended. `comos_ask` with `wait_s`
+and several targets waits for all of them.
+
 To go on with an exchange, `comos_ask` with `thread` (and no `to`): the ask goes to the agent
 that answered you there, resumed with its context, so send only what is new.
 

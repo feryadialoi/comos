@@ -397,3 +397,111 @@ fn refs_reach_the_receiver_as_short_lines_with_paths_made_absolute() {
     );
     assert_eq!(woken["messages"][0]["text"], json!("saw-ref"), "{woken}");
 }
+
+/// The texts of the messages in a wait answer, sorted.
+fn texts(r: &Value) -> Vec<String> {
+    let mut t: Vec<String> = r["messages"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|m| m["text"].as_str().map(str::to_owned)).collect())
+        .unwrap_or_default();
+    t.sort();
+    t
+}
+
+#[test]
+fn a_fan_out_asks_several_on_one_thread_and_waits_for_any_or_all() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let mut c = s.endpoint("opencode");
+    let answer = |m: &mut Mcp, text: &str| {
+        let id = m.tool("comos_inbox", json!({}))["messages"][0]["id"].clone();
+        m.tool("comos_reply", json!({ "message_id": id, "text": text }));
+    };
+
+    // Any: each reply as it comes, with what is still open.
+    let sent = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "codex.w.1, opencode.w.1", "text": "q" }),
+    );
+    assert_eq!(sent["to"], json!(["codex.w.1", "opencode.w.1"]), "{sent}");
+    let thread = sent["thread"].clone();
+    assert_eq!(
+        peek(&mut s.asker, &thread)["waiting_on"],
+        json!([{ "to": "codex.w.1", "state": "delivered" },
+               { "to": "opencode.w.1", "state": "delivered" }])
+    );
+    answer(&mut b, "from b");
+    let first = s
+        .asker
+        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+    assert_eq!(texts(&first), ["from b"]);
+    assert_eq!(
+        first["waiting_on"],
+        json!([{ "to": "opencode.w.1", "state": "delivered" }])
+    );
+    answer(&mut c, "from c");
+    let second = s
+        .asker
+        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+    assert_eq!(texts(&second), ["from c"]);
+    assert!(second.get("waiting_on").is_none(), "{second}");
+
+    // All: nothing until every ask has ended (or the timeout), then all of it at once.
+    let sent = s.asker.tool(
+        "comos_ask",
+        json!({ "to": ["codex.w.1", "opencode.w.1"], "text": "q2" }),
+    );
+    let thread = sent["thread"].clone();
+    answer(&mut b, "b2");
+    let partial = s
+        .asker
+        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 1, "all": true }));
+    assert_eq!(texts(&partial), ["b2"], "at the timeout, what came: {partial}");
+    assert_eq!(partial["waiting_on"][0]["to"], json!("opencode.w.1"));
+    answer(&mut c, "c2");
+    let rest = s
+        .asker
+        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50, "all": true }));
+    assert_eq!(texts(&rest), ["c2"]);
+}
+
+#[test]
+fn a_fan_out_with_wait_s_returns_every_reply_in_one_call() {
+    let mut s = Setup::new("");
+    let r = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude, claude", "text": "answer:same", "wait_s": 50 }),
+    );
+    assert_eq!(r["to"], json!(["claude.w.1", "claude.w.2"]), "{r}");
+    assert_eq!(texts(&r), ["same", "same"], "{r}");
+    assert!(r.get("pending").is_none() && r.get("waiting_on").is_none(), "{r}");
+}
+
+#[test]
+fn a_fan_out_reports_a_target_it_cannot_ask_and_keeps_the_rest() {
+    let mut s = Setup::new("");
+    let _b = s.endpoint("codex");
+    let sent = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "nobody.w.9, codex.w.1", "text": "q" }),
+    );
+    assert_eq!(sent["to"], json!(["codex.w.1"]), "{sent}");
+    let failed = &sent["failed"][0];
+    assert_eq!(failed["to"], json!("nobody.w.9"));
+    assert!(
+        failed["error"].as_str().is_some_and(|e| e.starts_with("unknown_endpoint: ")),
+        "{sent}"
+    );
+    let why = refused(
+        &mut s.asker,
+        "comos_ask",
+        json!({ "to": "pi, pi, pi, pi, pi, pi", "text": "q" }),
+    );
+    assert!(why.contains("at most 5 targets"), "{why}");
+    let why = refused(
+        &mut s.asker,
+        "comos_send",
+        json!({ "to": "codex.w.1, pi", "text": "q" }),
+    );
+    assert!(why.contains("only an ask"), "{why}");
+}

@@ -6,6 +6,35 @@ use comos_store::StoredMessage;
 
 use super::*;
 
+/// Most targets one fan-out ask has (DESIGN.md section 5.2).
+pub(super) const MAX_TARGETS: usize = 5;
+
+/// `to` of a send: one address, or several for a fan-out ask.
+#[derive(Clone, Deserialize)]
+#[serde(untagged)]
+pub(super) enum Targets {
+    One(String),
+    Many(Vec<String>),
+}
+
+impl Targets {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Targets::One(_) => 1,
+            Targets::Many(v) => v.len(),
+        }
+    }
+
+    /// The address when there is exactly one.
+    pub(super) fn one(&self) -> Option<&str> {
+        match self {
+            Targets::One(s) => Some(s),
+            Targets::Many(v) if v.len() == 1 => Some(&v[0]),
+            Targets::Many(_) => None,
+        }
+    }
+}
+
 /// A reply's `status` argument: `ok` (or none) is a plain answer.
 pub(super) fn reply_status(s: Option<&str>) -> Result<Option<ReplyStatus>, RpcError> {
     match s {
@@ -67,11 +96,90 @@ impl Daemon {
             .filter(|m| m.state.is_some_and(AskState::is_open))
             .collect();
         let mut out = serde_json::Map::new();
-        if let [one] = open.as_slice() {
+        let mut targets: Vec<&str> = asks.iter().map(|m| m.to_endpoint.as_str()).collect();
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.len() > 1 {
+            // Asks to several agents (a fan-out): each open one, by target.
+            let waiting: Vec<Value> = open
+                .iter()
+                .map(|m| {
+                    let mut w = json!({ "to": m.to_endpoint, "state": m.state });
+                    if let Some(p) = &m.progress {
+                        w["progress"] = json!(p);
+                    }
+                    w
+                })
+                .collect();
+            if !waiting.is_empty() {
+                out.insert("waiting_on".into(), json!(waiting));
+            }
+        } else if let [one] = open.as_slice() {
             out.insert("state".into(), json!(one.state));
             if let Some(p) = &one.progress {
                 out.insert("progress".into(), json!(p));
             }
+        }
+        Ok(out)
+    }
+
+    /// How many asks `caller` has open on `thread`.
+    pub(super) fn open_asks(&self, caller: &str, thread: Uuid) -> Result<usize, RpcError> {
+        Ok(self
+            .store()
+            .asks_from(thread, caller)
+            .map_err(store_err)?
+            .iter()
+            .filter(|m| m.state.is_some_and(AskState::is_open))
+            .count())
+    }
+
+    /// One ask to each of several targets, on one thread (DESIGN.md section 5.2). A target
+    /// that cannot be asked is reported in `failed`; the call fails only if none could be.
+    pub(super) fn fan_out(self: &Arc<Self>, p: SendParams) -> RpcResult {
+        let Some(Targets::Many(targets)) = p.to.clone() else {
+            return Err(RpcError::invalid_params("a fan-out has a list of targets"));
+        };
+        if p.kind != MessageKind::Ask {
+            return Err(RpcError::invalid_params("only an ask goes to several targets"));
+        }
+        if p.thread.is_some() {
+            return Err(RpcError::invalid_params("a follow-up goes to one target"));
+        }
+        if targets.len() > MAX_TARGETS {
+            return Err(RpcError::invalid_params(format!(
+                "at most {MAX_TARGETS} targets"
+            )));
+        }
+        let mut thread: Option<Uuid> = None;
+        let (mut to, mut failed, mut woken) = (Vec::new(), Vec::new(), false);
+        let mut first_error = None;
+        for t in targets {
+            let mut q = p.clone();
+            q.to = Some(Targets::One(t.clone()));
+            q.fan_thread = thread;
+            match self.send_now(q) {
+                Ok(sent) => {
+                    thread = thread.or_else(|| serde_json::from_value(sent["thread"].clone()).ok());
+                    woken |= sent["woken"] == json!(true);
+                    to.push(sent["to_endpoint"].clone());
+                }
+                Err(e) => {
+                    let why = match e.reason() {
+                        Some(code) => format!("{code}: {}", e.message),
+                        None => e.message.clone(),
+                    };
+                    failed.push(json!({ "to": t, "error": why }));
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        let Some(thread) = thread else {
+            return Err(first_error.unwrap_or_else(|| RpcError::invalid_params("no targets")));
+        };
+        let mut out = json!({ "thread": thread, "to_endpoint": to, "woken": woken });
+        if !failed.is_empty() {
+            out["failed"] = json!(failed);
         }
         Ok(out)
     }

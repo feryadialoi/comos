@@ -283,12 +283,16 @@ struct PeersParams {
     host: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct SendParams {
     #[serde(rename = "as")]
     caller: String,
-    /// Optional for a follow-up ask on `thread`: the endpoint that answered there.
-    to: Option<String>,
+    /// One address, or (an ask) up to 5 for one thread with an ask each. Optional for a
+    /// follow-up ask on `thread`: the endpoint that answered there.
+    to: Option<exchange::Targets>,
+    /// Set by a fan-out for its later asks: the thread its first ask started.
+    #[serde(skip)]
+    fan_thread: Option<Uuid>,
     /// An ask only: continue this thread (DESIGN.md section 5.2).
     thread: Option<Uuid>,
     kind: MessageKind,
@@ -325,6 +329,9 @@ struct WaitParams {
     thread: Option<Uuid>,
     #[serde(default)]
     timeout_s: u64,
+    /// On a thread: return only when every ask the caller has open there has ended.
+    #[serde(default)]
+    all: bool,
 }
 
 #[derive(Deserialize)]
@@ -552,12 +559,25 @@ impl Daemon {
 
     async fn send(self: &Arc<Self>, p: SendParams) -> RpcResult {
         let wait = (p.kind == MessageKind::Ask && p.wait_s > 0).then(|| (p.caller.clone(), p.wait_s));
-        let mut sent = self.send_now(p)?;
+        let fan = p.to.as_ref().is_some_and(|t| t.len() > 1);
+        let mut sent = if fan {
+            self.fan_out(p)?
+        } else {
+            self.send_now(p)?
+        };
         if let Some((caller, timeout_s)) = wait {
-            // The same wait as `wait` on that thread: woken by the reply, never polling.
+            // The same wait as `wait` on that thread: woken by the reply, never polling. A
+            // fan-out waits for all its asks.
             let thread = serde_json::from_value(sent["thread"].clone()).ok();
-            let got = self.wait(WaitParams { caller, thread, timeout_s }).await?;
-            for k in ["pending", "messages", "state", "progress"] {
+            let got = self
+                .wait(WaitParams {
+                    caller,
+                    thread,
+                    timeout_s,
+                    all: fan,
+                })
+                .await?;
+            for k in ["pending", "messages", "state", "progress", "waiting_on"] {
                 if let Some(v) = got.get(k) {
                     sent[k] = v.clone();
                 }
@@ -572,7 +592,13 @@ impl Daemon {
                 "send kind must be tell or ask; use reply",
             ));
         }
-        let (to, follows) = match (p.thread, p.to.as_deref()) {
+        let one = p.to.as_ref().and_then(exchange::Targets::one);
+        let (to, follows) = match (p.thread, one) {
+            (_, Some(to)) if p.fan_thread.is_some() => (
+                to.parse::<Address>()
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+                p.fan_thread.map(|t| (t, None)),
+            ),
             (Some(thread), to) if p.kind == MessageKind::Ask => {
                 let (to, follows) = self.follow_up(&p.caller, thread, to)?;
                 (to, Some((thread, follows)))
@@ -1027,6 +1053,17 @@ impl Daemon {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            // `all`: leave the replies until every open ask on the thread has ended.
+            if let (true, Some(thread)) = (p.all, p.thread)
+                && Instant::now() < deadline
+                && self.open_asks(&p.caller, thread)? > 0
+            {
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+                continue;
+            }
             // First what a nudge showed cut (DESIGN.md 16.1), whole; then the unread mail.
             let mut msgs = self.nudges.take_kept(&p.caller, p.thread);
             msgs.extend(
