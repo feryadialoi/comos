@@ -48,6 +48,12 @@ fn check(r: &Value, rounds: u64) {
         assert!(results[tool]["bytes"].as_u64() > Some(0), "{tool}: {r}");
     }
     assert!(r["tools_list"]["bytes"].as_u64() > Some(0), "{r}");
+    // Budgets (DESIGN.md section 16.1). Before the results were made lean, the same calls
+    // took 7996 bytes in total and a waited-for message 763.
+    let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");
+    assert!(bytes("comos_wait (1 message)") < 400, "{r}");
+    assert!(bytes("comos_ask (wait_s, reply)") < 480, "{r}");
+    assert!(r["tool_results_total_bytes"].as_u64() < Some(3600), "{r}");
 }
 
 #[test]

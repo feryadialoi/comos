@@ -91,7 +91,7 @@ fn hooks_hand_each_session_its_mail() {
     assert!(stdout.contains("ask from pi.q.1"), "{stdout}");
     assert!(stdout.contains("name a prime"), "{stdout}");
     let inbox = a.tool("comos_inbox", json!({}));
-    assert_eq!(inbox["messages"], json!([]), "{inbox}");
+    assert_eq!(inbox, json!({ "pending": true }), "{inbox}");
 
     // The ask the hook handed over is answered with comos_reply, as the text says.
     let id = stdout

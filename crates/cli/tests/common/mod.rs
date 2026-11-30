@@ -97,11 +97,14 @@ impl Mcp {
         }
     }
 
-    /// Call a tool and return its structured result, failing the test on a tool error.
+    /// Call a tool and return its result (the JSON in its text content), failing the test on a
+    /// tool error.
     pub fn tool(&mut self, name: &str, args: Value) -> Value {
         let r = self.request("tools/call", json!({ "name": name, "arguments": args }));
         assert_ne!(r["isError"], json!(true), "{name}: {r}");
-        r["structuredContent"].clone()
+        assert!(r.get("structuredContent").is_none(), "{name}: sent twice: {r}");
+        let text = r["content"][0]["text"].as_str().expect("text content");
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: not json ({e}): {text}"))
     }
 }
 

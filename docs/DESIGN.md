@@ -184,7 +184,8 @@ Found by running the real CLIs, not from docs:
   comosd refuses `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the sender
   gets one reply, and the wake prompt no longer shows the message id.
 - MCP requires `structuredContent` to be an object. Claude and Codex accepted an array; opencode
-  rejected it. Lists are now wrapped as `{"items": [...]}`.
+  rejected it. Lists were wrapped as `{"items": [...]}` until section 16.1 dropped
+  `structuredContent`: a result is now compact JSON in the text content only.
 - A woken turn gets `COMOS_ENDPOINT` (it registers under the name comosd gave it, so it is the same
   endpoint) and `COMOS_HOPS` (every send it makes carries the hop count, so wake chains stay bounded).
 
@@ -687,3 +688,17 @@ The byte counts are also checked by `crates/cli/tests/bench.rs`.
 - **One call instead of two.** `comos_ask` takes `wait_s` (0 to 50, default 0). The daemon's
   `send` then waits on the new thread exactly as `wait` does (woken by the reply, no polling) and
   returns the reply, or `pending: true` with the thread. A simple ask is one tool call.
+- **Lean tool results.** A result was pretty-printed JSON, sent twice (text content and
+  `structuredContent`). It is now sent once, as compact JSON in the text content, which is the
+  form every client reads: checked with this build on claude, codex and opencode (each read
+  `comos_whoami` and `comos_peers` back correctly); agy and pi load `comos mcp` from their user
+  config, so there the installed build was observed instead, and both hand the model the text
+  block. `comos mcp` also cuts each answer to what a model needs to act: null fields go; a
+  message keeps `id`, `thread`, `from`, `kind`, `text`, `created_at` to the second, and
+  `reply_to` only when set; `comos_wait` and `comos_inbox` answer `{"pending":true}` or the
+  messages; an ask answers `thread` and `to`, a tell `id` and `to`; peers lose their
+  timestamps; a worker loses `started_at`, `session`, `depth`, `root`, `project`, `kind` and
+  `effort`; `comos_watch` events lose `seq`, `task`, `worker` and `model`, and the task loses
+  its ids, timestamps and the final text when a `turn_ended` event in the same answer carries
+  it. The daemon's own answers are unchanged, so the CLI, `comos top` and paired hosts see
+  everything.

@@ -207,18 +207,12 @@ async fn handle(state: &State, id: Value, method: &str, params: Value) -> Value 
                 .cloned()
                 .unwrap_or_else(|| json!({}));
             let result = match call_tool(state, name, args).await {
-                Ok(v) => {
-                    // MCP requires structuredContent to be an object; wrap lists such as peers.
-                    let structured = if v.is_object() {
-                        v.clone()
-                    } else {
-                        json!({ "items": v })
-                    };
-                    json!({
-                        "content": [{ "type": "text", "text": pretty(&v) }],
-                        "structuredContent": structured,
-                    })
-                }
+                // Sent once, as compact JSON in the text content, which every MCP client reads.
+                // No structuredContent: it repeated the same bytes, and clients differ on it
+                // (opencode rejects one that is not an object).
+                Ok(v) => json!({
+                    "content": [{ "type": "text", "text": lean(name, v).to_string() }],
+                }),
                 Err(msg) => json!({
                     "content": [{ "type": "text", "text": msg }],
                     "isError": true,
@@ -259,7 +253,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "hops": state.cfg.hops,
                 "wait_s": if kind == "ask" { args.get("wait_s").and_then(Value::as_u64).unwrap_or(0) } else { 0 },
             });
-            state.call_as("send", p).await.map(summarize)
+            state.call_as("send", p).await
         }
         "comos_reply" => {
             let p = json!({
@@ -271,9 +265,9 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         "comos_wait" => {
             let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
             let p = json!({ "thread": args.get("thread"), "timeout_s": timeout });
-            state.call_as("wait", p).await.map(summarize)
+            state.call_as("wait", p).await
         }
-        "comos_inbox" => state.call_as("inbox", json!({})).await.map(summarize),
+        "comos_inbox" => state.call_as("inbox", json!({})).await,
         // Control plane (DESIGN.md 9.4): each maps to the daemon method of the same name.
         "comos_spawn" | "comos_dispatch" | "comos_steer" | "comos_approve" | "comos_cancel"
         | "comos_kill" | "comos_status" | "comos_watch" | "comos_handover" => {
@@ -289,26 +283,128 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
     r.map_err(|e| e.to_string())
 }
 
-/// Trim stored messages to what the model needs to read and answer them.
-fn summarize(mut v: Value) -> Value {
-    if let Some(msgs) = v.get_mut("messages").and_then(Value::as_array_mut) {
-        for m in msgs.iter_mut() {
-            *m = json!({
-                "id": m["id"],
-                "thread": m["thread"],
-                "reply_to": m.get("reply_to"),
-                "from": m["from"],
-                "kind": m["kind"],
-                "text": m["body"]["text"],
-                "created_at": m["created_at"],
-            });
-        }
+/// A timestamp to the second: `2026-11-30T02:20:08.842138Z` becomes `2026-11-30T02:20:08Z`.
+fn to_second(v: &mut Value) {
+    if let Some(t) = v.as_str()
+        && let (Some(dot), true) = (t.find('.'), t.ends_with('Z'))
+    {
+        *v = json!(format!("{}Z", &t[..dot]));
     }
-    v
 }
 
-fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_else(|_| v.to_string())
+fn remove(v: &mut Value, keys: &[&str]) {
+    if let Some(o) = v.as_object_mut() {
+        for k in keys {
+            o.remove(*k);
+        }
+    }
+}
+
+/// Drop every null field, at any depth: a null tells the model nothing.
+fn drop_nulls(v: &mut Value) {
+    match v {
+        Value::Object(o) => {
+            o.retain(|_, x| !x.is_null());
+            o.values_mut().for_each(drop_nulls);
+        }
+        Value::Array(a) => a.iter_mut().for_each(drop_nulls),
+        _ => {}
+    }
+}
+
+/// A stored message as the model needs it to read and answer: ids, thread, from, kind, text.
+fn lean_message(m: &Value) -> Value {
+    let mut at = m["created_at"].clone();
+    to_second(&mut at);
+    json!({
+        "id": m["id"],
+        "thread": m["thread"],
+        "reply_to": m.get("reply_to"),
+        "from": m["from"],
+        "kind": m["kind"],
+        "text": m["body"]["text"],
+        "created_at": at,
+    })
+}
+
+/// The answer of `wait` (also inside an ask that waited): the messages, or `pending: true`.
+fn lean_mail(v: &Value, out: &mut Value) {
+    if v["pending"] == json!(true) {
+        out["pending"] = json!(true);
+    } else if let Some(msgs) = v["messages"].as_array() {
+        out["messages"] = msgs.iter().map(lean_message).collect();
+    }
+}
+
+fn lean_worker(w: &mut Value) {
+    remove(w, &["started_at", "session", "depth", "root", "project", "kind", "effort"]);
+    if w["queued"] == json!(0) {
+        remove(w, &["queued"]);
+    }
+}
+
+/// `watch`: the events without what the caller already has (task, worker, model, seq: the
+/// cursor covers it), and the task without its final text when a `turn_ended` here carries it.
+fn lean_watch(v: &mut Value) {
+    let mut final_text = None;
+    if let Some(events) = v["events"].as_array_mut() {
+        for e in events {
+            remove(e, &["seq", "task", "worker", "model"]);
+            to_second(&mut e["at"]);
+            if e["kind"] == json!("turn_ended") {
+                final_text = Some(e["data"]["text"].clone());
+            }
+        }
+    }
+    let task = &mut v["task"];
+    remove(task, &["id", "created_at", "updated_at", "supervisor"]);
+    if task["approvals"] == json!("supervisor") {
+        remove(task, &["approvals"]);
+    }
+    if final_text.is_some_and(|t| t == task["result"]) || task["result"] == json!("") {
+        remove(task, &["result"]);
+    }
+}
+
+/// Cut a daemon answer down to what the model needs to act (DESIGN.md section 16.1). The
+/// daemon's own answers stay whole for the CLI, `comos top` and paired hosts.
+fn lean(tool: &str, mut v: Value) -> Value {
+    match tool {
+        "comos_send" | "comos_ask" => {
+            let mut out = json!({ "to": v["to_endpoint"], "host": v.get("host") });
+            // An ask starts its thread, so its id is the thread.
+            let key = if tool == "comos_ask" { "thread" } else { "id" };
+            out[key] = v[key].clone();
+            if v["woken"] == json!(true) {
+                out["woken"] = json!(true);
+            }
+            lean_mail(&v, &mut out);
+            v = out;
+        }
+        "comos_wait" | "comos_inbox" => {
+            let mut out = json!({});
+            lean_mail(&v, &mut out);
+            v = out;
+        }
+        "comos_reply" => v = json!({ "id": v["id"] }),
+        "comos_peers" => {
+            if let Some(peers) = v.as_array_mut() {
+                for p in peers {
+                    remove(p, &["registered_at", "last_seen", "session"]);
+                }
+            }
+        }
+        "comos_spawn" => lean_worker(&mut v),
+        "comos_status" => {
+            if let Some(workers) = v.as_array_mut() {
+                workers.iter_mut().for_each(lean_worker);
+            }
+        }
+        "comos_watch" => lean_watch(&mut v),
+        _ => {}
+    }
+    drop_nulls(&mut v);
+    v
 }
 
 fn ok(id: Value, result: Value) -> Value {

@@ -43,9 +43,9 @@ fn two_mcp_servers_ask_and_reply() {
         b.tool("comos_whoami", json!({}))["name"],
         json!("codex.demo.1")
     );
-    // Lists come back wrapped: MCP requires structuredContent to be an object.
+    // A list comes back as a list: the result is JSON text, sent once.
     let peers = a.tool("comos_peers", json!({}));
-    assert_eq!(peers["items"].as_array().map(Vec::len), Some(2), "{peers}");
+    assert_eq!(peers.as_array().map(Vec::len), Some(2), "{peers}");
 
     let sent = a.tool(
         "comos_ask",

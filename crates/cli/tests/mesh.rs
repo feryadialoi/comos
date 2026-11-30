@@ -96,7 +96,7 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
 
     // a lists the live endpoints on vps, each with the address to use from here.
     let peers = a.tool("comos_peers", json!({ "host": "vps" }));
-    let items = peers["items"].as_array().expect("items");
+    let items = peers.as_array().expect("list");
     assert!(
         items.iter().any(|p| p["address"] == json!("pi.q.1@vps")),
         "{peers}"
@@ -299,7 +299,9 @@ fn a_remote_spawn_is_limited_where_the_worker_runs_with_its_caller_as_a_root() {
     let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
     let args = json!({ "host": "vps", "kind": "claude", "cwd": dir.path() });
     // Depth 1 fits a max_depth of 1: the caller over there counts as 0.
-    let spawned = a.tool("comos_spawn", args.clone());
+    a.tool("comos_spawn", args.clone());
+    // The tool result leaves depth and root out; the daemon over there has them.
+    let spawned = &comos(&b_home, &["status"])[0];
     assert_eq!(spawned["depth"], json!(1), "{spawned}");
     assert_eq!(spawned["root"], json!("claude.p.1@mac"), "{spawned}");
     let said = refused(&mut a, "comos_spawn", args.clone());
@@ -319,7 +321,7 @@ fn a_remote_spawn_is_limited_where_the_worker_runs_with_its_caller_as_a_root() {
     );
     // Both were refused with the first worker still up.
     let status = a.tool("comos_status", json!({ "host": "vps" }));
-    let items = status["items"].as_array().expect("items");
+    let items = status.as_array().expect("list");
     assert_eq!(items.len(), 1, "{status}");
     assert_ne!(items[0]["state"], json!("exited"), "{status}");
 }
@@ -408,7 +410,7 @@ fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
 
     // mac sees none of the worker that vps's own human supervises, and cannot touch it.
     let before = a.tool("comos_status", json!({ "host": "vps" }));
-    assert_eq!(before["items"], json!([]), "{before}");
+    assert_eq!(before, json!([]), "{before}");
     for (tool, args) in [
         (
             "comos_dispatch",
@@ -435,9 +437,9 @@ fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
     assert_eq!(spawned["supervisor"], json!("claude.p.1@mac"));
 
     let seen = a.tool("comos_status", json!({ "host": "vps" }));
-    assert_eq!(names(&seen["items"], "name"), ["claude.own.w1@vps"]);
+    assert_eq!(names(&seen, "name"), ["claude.own.w1@vps"]);
     let one = a.tool("comos_status", json!({ "worker": "claude.own.w1@vps" }));
-    assert_eq!(names(&one["items"], "name"), ["claude.own.w1@vps"]);
+    assert_eq!(names(&one, "name"), ["claude.own.w1@vps"]);
     assert_eq!(
         names(&comos(&a_home, &["status", "--host", "vps"]), "name"),
         ["claude.own.w1@vps"]
