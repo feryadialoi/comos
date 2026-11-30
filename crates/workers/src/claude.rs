@@ -12,6 +12,12 @@
 //! meanwhile is either taken into that turn, at its next tool result, or run after it. With
 //! `--replay-user-messages` each is echoed (`isReplay`) when it is taken up, so such a `result`
 //! that comes before the echo is not the answer to it.
+//!
+//! Checked on 2026-11-30 (Haiku): `system` `background_tasks_changed` carries the whole list of
+//! the session's running background jobs (`tasks`, each with a `description`) whenever it
+//! changes, and an empty list once the last one has ended; the CLI's own `task-notification`
+//! turn follows. A turn that ends with jobs still running is the work going on, not done: the
+//! turn stays open, and the turn the CLI starts when they have ended is the one that ends it.
 
 use std::collections::HashMap;
 
@@ -36,6 +42,11 @@ pub struct Claude {
     session_cost: f64,
     /// Messages written that the CLI has not echoed as taken up.
     unseen: Vec<String>,
+    /// The session's running background jobs, by description.
+    background: Vec<String>,
+    /// A turn ended with background jobs running: it stays open until they have ended and the
+    /// CLI's own turn after them has ended too. Its text so far.
+    waiting: Option<String>,
 }
 
 impl Claude {
@@ -54,6 +65,8 @@ impl Claude {
             perms: HashMap::new(),
             session_cost: 0.0,
             unseen: Vec::new(),
+            background: Vec::new(),
+            waiting: None,
         }
     }
 
@@ -239,6 +252,18 @@ impl Protocol for Claude {
                     }
                 }
             }
+            Some("system") if str_at(&msg, "/subtype") == Some("background_tasks_changed") => {
+                self.background = msg
+                    .get("tasks")
+                    .and_then(Value::as_array)
+                    .map(|tasks| {
+                        tasks
+                            .iter()
+                            .map(|t| str_at(t, "/description").unwrap_or("a job").to_owned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+            }
             Some("system") if str_at(&msg, "/subtype") == Some("init") => {
                 if let Some(sid) = str_at(&msg, "/session_id") {
                     self.session = Some(sid.to_owned());
@@ -288,6 +313,22 @@ impl Protocol for Claude {
                     (false, true) => Outcome::Failed,
                     (false, false) => Outcome::Done,
                 };
+                // Done for now, with jobs still running: the turn stays open for them.
+                let open = self.turn.busy || self.waiting.is_some();
+                if outcome == Outcome::Done && open && !self.background.is_empty() {
+                    Usage::merge(&mut self.turn.usage, usage);
+                    if self.waiting.replace(text).is_none() {
+                        out.event(Event::Note {
+                            text: format!(
+                                "turn ended with {} background job(s) running, waiting for them: {}",
+                                self.background.len(),
+                                self.background.join("; ")
+                            ),
+                        });
+                    }
+                    return;
+                }
+                self.waiting = None;
                 if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.user(next, out);
                 }
@@ -300,6 +341,24 @@ impl Protocol for Claude {
         if !self.ready {
             self.backlog.push(cmd);
             return;
+        }
+        // Waiting for background jobs, the CLI runs no turn: a cancel ends the task now, and a
+        // steer or prompt starts the next turn at once.
+        if self.waiting.is_some() {
+            match cmd {
+                Command::Cancel => {
+                    let text = self.waiting.take().unwrap_or_default();
+                    self.turn.after = None;
+                    self.turn.end(Outcome::Cancelled, text, None, out);
+                    return;
+                }
+                Command::Prompt(t) | Command::Steer(t) => {
+                    self.waiting = None;
+                    self.user(t, out);
+                    return;
+                }
+                _ => {}
+            }
         }
         match cmd {
             Command::Prompt(t) => self.user(t, out),
@@ -458,6 +517,100 @@ mod tests {
         Step::Line(
             json!({ "type": "result", "subtype": "success", "is_error": false, "result": text }),
         )
+    }
+
+    /// The CLI's list of running background jobs, as a real run sends it.
+    fn jobs(descriptions: &[&str]) -> Step {
+        let tasks: Vec<Value> = descriptions
+            .iter()
+            .enumerate()
+            .map(|(i, d)| json!({ "task_id": format!("b{i}"), "task_type": "local_bash", "description": d }))
+            .collect();
+        Step::Line(json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks }))
+    }
+
+    /// A turn that ends with a background job running is not the task's end: the turn the CLI
+    /// starts once the job has ended is, with its text.
+    #[test]
+    fn a_turn_with_a_background_job_running_ends_when_the_job_has() {
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let (_, events) = run(
+            &mut p,
+            vec![
+                Step::Cmd(Command::Prompt("run the e2e test".into())),
+                ready(),
+                taken_up("run the e2e test"),
+                jobs(&["e2e flicker test"]),
+                result("The flicker test is running. Next I'll run it against dev."),
+            ],
+        );
+        assert!(ends(&events).is_empty(), "{events:?}");
+        assert!(p.is_busy(), "the task goes on while the job runs");
+        let note = events.iter().any(|e| matches!(e, Event::Note { text }
+            if text.contains("1 background job(s) running") && text.contains("e2e flicker test")));
+        assert!(note, "{events:?}");
+
+        // Its end, then the CLI's own turn about it.
+        let (_, events) = run(
+            &mut p,
+            vec![jobs(&[]), own_result("The flicker test passed against dev.")],
+        );
+        assert_eq!(
+            ends(&events),
+            [(Outcome::Done, "The flicker test passed against dev.")]
+        );
+        assert!(!p.is_busy());
+    }
+
+    #[test]
+    fn two_jobs_hold_the_turn_until_both_have_ended() {
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let (_, events) = run(
+            &mut p,
+            vec![
+                Step::Cmd(Command::Prompt("go".into())),
+                ready(),
+                taken_up("go"),
+                jobs(&["a", "b"]),
+                result("started both"),
+                jobs(&["b"]),
+                own_result("a is done, b still runs"),
+            ],
+        );
+        assert!(ends(&events).is_empty(), "{events:?}");
+        let (_, events) = run(&mut p, vec![jobs(&[]), own_result("both done")]);
+        assert_eq!(ends(&events), [(Outcome::Done, "both done")]);
+    }
+
+    #[test]
+    fn a_cancel_or_a_steer_while_waiting_for_jobs_acts_at_once() {
+        let waiting = || {
+            vec![
+                Step::Cmd(Command::Prompt("go".into())),
+                ready(),
+                taken_up("go"),
+                jobs(&["server"]),
+                result("started the server"),
+            ]
+        };
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        run(&mut p, waiting());
+        // No turn runs, so nothing would answer an interrupt: the task ends cancelled now.
+        let (writes, events) = run(&mut p, vec![Step::Cmd(Command::Cancel)]);
+        assert_eq!(
+            ends(&events),
+            [(Outcome::Cancelled, "started the server")]
+        );
+        assert!(!writes.iter().any(|w| w["request"]["subtype"] == json!("interrupt")));
+
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        run(&mut p, waiting());
+        let (writes, events) = run(&mut p, vec![Step::Cmd(Command::Steer("stop it".into()))]);
+        assert!(ends(&events).is_empty());
+        assert_eq!(writes.last().expect("write")["message"]["content"], json!("stop it"));
+        // The steer's turn ends the task when no job is left.
+        let (_, events) = run(&mut p, vec![taken_up("stop it"), jobs(&[]), result("stopped")]);
+        assert_eq!(ends(&events), [(Outcome::Done, "stopped")]);
     }
 
     fn ends(events: &[Event]) -> Vec<(Outcome, &str)> {
