@@ -305,7 +305,11 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             state.call_as("progress", p).await
         }
         "comos_wait" => {
-            let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
+            // wait_s, as comos_ask names it, is taken too: agents carry it over.
+            let timeout = ["timeout_s", "wait_s"]
+                .iter()
+                .find_map(|k| args.get(*k).and_then(Value::as_u64))
+                .unwrap_or(30);
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
             let p = json!({ "thread": args.get("thread"), "timeout_s": timeout, "all": all });
             state.call_as("wait", p).await
@@ -414,7 +418,7 @@ fn lean_mail(v: &Value, out: &mut Value) {
         out["messages"] = msgs.iter().map(lean_message).collect();
     }
     // Where the caller's open ask on the thread is (DESIGN.md section 5.1).
-    for k in ["state", "progress", "waiting_on"] {
+    for k in ["state", "progress", "answering", "waiting_on"] {
         if let Some(x) = v.get(k) {
             out[k] = x.clone();
         }
@@ -555,7 +559,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Wait up to timeout_s (max 50, default 30) for messages to you, on thread if given; marks them read. pending=true: none yet (see state, progress, waiting_on).",
+            "Wait up to timeout_s (max 50, default 30) for your mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
             json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end.") }),
             &[],
         ),

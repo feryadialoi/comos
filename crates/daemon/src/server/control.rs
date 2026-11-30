@@ -2414,6 +2414,7 @@ mod tests {
             nudges: nudge::NudgeState::default(),
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
+            answering: exchange::Answering::default(),
             policy_hold: Vec::new(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),

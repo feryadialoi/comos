@@ -48,6 +48,67 @@ impl Expired {
     }
 }
 
+/// What a woken turn is doing, by the ask it answers, so an asker can tell slow from stuck
+/// (`answering` in `comos_wait`). In memory: a turn does not outlive the daemon.
+#[derive(Default)]
+pub(super) struct Answering {
+    asks: Mutex<HashMap<Uuid, Activity>>,
+}
+
+struct Activity {
+    started: Instant,
+    /// The turn's last event, for a driver that reports them (warm answerers).
+    last: Option<Instant>,
+    doing: Option<String>,
+}
+
+/// Longest `doing` line, in characters.
+const DOING_MAX: usize = 120;
+
+impl Answering {
+    fn lock(&self) -> MutexGuard<'_, HashMap<Uuid, Activity>> {
+        self.asks.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(super) fn started(&self, ask: Uuid) {
+        let a = Activity {
+            started: Instant::now(),
+            last: None,
+            doing: None,
+        };
+        self.lock().insert(ask, a);
+    }
+
+    /// The turn did something; `doing` names it when it is a tool call.
+    pub(super) fn touch(&self, ask: Uuid, doing: Option<String>) {
+        if let Some(a) = self.lock().get_mut(&ask) {
+            a.last = Some(Instant::now());
+            if let Some(d) = doing {
+                a.doing = Some(d.chars().take(DOING_MAX).collect());
+            }
+        }
+    }
+
+    pub(super) fn ended(&self, ask: Uuid) {
+        self.lock().remove(&ask);
+    }
+
+    /// `{for_s, quiet_s?, doing?}` while a turn answers `ask`: how long it has run, how long
+    /// since its last event, and its last tool call.
+    pub(super) fn of(&self, ask: Uuid) -> Option<Value> {
+        let asks = self.lock();
+        let a = asks.get(&ask)?;
+        let mut v = json!({ "for_s": a.started.elapsed().as_secs() });
+        if let Some(last) = a.last {
+            v["quiet_s"] = json!(last.elapsed().as_secs());
+        }
+        if let Some(d) = &a.doing {
+            v["doing"] = json!(d);
+        }
+        Some(v)
+    }
+}
+
 /// Why a wake ended at its ask's deadline. It starts as a wall-clock timeout does, so the
 /// wake's measure counts it as `timeout` (stats::wake_ended).
 pub(super) const DEADLINE_PASSED: &str = "timed out: the ask's deadline passed";
@@ -191,6 +252,9 @@ impl Daemon {
                     if let Some(p) = &m.progress {
                         w["progress"] = json!(p);
                     }
+                    if let Some(a) = self.answering.of(m.envelope.id) {
+                        w["answering"] = a;
+                    }
                     w
                 })
                 .collect();
@@ -201,6 +265,9 @@ impl Daemon {
             out.insert("state".into(), json!(one.state));
             if let Some(p) = &one.progress {
                 out.insert("progress".into(), json!(p));
+            }
+            if let Some(a) = self.answering.of(one.envelope.id) {
+                out.insert("answering".into(), a);
             }
         }
         Ok(out)

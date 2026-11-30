@@ -71,6 +71,8 @@ struct Daemon {
     warm: warm::WarmState,
     /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
     expired: exchange::Expired,
+    /// What each woken turn is doing, by the ask it answers.
+    answering: exchange::Answering,
     /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
     policy_hold: Vec<regex::Regex>,
     /// Open client connections on the unix socket.
@@ -212,6 +214,7 @@ pub async fn serve_in(
         nudges: nudge::NudgeState::default(),
         warm: warm::WarmState::default(),
         expired: exchange::Expired::default(),
+        answering: exchange::Answering::default(),
         policy_hold,
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
@@ -648,7 +651,7 @@ impl Daemon {
                     all: fan,
                 })
                 .await?;
-            for k in ["pending", "messages", "state", "progress", "waiting_on"] {
+            for k in ["pending", "messages", "state", "progress", "answering", "waiting_on"] {
                 if let Some(v) = got.get(k) {
                     sent[k] = v.clone();
                 }
