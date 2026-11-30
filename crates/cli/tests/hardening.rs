@@ -1,0 +1,148 @@
+//! Fixes found while running ComOS on itself (DESIGN.md section 16). A real daemon, real git
+//! and shell scripts that speak a worker's protocol, no mocks.
+
+mod common;
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use comos_daemon::{Client, Paths};
+use serde_json::{Value, json};
+
+use common::{DaemonGuard, Mcp};
+
+/// A pi-protocol worker that ends every turn at once and stays up until its stdin closes.
+const WORKER: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r state
+say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1","model":{"id":"m","provider":"p"}}}'
+while read -r line; do
+  case "$line" in
+    *'"type":"prompt"'*)
+      say '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}'
+      say '{"type":"agent_settled","aborted":false}' ;;
+  esac
+done
+"#;
+
+/// A daemon of its own home, with `programs` as scripts (kind, body) and `config` added to its
+/// config file.
+struct Daemon {
+    _dir: tempfile::TempDir,
+    home: PathBuf,
+    cwd: PathBuf,
+    rt: tokio::runtime::Runtime,
+    client: Client,
+    // Dropped before `dir`, which holds the lock file it reads.
+    guard: Option<DaemonGuard>,
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        self.guard.take();
+    }
+}
+
+impl Daemon {
+    fn start(programs: &[(&str, &str)], config: &str) -> Daemon {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Canonical, as the daemon and git see it (`/var` is a link on macOS).
+        let base = dir.path().canonicalize().expect("canonical tempdir");
+        let home = base.join("h");
+        let cwd = base.join("proj");
+        std::fs::create_dir_all(&home).expect("create home");
+        std::fs::create_dir_all(&cwd).expect("create cwd");
+        let mut text = format!("[wake]\nenabled = false\n\n{config}\n[programs]\n");
+        for (kind, body) in programs {
+            let path = base.join(format!("{kind}.sh"));
+            std::fs::write(&path, body).expect("write script");
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&path, mode).expect("chmod");
+            text.push_str(&format!("{kind} = \"{}\"\n", path.display()));
+        }
+        std::fs::write(home.join("config.toml"), text).expect("write config");
+        let guard = DaemonGuard::new(&home);
+        let daemon = Daemon {
+            client: Client::new(Paths::new(&home)),
+            rt: tokio::runtime::Runtime::new().expect("runtime"),
+            _dir: dir,
+            home,
+            cwd,
+            guard: Some(guard),
+        };
+        let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+        daemon
+            .rt
+            .block_on(comos_daemon::ensure_running(&Paths::new(&daemon.home), exe))
+            .expect("start daemon");
+        daemon
+    }
+
+    fn call(&self, method: &str, params: Value) -> Value {
+        self.rt
+            .block_on(self.client.call(method, params))
+            .unwrap_or_else(|e| panic!("{method}: {e}"))
+    }
+
+    fn spawn(&self, kind: &str) -> String {
+        let params = json!({ "as": "human", "kind": kind, "cwd": self.cwd });
+        name_of(&self.call("spawn", params)["name"])
+    }
+
+    fn peers(&self) -> Vec<Value> {
+        self.call("peers", json!({})).as_array().cloned().expect("peers")
+    }
+}
+
+fn name_of(value: &Value) -> String {
+    value.as_str().expect("a string").to_owned()
+}
+
+fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what} did not happen");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// agy starts the comos server of its own config, not the one the driver names per session
+/// (seen with a real agy worker on 2026-11-30), so that server gets only `COMOS_WORKER`.
+#[test]
+fn a_workers_own_config_mcp_server_registers_as_the_worker() {
+    let d = Daemon::start(&[("pi", WORKER)], "");
+    let worker = d.spawn("pi");
+    let names = |d: &Daemon| -> Vec<(String, bool)> {
+        let all = d.peers();
+        all.iter()
+            .map(|e| (name_of(&e["name"]), e["live"] == json!(true)))
+            .collect()
+    };
+
+    let mut own = Mcp::start_in_worker(&d.home, "pi", &d.cwd, &worker, None);
+    assert_eq!(own.tool("comos_whoami", json!({}))["name"], json!(worker));
+    assert_eq!(names(&d), [(worker.clone(), true)]);
+
+    // An agent that starts both servers: the second shares the name, and takes no new one.
+    let mut session = Mcp::start_in_worker(&d.home, "pi", &d.cwd, &worker, Some(&worker));
+    assert_eq!(session.tool("comos_whoami", json!({}))["name"], json!(worker));
+    assert_eq!(names(&d), [(worker.clone(), true)]);
+
+    // The second ending leaves the endpoint live: it was never its own.
+    drop(session);
+    let mut session = Mcp::start_in_worker(&d.home, "pi", &d.cwd, &worker, Some(&worker));
+    assert_eq!(session.tool("comos_whoami", json!({}))["name"], json!(worker));
+    assert_eq!(names(&d), [(worker.clone(), true)]);
+
+    // When the first ends, the one left takes the name over with its next call.
+    drop(own);
+    wait_for("the endpoint going idle", || names(&d) == [(worker.clone(), false)]);
+    session.tool("comos_inbox", json!({}));
+    assert_eq!(names(&d), [(worker.clone(), true)]);
+
+    // A session's server in the same folder is still a session of its own.
+    let mut other = Mcp::start(&d.home, "pi", "proj", &d.cwd);
+    assert_eq!(other.tool("comos_whoami", json!({}))["name"], json!("pi.proj.1"));
+    assert_eq!(names(&d).len(), 2);
+}

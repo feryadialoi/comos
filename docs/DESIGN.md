@@ -287,6 +287,7 @@ Findings from the real runs:
   them with `--permission-prompt-tool stdio`.
 - agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
   worker has the comos tools without any user config. pi still needs `pi mcp add` (phase 2).
+  agy starts the `comos` server of its own config instead when it has one (section 16).
 - Workers are stored and resumed with their sessions after a daemon restart (section 9.6).
 
 Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
@@ -673,3 +674,17 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
 | 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |
+
+## 16. Hardening
+
+Fixes found while running ComOS on itself (built 2026-11-30).
+
+- **One endpoint per worker.** A worker's `comos mcp` registers under the worker's name. The
+  drivers name it with `COMOS_ENDPOINT` (claude in `--mcp-config`, codex in `-c mcp_servers`,
+  ACP in the session's `mcpServers`). An agent may start the server of its own config instead:
+  a real agy worker runs only that one, which gets no `COMOS_ENDPOINT` and so showed up as a
+  second, session endpoint named after the folder (`agy.<folder>.1`). `comos mcp` now falls
+  back to the `COMOS_WORKER` it inherits. When a worker's agent starts both servers, the second
+  registers with `share` and gets the live endpoint instead of a new name; the endpoint stays
+  live while the first is up, and the one left takes the name over with its next call.
+

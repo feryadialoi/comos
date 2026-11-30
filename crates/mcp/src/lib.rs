@@ -34,6 +34,9 @@ pub struct Config {
     pub cwd: Option<String>,
     /// Name comosd gave a woken turn (COMOS_ENDPOINT), claimed at registration.
     pub endpoint: Option<String>,
+    /// Whether this server runs inside a worker (COMOS_WORKER): `endpoint` is then the worker,
+    /// and a second server of that worker shares the name instead of taking a new one.
+    pub worker: bool,
     /// Hops this turn inherits (COMOS_HOPS); every send from it carries them.
     pub hops: u8,
 }
@@ -60,6 +63,7 @@ impl State {
                 "session": self.cfg.session,
                 "cwd": self.cfg.cwd,
                 "name": self.cfg.endpoint,
+                "share": self.cfg.worker,
                 "pids": comos_daemon::lineage::ancestry(),
             }),
         )
