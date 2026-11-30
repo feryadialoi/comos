@@ -814,12 +814,16 @@ fn card_lines(app: &App, node: usize, now: i64) -> ([(String, Style); 3], String
     ([state, model, usage], total)
 }
 
-/// A worker's latest turns as a sparkline, and its total tokens.
+/// A worker's latest turns as a sparkline, its total tokens, and its context where known.
 pub(super) fn usage_text(app: &App, name: &str) -> String {
-    let spent = app
-        .worker(name)
+    let worker = app.worker(name);
+    let mut spent = worker
         .filter(|w| w.usage.is_some())
         .map_or_else(|| "no usage yet".into(), |w| layout::tokens(w.tokens()));
+    // What each further turn reads again: the cost of giving this worker more work.
+    if let Some(ctx) = worker.and_then(|w| w.context_tokens) {
+        spent = format!("{spent} · ctx {}", layout::tokens(ctx));
+    }
     let turns = app.history.get(name).map(|h| h.turns.iter().copied());
     let spark = turns.map(layout::sparkline).unwrap_or_default();
     if spark.is_empty() {

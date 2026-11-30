@@ -49,6 +49,8 @@ pub struct Acp {
     billed: f64,
     /// Tool calls announced `pending`, whose input is not whole yet: (call id, name, input).
     calls: Vec<(String, String, String)>,
+    /// Narration streamed since the last tool call, reported as one paragraph at the next.
+    said: String,
 }
 
 impl Acp {
@@ -72,6 +74,7 @@ impl Acp {
             session_cost: None,
             billed: 0.0,
             calls: Vec::new(),
+            said: String::new(),
         }
     }
 
@@ -79,6 +82,7 @@ impl Acp {
     /// call with only `{"cwd": ...}`) and sends the command in a later `tool_call_update`, so
     /// such a call waits for that update.
     fn tool_call(&mut self, u: &Value, out: &mut Out) {
+        self.flush_said(out);
         let name = str_at(u, "/title")
             .or_else(|| str_at(u, "/name"))
             .unwrap_or("tool")
@@ -89,6 +93,15 @@ impl Acp {
                 self.calls.push((id.to_owned(), name, detail));
             }
             _ => out.event(Event::Tool { name, detail }),
+        }
+    }
+
+    /// Report the narration streamed since the last tool call, if any.
+    fn flush_said(&mut self, out: &mut Out) {
+        let text = std::mem::take(&mut self.said);
+        let text = text.trim();
+        if !text.is_empty() {
+            out.event(Event::Said { text: text.to_owned() });
         }
     }
 
@@ -300,6 +313,7 @@ impl Acp {
                 self.become_ready(out);
             }
             Pending::Prompt => {
+                self.flush_said(out);
                 let text = std::mem::take(&mut self.turn.text);
                 let outcome = match (&error, str_at(msg, "/result/stopReason")) {
                     (Some(_), _) => Outcome::Failed,
@@ -425,6 +439,7 @@ impl Protocol for Acp {
                     Some("agent_message_chunk") => {
                         if let Some(t) = str_at(&u, "/content/text") {
                             self.turn.text.push_str(t);
+                            self.said.push_str(t);
                         }
                     }
                     Some("usage_update") => {

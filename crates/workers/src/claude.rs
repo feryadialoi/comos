@@ -244,11 +244,29 @@ impl Protocol for Claude {
                     .cloned()
                     .unwrap_or_default();
                 for b in blocks {
-                    if str_at(&b, "/type") == Some("tool_use") {
-                        out.event(Event::Tool {
+                    match str_at(&b, "/type") {
+                        Some("tool_use") => out.event(Event::Tool {
                             name: str_at(&b, "/name").unwrap_or("tool").to_owned(),
                             detail: b.get("input").map(compact).unwrap_or_default(),
-                        });
+                        }),
+                        Some("text") => {
+                            let text = str_at(&b, "/text").unwrap_or("").trim();
+                            if !text.is_empty() {
+                                out.event(Event::Said { text: text.to_owned() });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // Each model call's input, the whole context it read: fresh, cached and
+                // written to the cache.
+                if let Some(u) = msg.pointer("/message/usage") {
+                    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+                    let tokens = n("input_tokens")
+                        + n("cache_read_input_tokens")
+                        + n("cache_creation_input_tokens");
+                    if tokens > 0 {
+                        out.event(Event::Context { tokens });
                     }
                 }
             }

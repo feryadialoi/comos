@@ -47,8 +47,80 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) 
     footer(buf, foot, app, now);
 }
 
-/// One event as a row, and for a failed check the end of its output under it.
-fn event_rows(app: &App, event: &FeedEvent, worker: &WorkerRow) -> Vec<Pieces> {
+/// How an agent's own interface shows its work: the bullet before what it says and does, and
+/// how it words a tool call. Inside a worker, Claude reads like Claude Code, Codex like
+/// Codex, agy like agy; the others keep their ComOS mark.
+struct Voice {
+    bullet: &'static str,
+    /// `Bash(cargo test)` as Claude Code words it, `Ran cargo test` as Codex and agy do.
+    call: fn(tool: &str, detail: &str) -> String,
+}
+
+fn shell_tool(tool: &str) -> bool {
+    matches!(
+        tool.to_lowercase().as_str(),
+        "bash" | "shell" | "command" | "run_command" | "execute" | "terminal" | "run_shell_command"
+    )
+}
+
+fn voice(worker: &str) -> Voice {
+    match worker.split('.').next().unwrap_or("") {
+        "claude" => Voice {
+            bullet: "●",
+            call: |tool, detail| format!("{tool}({detail})"),
+        },
+        "codex" | "agy" => Voice {
+            bullet: if worker.starts_with("codex") { "•" } else { "●" },
+            call: |tool, detail| match shell_tool(tool) {
+                true => format!("Ran {detail}"),
+                false => format!("Called {tool} {detail}"),
+            },
+        },
+        _ => Voice {
+            bullet: crate::events::agent(worker).0,
+            call: |tool, detail| format!("{tool} {detail}"),
+        },
+    }
+}
+
+/// A paragraph after the time: the bullet on its first row, then the text wrapped under it.
+fn paragraph(app: &App, at: &str, bullet: (String, Style), text: &str, style: Style, width: usize) -> Vec<Pieces> {
+    let lines = request::wrap(&one_line(text), width.saturating_sub(12).max(8));
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            let lead = match i {
+                0 => (format!("{}  ", clock(app, at)), dim()),
+                _ => (" ".repeat(10), dim()),
+            };
+            let mark = match i {
+                0 => bullet.clone(),
+                _ => ("  ".to_owned(), Style::new()),
+            };
+            vec![lead, mark, (line, style)]
+        })
+        .collect()
+}
+
+/// One event as rows. What the worker said and the tools it called read as its own interface
+/// shows them (see [`Voice`]), whole and wrapped; the rest, ComOS's own events, as a badge and
+/// a line, a failed check with the end of its output under it.
+fn event_rows(app: &App, event: &FeedEvent, worker: &WorkerRow, width: usize) -> Vec<Pieces> {
+    let voice = voice(&worker.name);
+    let (_, kind_style) = mark(&worker.name);
+    if event.kind == "said" {
+        let text = event.data["text"].as_str().unwrap_or("").trim();
+        let bullet = (format!("{} ", voice.bullet), bold());
+        return paragraph(app, &event.at, bullet, text, Style::new(), width);
+    }
+    if event.kind == "tool" {
+        let (_, _, detail) = event_words(event, Some(&worker.cwd));
+        let detail = one_line(&detail);
+        let (tool, rest) = detail.split_once(' ').unwrap_or((detail.as_str(), ""));
+        let bullet = (format!("{} ", voice.bullet), kind_style);
+        return paragraph(app, &event.at, bullet, &(voice.call)(tool, rest), Style::new(), width);
+    }
     let (badge, color, detail) = event_words(event, Some(&worker.cwd));
     let mut rows = vec![vec![
         (clock(app, &event.at), dim()),
@@ -127,7 +199,7 @@ fn worker_view(
     let events: Vec<Pieces> = app
         .inside_events(name, task.as_deref())
         .into_iter()
-        .flat_map(|e| event_rows(app, e, worker))
+        .flat_map(|e| event_rows(app, e, worker, width))
         .collect();
     // Rows for the events: the head and a blank row above, the held command below.
     let room = height.saturating_sub(2 + bottom.len());
@@ -217,6 +289,8 @@ mod tests {
     use crate::top::draw::tests::{has, look, render};
     use crate::top::focus::tests::{two_supervisors, with_asks};
     use crate::top::state::tests::*;
+    use serde_json::json;
+
     use crate::top::state::{Action, Mode, NodeId, View};
 
     #[test]
@@ -228,7 +302,7 @@ mod tests {
         has(&frame, "╭─ ✻ claude.comos.w1 · claude-sonnet-5-5 · ● busy 19m00s ·");
         has(&frame, "worker of human");
         has(&frame, "│ task task-lead-0001 ─ \"Prompt of task-lead-0001\"");
-        has(&frame, "tool          Bash cargo clippy");
+        has(&frame, "● Bash(cargo clippy)");
         // A failed check, with the end of its output under it.
         has(&frame, "check failed  1 test failed");
         has(&frame, "└ running 3 tests");
@@ -244,6 +318,49 @@ mod tests {
         assert_eq!(app.inside, None);
         assert_eq!(app.focus.as_deref(), Some("human"));
         assert_eq!(app.selected, Some(NodeId::Worker("claude.comos.w1".into())));
+    }
+
+    #[test]
+    fn each_agent_reads_as_its_own_interface_with_its_narration_whole() {
+        use crate::top::state::FeedEvent;
+        let said = |worker: &str, seq: i64, kind: &str, data: serde_json::Value| FeedEvent {
+            seq,
+            task: None,
+            worker: worker.into(),
+            kind: kind.into(),
+            data,
+            model: None,
+            at: at(600),
+        };
+        let long = "I found the flicker: the form re-mounts on every poll because its key is the \
+                    fetch time. Keying it by the report id keeps it mounted, so I am changing that \
+                    and adding a test that polls twice.";
+        let app = two_supervisors();
+        let rows = |worker: &str| {
+            let w = app.worker("claude.comos.w1").cloned().expect("worker");
+            let w = crate::top::state::WorkerRow { name: worker.into(), ..w };
+            let events = [
+                said(worker, 1, "said", json!({ "text": long })),
+                said(worker, 2, "tool", json!({ "name": "Bash", "detail": "{\"command\":\"pnpm test\"}" })),
+            ];
+            events
+                .iter()
+                .flat_map(|e| super::event_rows(&app, e, &w, 80))
+                .map(|r| r.into_iter().map(|(t, _)| t).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        let claude = rows("claude.p.w1");
+        assert!(claude[0].contains("● I found the flicker"), "{claude:?}");
+        // The whole of it, wrapped, nothing cut.
+        assert!(claude.iter().any(|r| r.contains("polls twice.")), "{claude:?}");
+        assert!(claude.last().expect("row").contains("● Bash(pnpm test)"), "{claude:?}");
+        let codex = rows("codex.p.w1");
+        assert!(codex[0].contains("• I found the flicker"), "{codex:?}");
+        assert!(codex.last().expect("row").contains("• Ran pnpm test"), "{codex:?}");
+        let agy = rows("agy.p.w1");
+        assert!(agy.last().expect("row").contains("● Ran pnpm test"), "{agy:?}");
+        let pi = rows("pi.p.w1");
+        assert!(pi.last().expect("row").contains("π Bash pnpm test"), "{pi:?}");
     }
 
     #[test]
@@ -265,17 +382,17 @@ mod tests {
         );
         // Up shows older events, and says how many newer ones are below.
         let short = |app: &crate::top::state::App| render(app, 110, 8);
-        has(&short(&app), "Bash cargo clippy");
+        has(&short(&app), "Bash(cargo clippy)");
         for _ in 0..4 {
             press(&mut app, KeyCode::Up, 0);
         }
         let up = short(&app);
-        assert!(!up.contains("Bash cargo clippy"), "{up}");
+        assert!(!up.contains("Bash(cargo clippy)"), "{up}");
         has(&up, "newer");
         for _ in 0..4 {
             press(&mut app, KeyCode::Down, 0);
         }
-        has(&short(&app), "Bash cargo clippy");
+        has(&short(&app), "Bash(cargo clippy)");
     }
 
     #[test]

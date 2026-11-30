@@ -138,6 +138,10 @@ pub enum Event {
     },
     /// The agent started a tool call.
     Tool { name: String, detail: String },
+    /// What the agent wrote between its tool calls: its narration of the work.
+    Said { text: String },
+    /// The tokens the agent's last model call read: how big its context is now.
+    Context { tokens: u64 },
     /// The agent wants permission for a tool call; answer with [`Command::Answer`].
     ApprovalNeeded {
         request: String,

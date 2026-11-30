@@ -225,6 +225,9 @@ pub(super) struct WorkerInfo {
     session: Option<String>,
     /// Summed over the turns of this worker; null until its CLI reports any.
     usage: Option<Usage>,
+    /// The tokens its last model call read: what each further turn pays to read again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_tokens: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
 }
@@ -596,6 +599,9 @@ pub(super) fn classify_failure(text: &str) -> Failure {
     }
     Failure::Other
 }
+
+/// Longest narration line kept in a `said` event, in characters.
+const SAID_MAX: usize = 2000;
 
 /// What a worker is told when its turn is tried again.
 const RETRY_PROMPT: &str = "Your last turn stopped on an API or network error. Carry on with \
@@ -1439,6 +1445,7 @@ impl Daemon {
             queued: 0,
             session: row.session.clone(),
             usage: None,
+            context_tokens: None,
             started_at: row.started_at,
         };
         let mut workers = self.workers();
@@ -1531,6 +1538,15 @@ impl Daemon {
                     "tool",
                     json!({ "name": tool, "detail": detail }),
                 );
+            }
+            Event::Said { text } => {
+                let text: String = text.chars().take(SAID_MAX).collect();
+                self.event(current, name, "said", json!({ "text": text }));
+            }
+            Event::Context { tokens } => {
+                if let Some(w) = self.workers().get_mut(name) {
+                    w.info.context_tokens = Some(tokens);
+                }
             }
             Event::ApprovalNeeded {
                 request,
