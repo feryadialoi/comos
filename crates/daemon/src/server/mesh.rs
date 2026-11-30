@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use comos_mesh::{Connection, Identity, Mesh, Trust};
-use comos_proto::{Address, AgentKind, Envelope, MessageKind};
+use comos_proto::{Address, AgentKind, AskState, Envelope, MessageKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -347,6 +347,9 @@ impl Daemon {
                         let reason = v["reason"].as_str().unwrap_or("refused");
                         let message = v["message"].as_str().unwrap_or("");
                         self.bounce(host, &env, reason, message);
+                    } else if env.kind == MessageKind::Ask && v["woken"] == json!(false) {
+                        // In a live inbox there; a woken target stays `queued` until it reads.
+                        let _ = self.store().set_state(env.id, AskState::Delivered);
                     }
                 }
                 Ok(Err(e)) => {
@@ -361,6 +364,52 @@ impl Daemon {
         }
     }
 
+    /// Send a receipt (DESIGN.md section 5.1) to `host` if it is connected. Never queued: a
+    /// lost receipt only leaves the sender's view of the state behind.
+    pub(super) fn send_receipt(self: &Arc<Self>, host: &str, receipt: Value) {
+        let Some(conn) = self.mesh.connection(host) else {
+            return;
+        };
+        let host = host.to_owned();
+        tokio::spawn(async move {
+            let sent = tokio::time::timeout(
+                Duration::from_secs(10),
+                comos_mesh::request(&conn, &receipt),
+            )
+            .await;
+            if !matches!(sent, Ok(Ok(_))) {
+                eprintln!("comosd: receipt to {host} not sent");
+            }
+        });
+    }
+
+    /// A receipt from `from` for an ask this machine sent there.
+    fn on_receipt(&self, from: &str, req: &Value) -> Value {
+        let Some(id) = req["id"].as_str().and_then(|s| s.parse::<uuid::Uuid>().ok()) else {
+            return json!({ "ok": false, "reason": "bad_receipt", "message": "no id" });
+        };
+        let store = self.store();
+        let ours = match store.message(id) {
+            Ok(Some(m)) => {
+                m.envelope.kind == MessageKind::Ask && m.to_endpoint.ends_with(&format!("@{from}"))
+            }
+            Ok(None) => false,
+            Err(e) => return refusal(&store_err(e)),
+        };
+        if !ours {
+            return json!({ "ok": false, "reason": "unknown_message", "message": id.to_string() });
+        }
+        // Answered and failed come as the reply or error itself, never by receipt.
+        if let Some(s) = req["state"]
+            .as_str()
+            .and_then(|s| s.parse::<AskState>().ok())
+            .filter(|s| s.is_open())
+        {
+            let _ = store.set_state(id, s);
+        }
+        json!({ "ok": true })
+    }
+
     /// Tell the local sender that `host` refused its message.
     fn bounce(&self, host: &str, env: &Envelope, reason: &str, message: &str) {
         eprintln!("comosd: {host} refused {}: {reason}: {message}", env.id);
@@ -370,11 +419,11 @@ impl Daemon {
         let Address::Endpoint { name, host: None } = &env.from else {
             return;
         };
-        let mut err = env.reply(
+        let err = env.error(
             env.to.clone(),
+            reason,
             format!("{host} refused it: {reason}: {message}"),
         );
-        err.kind = MessageKind::Error;
         if let Err(e) = self.store().insert(&err, name) {
             eprintln!("comosd: could not store bounce: {e}");
         }
@@ -423,6 +472,7 @@ impl Daemon {
                 }),
             },
             Some("ping") => json!({ "ok": true }),
+            Some("receipt") => self.on_receipt(from, &req),
             other => {
                 json!({ "ok": false, "reason": "unknown_op", "message": format!("{other:?}") })
             }

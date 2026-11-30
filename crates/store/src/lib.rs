@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use comos_proto::{AgentKind, Envelope};
+use comos_proto::{AgentKind, AskState, Envelope, MessageKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -50,6 +50,9 @@ pub struct StoredMessage {
     pub envelope: Envelope,
     pub to_endpoint: String,
     pub read: bool,
+    /// An ask's delivery state (DESIGN.md section 5.1); none for other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<AskState>,
 }
 
 /// One unit of work dispatched to a worker. DESIGN.md section 9.3.
@@ -222,7 +225,8 @@ CREATE TABLE IF NOT EXISTS messages (
     thread      TEXT NOT NULL,
     to_endpoint TEXT NOT NULL,
     read_at     TEXT,
-    envelope    TEXT NOT NULL
+    envelope    TEXT NOT NULL,
+    state       TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_endpoint, read_at);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread);
@@ -298,6 +302,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "lineage", "TEXT")?;
     add("tasks", "root", "TEXT")?;
     add("endpoints", "model", "TEXT")?;
+    add("messages", "state", "TEXT")?;
     Ok(())
 }
 
@@ -751,10 +756,50 @@ impl Store {
 
     pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL",
+            &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1 AND read_at IS NULL"),
             params![id.to_string(), ts(now)?],
         )?;
         Ok(())
+    }
+
+    /// Move an ask to `next` if that is a step forward (DESIGN.md section 5.1). Returns whether
+    /// it moved: false for an unknown id, a message that is no ask, or a step back.
+    pub fn set_state(&self, id: Uuid, next: AskState) -> Result<bool> {
+        let current: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT state FROM messages WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(Some(current)) = current else {
+            return Ok(false);
+        };
+        let current: AskState = current
+            .parse()
+            .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?;
+        if !current.advances_to(next) {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "UPDATE messages SET state = ?2 WHERE id = ?1",
+            params![id.to_string(), next.as_str()],
+        )?;
+        Ok(true)
+    }
+
+    /// The asks `from` sent on `thread`, oldest first.
+    pub fn asks_from(&self, thread: Uuid, from: &str) -> Result<Vec<StoredMessage>> {
+        Ok(self
+            .log(Some(thread), u32::MAX)?
+            .into_iter()
+            .filter(|m| {
+                m.envelope.kind == MessageKind::Ask
+                    && matches!(&m.envelope.from,
+                        comos_proto::Address::Endpoint { name, host: None } if name == from)
+            })
+            .collect())
     }
 
     pub fn set_live(&self, name: &str, live: bool, now: OffsetDateTime) -> Result<()> {
@@ -907,29 +952,44 @@ impl Store {
         Ok(())
     }
 
-    /// Store a routed message. Returns false when this id was already stored (dedupe).
+    /// Store a routed message. Returns false when this id was already stored (dedupe). An ask
+    /// starts `queued`; a reply or error to an ask ends it, `answered` or `failed`.
     pub fn insert(&self, env: &Envelope, to_endpoint: &str) -> Result<bool> {
+        let state = (env.kind == MessageKind::Ask).then_some(AskState::Queued.as_str());
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO messages (id, thread, to_endpoint, envelope) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO messages (id, thread, to_endpoint, envelope, state)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 env.id.to_string(),
                 env.thread.to_string(),
                 to_endpoint,
-                serde_json::to_string(env)?
+                serde_json::to_string(env)?,
+                state,
             ],
         )?;
+        let ends = match env.kind {
+            MessageKind::Reply => Some(AskState::Answered),
+            MessageKind::Error => Some(AskState::Failed),
+            _ => None,
+        };
+        if n == 1
+            && let (Some(next), Some(ask)) = (ends, env.reply_to)
+        {
+            self.set_state(ask, next)?;
+        }
         Ok(n == 1)
     }
 
     pub fn message(&self, id: Uuid) -> Result<Option<StoredMessage>> {
         self.query_messages(
-            "SELECT envelope, to_endpoint, read_at FROM messages WHERE id = ?1",
+            &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
             params![id.to_string()],
         )
         .map(|mut v| v.pop())
     }
 
-    /// Unread messages for `to` (only on `thread` if given), marked read before returning.
+    /// Unread messages for `to` (only on `thread` if given), marked read before returning. An
+    /// ask taken this way is `read`.
     pub fn take_unread(
         &mut self,
         to: &str,
@@ -938,39 +998,40 @@ impl Store {
     ) -> Result<Vec<StoredMessage>> {
         let thread = thread.map(|t| t.to_string());
         let tx = self.conn.transaction()?;
-        let mut out = {
+        let ids = {
             let mut stmt = tx.prepare(
-                "SELECT envelope, to_endpoint, read_at FROM messages
+                "SELECT id FROM messages
                  WHERE to_endpoint = ?1 AND read_at IS NULL AND (?2 IS NULL OR thread = ?2)
                  ORDER BY seq",
             )?;
-            stmt.query_map(params![to, thread], message_row)?
+            stmt.query_map(params![to, thread], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        tx.execute(
-            "UPDATE messages SET read_at = ?3
-             WHERE to_endpoint = ?1 AND read_at IS NULL AND (?2 IS NULL OR thread = ?2)",
-            params![to, thread, ts(now)?],
-        )?;
-        tx.commit()?;
-        let mut decoded = Vec::with_capacity(out.len());
-        for (json, to_endpoint, _) in out.drain(..) {
-            decoded.push(StoredMessage {
-                envelope: serde_json::from_str(&json)?,
-                to_endpoint,
-                read: true,
-            });
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            tx.execute(
+                &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1"),
+                params![id, ts(now)?],
+            )?;
+            out.push(tx.query_row(
+                &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
+                params![id],
+                message_row,
+            )?);
         }
-        Ok(decoded)
+        tx.commit()?;
+        out.into_iter().map(decode).collect()
     }
 
     /// All messages on a thread, or the most recent `limit` messages overall, oldest first.
     pub fn log(&self, thread: Option<Uuid>, limit: u32) -> Result<Vec<StoredMessage>> {
         self.query_messages(
-            "SELECT envelope, to_endpoint, read_at FROM (
-                SELECT seq, envelope, to_endpoint, read_at FROM messages
-                WHERE (?1 IS NULL OR thread = ?1) ORDER BY seq DESC LIMIT ?2
-             ) ORDER BY seq",
+            &format!(
+                "SELECT {COLUMNS} FROM (
+                    SELECT * FROM messages
+                    WHERE (?1 IS NULL OR thread = ?1) ORDER BY seq DESC LIMIT ?2
+                 ) ORDER BY seq"
+            ),
             params![thread.map(|t| t.to_string()), limit],
         )
     }
@@ -980,15 +1041,7 @@ impl Store {
         let rows = stmt
             .query_map(args, message_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(json, to_endpoint, read_at)| {
-                Ok(StoredMessage {
-                    envelope: serde_json::from_str(&json)?,
-                    to_endpoint,
-                    read: read_at.is_some(),
-                })
-            })
-            .collect()
+        rows.into_iter().map(decode).collect()
     }
 }
 
@@ -999,8 +1052,39 @@ fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<Strin
         .ok_or_else(|| StoreError::Invalid("no free endpoint name".into()))
 }
 
-fn message_row(row: &Row<'_>) -> rusqlite::Result<(String, String, Option<String>)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+/// The columns [`message_row`] reads, in its order.
+const COLUMNS: &str = "envelope, to_endpoint, read_at, state";
+
+/// The SET clause that moves an ask still before `read` to `read` (DESIGN.md section 5.1).
+const READ_STATE: &str = "state = CASE WHEN state IN ('queued', 'delivered') THEN 'read' ELSE state END";
+
+struct MessageRow {
+    envelope: String,
+    to_endpoint: String,
+    read_at: Option<String>,
+    state: Option<String>,
+}
+
+fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        envelope: row.get(0)?,
+        to_endpoint: row.get(1)?,
+        read_at: row.get(2)?,
+        state: row.get(3)?,
+    })
+}
+
+fn decode(r: MessageRow) -> Result<StoredMessage> {
+    Ok(StoredMessage {
+        envelope: serde_json::from_str(&r.envelope)?,
+        to_endpoint: r.to_endpoint,
+        read: r.read_at.is_some(),
+        state: r
+            .state
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?,
+    })
 }
 
 #[cfg(test)]
@@ -1239,6 +1323,79 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].envelope.body.text, "b");
         assert_eq!(s.take_unread("y.p.1", None, now()).expect("take").len(), 1);
+    }
+
+    #[test]
+    fn an_ask_moves_from_queued_to_read_to_answered_and_never_back() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ask = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        let tell = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Tell, "t");
+        s.insert(&ask, "y.p.1").expect("insert");
+        s.insert(&tell, "y.p.1").expect("insert");
+        let state = |s: &Store, id| s.message(id).expect("q").expect("stored").state;
+        assert_eq!(state(&s, ask.id), Some(AskState::Queued));
+        assert_eq!(state(&s, tell.id), None, "only an ask has a state");
+        assert!(!s.set_state(tell.id, AskState::Read).expect("set"));
+
+        assert!(s.set_state(ask.id, AskState::Delivered).expect("set"));
+        assert!(!s.set_state(ask.id, AskState::Queued).expect("back"));
+        let taken = s.take_unread("y.p.1", None, now()).expect("take");
+        assert_eq!(taken[0].state, Some(AskState::Read));
+        assert_eq!(taken[1].state, None);
+        assert_eq!(state(&s, ask.id), Some(AskState::Read));
+
+        s.insert(&ask.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        assert_eq!(state(&s, ask.id), Some(AskState::Answered));
+        // An error after the answer does not turn it into a failure.
+        s.insert(&ask.error(ep("y.p.1"), "timeout", "late"), "x.p.1")
+            .expect("error");
+        assert_eq!(state(&s, ask.id), Some(AskState::Answered));
+
+        let other = Envelope::new(ep("x.p.1"), ep("z.p.1"), MessageKind::Ask, "q2");
+        s.insert(&other, "z.p.1").expect("insert");
+        s.mark_read(other.id, now()).expect("read");
+        assert_eq!(state(&s, other.id), Some(AskState::Read));
+        s.insert(&other.error(ep("z.p.1"), "wake_failed", "no"), "x.p.1")
+            .expect("error");
+        assert_eq!(state(&s, other.id), Some(AskState::Failed));
+    }
+
+    #[test]
+    fn asks_from_lists_one_senders_asks_on_a_thread() {
+        let s = Store::open_in_memory().expect("open");
+        let first = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        let mut second = Envelope::new(ep("x.p.1"), ep("z.p.1"), MessageKind::Ask, "q");
+        second.thread = first.thread;
+        let mut theirs = Envelope::new(ep("w.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        theirs.thread = first.thread;
+        for (e, to) in [(&first, "y.p.1"), (&second, "z.p.1"), (&theirs, "y.p.1")] {
+            s.insert(e, to).expect("insert");
+        }
+        s.insert(&first.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        let asks = s.asks_from(first.thread, "x.p.1").expect("asks");
+        let ids: Vec<Uuid> = asks.iter().map(|m| m.envelope.id).collect();
+        assert_eq!(ids, [first.id, second.id]);
+    }
+
+    #[test]
+    fn migrates_messages_without_a_state_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+             thread TEXT NOT NULL, to_endpoint TEXT NOT NULL, read_at TEXT, envelope TEXT NOT NULL);",
+        )
+        .expect("old table");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        let s = Store { conn };
+        let ask = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        s.insert(&ask, "y.p.1").expect("insert");
+        assert_eq!(
+            s.message(ask.id).expect("q").expect("stored").state,
+            Some(AskState::Queued)
+        );
     }
 
     #[test]

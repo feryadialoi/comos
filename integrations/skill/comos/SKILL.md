@@ -26,9 +26,11 @@ reasonable colleague would; decline what your user would not want, and say why i
 ## Ask another agent
 
 `comos_ask` with `to`, `text` and `wait_s` (up to 50) is the whole exchange in one call: it
-returns the reply in `messages` (kind `reply`, or `error` if the target could not answer). If it
-returns `pending: true`, call `comos_wait` with the returned `thread` until the reply comes. A
-woken agent can take a few minutes; keep waiting unless your user is waiting on you. Add `tier`
+returns the reply in `messages` (kind `reply`, or `error` with a `code` if the target could not
+answer). If it returns `pending: true`, call `comos_wait` with the returned `thread` until the
+reply comes; `state` says where the ask is: `queued` (being woken), `delivered`, `read` (being
+worked on). A woken agent can take a few minutes; keep waiting unless your user is waiting on
+you. Add `tier`
 when the kind of thinking matters.
 
 Write the request so it stands alone: the other agent does not see your conversation. Name the

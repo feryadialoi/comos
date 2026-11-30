@@ -620,3 +620,34 @@ fn a_remote_supervisor_spawns_a_real_worker_and_gets_its_task_done() {
 
     drop(a);
 }
+
+/// Receipts (DESIGN.md section 5.1): where an ask on the paired host is comes back to the asker
+/// as its state, without a message in anyone's inbox.
+#[test]
+fn an_ask_on_a_paired_host_reports_its_state_back_by_receipt() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a_home, b_home, _) = paired(dir.path(), "");
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let mut b = Mcp::start(&b_home, "pi", "q", dir.path());
+    assert_eq!(b.tool("comos_whoami", json!({}))["name"], json!("pi.q.1"));
+
+    let sent = a.tool("comos_ask", json!({ "to": "pi.q.1@vps", "text": "q" }));
+    let thread = sent["thread"].clone();
+    let peek = |a: &mut Mcp| a.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }));
+    until("vps to accept the ask", 20, || {
+        peek(&mut a)["state"] == json!("delivered")
+    });
+
+    // pi takes it: a hears that by receipt, and nothing new is in a's inbox.
+    let got = b.tool("comos_inbox", json!({}));
+    let ask_id = got["messages"][0]["id"].clone();
+    until("the read receipt", 20, || peek(&mut a)["state"] == json!("read"));
+    assert_eq!(a.tool("comos_inbox", json!({})), json!({ "pending": true }));
+
+    b.tool("comos_reply", json!({ "message_id": ask_id, "text": "a" }));
+    let reply = common::wait_reply(&mut a, &thread, 2).expect("reply");
+    assert_eq!(reply["text"], json!("a"));
+    assert!(peek(&mut a).get("state").is_none());
+}

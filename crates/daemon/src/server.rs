@@ -20,6 +20,7 @@ use uuid::Uuid;
 
 mod check;
 mod control;
+mod exchange;
 mod mesh;
 mod nudge;
 mod policy;
@@ -545,8 +546,11 @@ impl Daemon {
             // The same wait as `wait` on that thread: woken by the reply, never polling.
             let thread = serde_json::from_value(sent["thread"].clone()).ok();
             let got = self.wait(WaitParams { caller, thread, timeout_s }).await?;
-            sent["pending"] = got["pending"].clone();
-            sent["messages"] = got["messages"].clone();
+            for k in ["pending", "messages", "state"] {
+                if let Some(v) = got.get(k) {
+                    sent[k] = v.clone();
+                }
+            }
         }
         Ok(sent)
     }
@@ -633,6 +637,12 @@ impl Daemon {
                 self.count_wake(env.thread)?;
             }
             store.insert(env, &to_endpoint).map_err(store_err)?;
+            if wake.is_none() && env.kind == MessageKind::Ask {
+                // In a live inbox; a woken target's ask stays `queued` until its turn starts.
+                store
+                    .set_state(env.id, comos_proto::AskState::Delivered)
+                    .map_err(store_err)?;
+            }
             (to_endpoint, wake)
         };
         let woken = wake.is_some();
@@ -798,9 +808,7 @@ impl Daemon {
             }
             Err(msg) => {
                 eprintln!("comosd: wake {} failed: {msg}", job.endpoint);
-                let mut e = ask.reply(from, format!("wake failed: {msg}"));
-                e.kind = MessageKind::Error;
-                e
+                ask.error(from, "wake_failed", format!("wake failed: {msg}"))
             }
         };
         match &ask.from {
@@ -828,12 +836,17 @@ impl Daemon {
         }
     }
 
-    async fn wake_turn(&self, job: &WakeJob, ask: &Envelope) -> Result<adapters::Outcome, String> {
+    async fn wake_turn(
+        self: &Arc<Self>,
+        job: &WakeJob,
+        ask: &Envelope,
+    ) -> Result<adapters::Outcome, String> {
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
         // The turn's own MCP server would otherwise see this ask in its inbox and reply twice.
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
             .map_err(|e| e.to_string())?;
+        self.receipt(ask, Some(comos_proto::AskState::Read), None);
         self.one_shot(job, ask).await
     }
 
@@ -970,7 +983,7 @@ impl Daemon {
         Ok(json!({ "id": env.id, "thread": env.thread }))
     }
 
-    async fn wait(&self, p: WaitParams) -> RpcResult {
+    async fn wait(self: &Arc<Self>, p: WaitParams) -> RpcResult {
         self.check_caller(&self.store(), &p.caller)?;
         let deadline = Instant::now() + Duration::from_secs(p.timeout_s.min(MAX_WAIT_S));
         loop {
@@ -985,8 +998,16 @@ impl Daemon {
                     .take_unread(&p.caller, p.thread, OffsetDateTime::now_utc())
                     .map_err(store_err)?,
             );
+            self.took(&msgs);
             if !msgs.is_empty() || Instant::now() >= deadline {
-                return Ok(json!({ "pending": msgs.is_empty(), "messages": msgs }));
+                let mut out = json!({ "pending": msgs.is_empty(), "messages": msgs });
+                if let Some(thread) = p.thread {
+                    // Where the caller's open asks on it are (DESIGN.md section 5.1).
+                    for (k, v) in self.ask_status(&p.caller, thread)? {
+                        out[k] = v;
+                    }
+                }
+                return Ok(out);
             }
             tokio::select! {
                 _ = &mut notified => {}

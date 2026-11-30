@@ -128,7 +128,7 @@ impl NudgeState {
 }
 
 impl Daemon {
-    pub(super) async fn nudge(&self, p: NudgeParams) -> RpcResult {
+    pub(super) async fn nudge(self: &Arc<Self>, p: NudgeParams) -> RpcResult {
         let Some(name) = self.nudges.endpoint_for(&p.pids) else {
             return Err(RpcError::app(
                 "no_endpoint",
@@ -194,11 +194,15 @@ impl Daemon {
 
     /// The unread mail for a hook to put in front of the agent. A body over [`BODY_MAX`]
     /// characters is cut there, and the whole message kept for `comos_inbox`.
-    fn take_mail(&self, name: &str) -> Result<Vec<comos_store::StoredMessage>, RpcError> {
+    fn take_mail(
+        self: &Arc<Self>,
+        name: &str,
+    ) -> Result<Vec<comos_store::StoredMessage>, RpcError> {
         let mut msgs = self
             .store()
             .take_unread(name, None, OffsetDateTime::now_utc())
             .map_err(store_err)?;
+        self.took(&msgs);
         for m in &mut msgs {
             let cut = capped(&m.envelope.body.text, BODY_MAX, "comos_inbox");
             if cut != m.envelope.body.text {

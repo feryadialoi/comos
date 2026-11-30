@@ -207,7 +207,7 @@ impl Daemon {
 
     /// One ask: a turn of the warm process, or the one-shot headless turn when that fails.
     async fn warm_turn(
-        &self,
+        self: &Arc<Self>,
         job: &mut WakeJob,
         proc: &mut Option<Proc>,
         ask: &Envelope,
@@ -217,6 +217,7 @@ impl Daemon {
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
             .map_err(|e| e.to_string())?;
+        self.receipt(ask, Some(comos_proto::AskState::Read), None);
         let hops = ask.hops.saturating_add(1);
         lock(&self.warm.hops).insert(job.endpoint.clone(), hops);
         let tried = self.warm_try(job, proc, ask).await;

@@ -1,0 +1,177 @@
+//! The ComOS protocol on the message plane (DESIGN.md section 5): ask state, progress,
+//! follow-ups, reply status, refs, fan-out, structured answers and deadlines.
+//!
+//! The daemon and every `comos mcp` are real. A woken agent is a script set through
+//! `[programs]` that answers in the headless output of its CLI; a script that must hold its
+//! turn waits for a gate file the test creates, so every check is on a state the test caused,
+//! never on how long something took.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use common::{DaemonGuard, Mcp, write_script};
+use serde_json::{Value, json};
+
+/// A headless `claude -p`: waits for the gate file named after `gate:` in its prompt (if any),
+/// then answers with the text after `answer:` (or `done`) in claude's `-p` JSON.
+const CLAUDE: &str = r#"#!/bin/sh
+prompt="$*"
+gate=$(printf '%s' "$prompt" | sed -n 's/.*gate:\([a-z0-9]*\).*/\1/p' | head -1)
+if [ -n "$gate" ]; then
+  until [ -e "$DIR/$gate" ]; do sleep 0.05; done
+fi
+answer=$(printf '%s' "$prompt" | sed -n 's/.*answer:\([^ ]*\).*/\1/p' | head -1)
+[ -n "$answer" ] || answer=done
+printf '{"result":"%s","session_id":"s-%s","is_error":false}\n' "$answer" "$$"
+"#;
+
+pub struct Setup {
+    pub dir: tempfile::TempDir,
+    pub home: PathBuf,
+    pub work: PathBuf,
+    pub asker: Mcp,
+    _guard: DaemonGuard,
+}
+
+impl Setup {
+    /// A daemon whose claude is [`CLAUDE`] (one-shot: `warm_s = 0`), with `extra` config, and
+    /// a live pi endpoint `pi.w.1` that asks.
+    pub fn new(extra: &str) -> Setup {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().to_path_buf();
+        let home = root.join("c");
+        let work = root.join("w");
+        std::fs::create_dir_all(&home).expect("home");
+        std::fs::create_dir_all(&work).expect("work");
+        let claude = root.join("claude.sh");
+        write_script(
+            &claude,
+            &CLAUDE.replacen(
+                "#!/bin/sh\n",
+                &format!("#!/bin/sh\nDIR='{}'\n", root.display()),
+                1,
+            ),
+        );
+        std::fs::write(
+            home.join("config.toml"),
+            format!(
+                "[wake]\nwarm_s = 0\n{extra}\n[programs]\nclaude = \"{}\"\n",
+                claude.display()
+            ),
+        )
+        .expect("config");
+        let guard = DaemonGuard::new(&home);
+        let asker = Mcp::start(&home, "pi", "w", &work);
+        Setup {
+            dir,
+            home,
+            work,
+            asker,
+            _guard: guard,
+        }
+    }
+
+    /// Another live endpoint in the same project.
+    pub fn endpoint(&self, kind: &str) -> Mcp {
+        Mcp::start(&self.home, kind, "w", &self.work)
+    }
+
+    /// Let a gated woken turn finish.
+    pub fn open(&self, gate: &str) {
+        std::fs::write(self.dir.path().join(gate), "").expect("gate");
+    }
+
+    pub fn root(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+/// `comos_wait` on `thread` without blocking.
+pub fn peek(m: &mut Mcp, thread: &Value) -> Value {
+    m.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }))
+}
+
+/// Call `peek` until `done` holds for its answer; returns that answer.
+pub fn until(m: &mut Mcp, thread: &Value, what: &str, done: impl Fn(&Value) -> bool) -> Value {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        let r = peek(m, thread);
+        if done(&r) {
+            return r;
+        }
+        assert!(Instant::now() < end, "timed out waiting for {what}: {r}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn a_live_ask_is_delivered_then_read_then_answered() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let sent = s
+        .asker
+        .tool("comos_ask", json!({ "to": "codex.w.1", "text": "q" }));
+    let thread = sent["thread"].clone();
+    assert_eq!(
+        peek(&mut s.asker, &thread),
+        json!({ "pending": true, "state": "delivered" })
+    );
+
+    let inbox = b.tool("comos_inbox", json!({}));
+    let ask_id = inbox["messages"][0]["id"].clone();
+    assert_eq!(
+        peek(&mut s.asker, &thread),
+        json!({ "pending": true, "state": "read" })
+    );
+
+    b.tool("comos_reply", json!({ "message_id": ask_id, "text": "a" }));
+    let got = peek(&mut s.asker, &thread);
+    assert_eq!(got["messages"][0]["text"], json!("a"));
+    assert!(
+        got.get("state").is_none(),
+        "an answered ask has no open state: {got}"
+    );
+    assert!(got.get("pending").is_none(), "{got}");
+}
+
+#[test]
+fn a_woken_ask_is_read_while_its_turn_runs_and_queued_while_it_waits_for_a_slot() {
+    let mut s = Setup::new("[limits]\nmax_concurrent_wakes = 1");
+    let first = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "gate:one answer:first" }),
+    );
+    assert_eq!(first["woken"], json!(true), "{first}");
+    let t1 = first["thread"].clone();
+    until(&mut s.asker, &t1, "the first turn to start", |r| {
+        r["state"] == json!("read")
+    });
+
+    // The only wake slot is held by the first turn: the second ask waits, queued.
+    let second = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "answer:second" }),
+    );
+    let t2 = second["thread"].clone();
+    assert_eq!(peek(&mut s.asker, &t2)["state"], json!("queued"));
+
+    s.open("one");
+    let a1 = common::wait_reply(&mut s.asker, &t1, 2).expect("first reply");
+    assert_eq!(a1["text"], json!("first"));
+    let a2 = common::wait_reply(&mut s.asker, &t2, 2).expect("second reply");
+    assert_eq!(a2["text"], json!("second"));
+}
+
+#[test]
+fn comos_ask_with_wait_s_returns_the_state_when_the_reply_is_not_there_yet() {
+    let mut s = Setup::new("");
+    let _b = s.endpoint("codex");
+    let r = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "codex.w.1", "text": "q", "wait_s": 1 }),
+    );
+    assert_eq!(r["pending"], json!(true), "{r}");
+    assert_eq!(r["state"], json!("delivered"), "{r}");
+}

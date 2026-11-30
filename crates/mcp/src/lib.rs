@@ -322,6 +322,7 @@ fn lean_message(m: &Value) -> Value {
         "reply_to": m.get("reply_to"),
         "from": m["from"],
         "kind": m["kind"],
+        "code": m.get("code"),
         "text": m["body"]["text"],
         "created_at": at,
     })
@@ -333,6 +334,10 @@ fn lean_mail(v: &Value, out: &mut Value) {
         out["pending"] = json!(true);
     } else if let Some(msgs) = v["messages"].as_array() {
         out["messages"] = msgs.iter().map(lean_message).collect();
+    }
+    // Where the caller's open ask on the thread is (DESIGN.md section 5.1).
+    if let Some(x) = v.get("state") {
+        out["state"] = x.clone();
     }
 }
 
@@ -436,7 +441,7 @@ fn tools() -> Value {
         tool("comos_whoami", "Your endpoint name, kind and project.", json!({}), &[]),
         tool(
             "comos_peers",
-            "Endpoints and whether each is live. With host: those on that paired machine; send to their `address`.",
+            "Endpoints and whether each is live; with host, a paired machine's (send to their address).",
             json!({ "kind": kind(), "project": s(), "host": s() }),
             &[],
         ),
@@ -460,7 +465,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Block up to timeout_s (max 50, default 30) for unread messages to you, on one thread if given; marks them read. pending=true: nothing yet, call again.",
+            "Block up to timeout_s (max 50, default 30) for unread messages to you, on one thread if given; marks them read. pending=true: nothing yet (state: where your ask is), call again.",
             json!({ "thread": s(), "timeout_s": secs() }),
             &[],
         ),
@@ -473,27 +478,27 @@ fn tools() -> Value {
         ),
         tool(
             "comos_spawn",
-            "Start a persistent worker you supervise. Returns its name.",
+            "Start a persistent worker you supervise; returns its name.",
             json!({
                 "kind": kind(),
                 "tier": tier("As in comos_ask."),
                 "model": s(),
-                "cwd": text("Default: yours. Required with host: a directory there."),
+                "cwd": text("Default: yours; with host, a directory there."),
                 "host": s(),
-                "worktree": flag("Start it in a new git worktree."),
+                "worktree": flag("In a new git worktree."),
             }),
             &["kind"],
         ),
         tool(
             "comos_dispatch",
-            "Give a worker a task (queued if it is busy). Returns the task id at once; when the task ends or needs approval, a message arrives on thread = task id: comos_wait on it.",
+            "Give a worker a task (queued if busy); returns the task id. Mail when it ends or needs approval comes on thread = task id: comos_wait on it.",
             json!({
-                "worker": text("Worker name; <worker>@<host> on a paired host."),
+                "worker": text("<worker>, or <worker>@<host>."),
                 "prompt": s(),
-                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests. Default supervisor: you, with comos_approve. opencode and pi never ask." },
-                "policy": { "type": "string", "enum": ["worktree"], "description": "The daemon itself allows edits inside the worker's directory and safe shell commands." },
-                "wall_s": { "type": "integer", "description": "Cancel the task after this many seconds." },
-                "check": text("Shell command run in the worker's directory after a done turn; a non-zero exit or a timeout fails the task."),
+                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests; supervisor (default) is you, with comos_approve." },
+                "policy": { "type": "string", "enum": ["worktree"], "description": "The daemon allows edits in its directory and safe shell commands." },
+                "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
+                "check": text("Shell command run in its directory after a done turn; failing fails the task."),
             }),
             &["worker", "prompt"],
         ),
@@ -505,7 +510,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_watch",
-            "A task in detail: its events after cursor `since` (tool calls, approval_needed, turn_ended with the final text). Blocks up to timeout_s (max 50); pass the returned cursor next time.",
+            "A task's events after cursor since (tool calls, approval_needed, turn_ended with the final text). Blocks up to timeout_s (max 50); pass back the returned cursor.",
             json!({ "task": s(), "since": int(), "timeout_s": secs(), "host": s() }),
             &["task"],
         ),
@@ -517,32 +522,32 @@ fn tools() -> Value {
         ),
         tool(
             "comos_approve",
-            "Answer a worker's permission request (the request_id in its mail). Allow only what you would run yourself.",
+            "Answer a worker's permission request (request_id from its mail). Allow only what you would run yourself.",
             json!({
                 "request_id": s(),
                 "allow": { "type": "boolean" },
-                "note": text("Why; the worker sees it on a deny."),
+                "note": text("Why; shown on a deny."),
                 "host": s(),
             }),
             &["request_id", "allow"],
         ),
         tool(
             "comos_cancel",
-            "Cancel a queued or running task. The worker stays up.",
+            "Cancel a queued or running task; the worker stays.",
             json!({
                 "task": s(),
-                "wrap_up": flag("First let the worker commit its work and write a handoff note (the task's `handoff`); the task's mail says when it has ended."),
+                "wrap_up": flag("First let the worker commit and write a handoff note (the task's handoff)."),
                 "host": s(),
             }),
             &["task"],
         ),
         tool(
             "comos_handover",
-            "Move an unfinished task to another worker: the old one commits and writes a handoff note, the new one gets the prompt, the note and the commit. Returns the new worker and task at once; keep answering the old task's approvals.",
+            "Move an unfinished task to another worker: the old one commits and writes a handoff note, the new one gets prompt, note and commit. Keep answering the old task's approvals.",
             json!({
                 "task": s(),
-                "to": text("An agent kind (spawns a worker in the same directory) or a worker's name."),
-                "kill_old": flag("Kill the old worker afterwards."),
+                "to": text("A kind (spawned in the same directory) or a worker."),
+                "kill_old": flag("Kill the old worker after."),
                 "host": s(),
             }),
             &["task", "to"],

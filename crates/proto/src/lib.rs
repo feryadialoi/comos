@@ -9,9 +9,6 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-/// Envelope version written by this crate.
-pub const PROTOCOL_VERSION: u8 = 1;
-
 /// The coding agents ComOS can talk to and control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -206,23 +203,193 @@ pub enum MessageKind {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attachment {
-    pub path: String,
-    pub sha256: String,
+/// Most refs one message carries.
+pub const MAX_REFS: usize = 10;
+
+/// A pointer to something the receiver can open instead of pasted content (DESIGN.md section
+/// 5): exactly one of `path` (with optional `lines`), `commit` or `task`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    /// A line or a range in `path`: `42` or `10-80`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// A file on the sender's host, which the receiver cannot open.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub remote: bool,
+}
+
+impl Ref {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        let bad = |why: &str| Err(ProtoError::BadRef(why.to_owned()));
+        let set = [&self.path, &self.commit, &self.task]
+            .iter()
+            .filter(|f| f.as_deref().is_some_and(|s| !s.trim().is_empty()))
+            .count();
+        if set != 1 {
+            return bad("a ref has exactly one of path, commit or task");
+        }
+        if let Some(l) = &self.lines {
+            if self.path.is_none() {
+                return bad("lines go with a path");
+            }
+            let ok = |n: &str| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit());
+            let valid = match l.split_once('-') {
+                Some((a, b)) => ok(a) && ok(b),
+                None => ok(l),
+            };
+            if !valid {
+                return bad("lines is a line (42) or a range (10-80)");
+            }
+        }
+        let long = [&self.path, &self.commit, &self.task]
+            .iter()
+            .any(|f| f.as_deref().is_some_and(|s| s.len() > 1024));
+        if long {
+            return bad("a ref is at most 1024 bytes");
+        }
+        Ok(())
+    }
+
+    /// One line for the receiver: `/repo/src/a.rs:10-80`, `commit 1a2b3c`, `task 0193...`.
+    pub fn label(&self) -> String {
+        let mut s = match (&self.path, &self.commit, &self.task) {
+            (Some(p), _, _) => match &self.lines {
+                Some(l) => format!("{p}:{l}"),
+                None => p.clone(),
+            },
+            (None, Some(c), _) => format!("commit {c}"),
+            (None, None, Some(t)) => format!("task {t}"),
+            (None, None, None) => String::new(),
+        };
+        if self.remote {
+            s.push_str(" (remote: not on this machine)");
+        }
+        s
+    }
+}
+
+/// Refs as the short list shown under a message's text, or nothing.
+pub fn refs_block(refs: &[Ref]) -> String {
+    if refs.is_empty() {
+        return String::new();
+    }
+    let lines: Vec<String> = refs.iter().map(|r| format!("- {}", r.label())).collect();
+    format!("\nRefs:\n{}", lines.join("\n"))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Body {
     pub text: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub attachments: Vec<Attachment>,
+    pub refs: Vec<Ref>,
+}
+
+/// How an answer that is not plain `ok` is meant (DESIGN.md section 5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyStatus {
+    /// The receiver will not do it; the text says why.
+    Declined,
+    /// The receiver cannot now; the text says when or who else.
+    Busy,
+}
+
+impl ReplyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReplyStatus::Declined => "declined",
+            ReplyStatus::Busy => "busy",
+        }
+    }
+}
+
+/// What form an ask wants its answer in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Expects {
+    /// A JSON value in the reply's `data`.
+    Json,
+}
+
+/// Where an ask is (DESIGN.md section 5.1). It only moves forward.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AskState {
+    Queued,
+    Delivered,
+    Read,
+    Answered,
+    Failed,
+}
+
+impl AskState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AskState::Queued => "queued",
+            AskState::Delivered => "delivered",
+            AskState::Read => "read",
+            AskState::Answered => "answered",
+            AskState::Failed => "failed",
+        }
+    }
+
+    fn rank(self) -> u8 {
+        match self {
+            AskState::Queued => 0,
+            AskState::Delivered => 1,
+            AskState::Read => 2,
+            AskState::Answered | AskState::Failed => 3,
+        }
+    }
+
+    /// Whether going from `self` to `next` is a step forward. An ended ask stays as it ended.
+    pub fn advances_to(self, next: AskState) -> bool {
+        next.rank() > self.rank()
+    }
+
+    pub fn is_open(self) -> bool {
+        self.rank() < 3
+    }
+}
+
+impl FromStr for AskState {
+    type Err = ProtoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [
+            AskState::Queued,
+            AskState::Delivered,
+            AskState::Read,
+            AskState::Answered,
+            AskState::Failed,
+        ]
+        .into_iter()
+        .find(|k| k.as_str() == s)
+        .ok_or_else(|| ProtoError::BadState(s.to_owned()))
+    }
+}
+
+/// The JSON value in an answer's text: the whole text, else its last fenced `json` block.
+pub fn json_in(text: &str) -> Option<serde_json::Value> {
+    let t = text.trim();
+    if let Ok(v) = serde_json::from_str(t) {
+        return Some(v);
+    }
+    let start = t.rfind("```json")?;
+    let body = &t[start + "```json".len()..];
+    let end = body.find("```")?;
+    serde_json::from_str(body[..end].trim()).ok()
 }
 
 /// One message, local or remote. DESIGN.md section 5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Envelope {
-    pub v: u8,
     pub id: Uuid,
     pub thread: Uuid,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +404,27 @@ pub struct Envelope {
     #[serde(default, skip_serializing_if = "is_default_model")]
     pub model: ModelChoice,
     pub body: Body,
+    /// An ask: the form the answer should take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expects: Option<Expects>,
+    /// An ask expecting json: a short hint of the shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    /// An ask: seconds after `created_at` at which it fails with code `timeout`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline_s: Option<u32>,
+    /// A reply that is not plain ok.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ReplyStatus>,
+    /// A reply's structured answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+    /// A reply: what the daemon found wrong with it, such as no valid data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// An error: its stable reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 fn is_default_model(m: &ModelChoice) -> bool {
@@ -248,7 +436,6 @@ impl Envelope {
     pub fn new(from: Address, to: Address, kind: MessageKind, text: impl Into<String>) -> Self {
         let id = Uuid::now_v7();
         Envelope {
-            v: PROTOCOL_VERSION,
             id,
             thread: id,
             reply_to: None,
@@ -261,34 +448,44 @@ impl Envelope {
             model: ModelChoice::default(),
             body: Body {
                 text: text.into(),
-                attachments: Vec::new(),
+                refs: Vec::new(),
             },
+            expects: None,
+            shape: None,
+            deadline_s: None,
+            status: None,
+            data: None,
+            note: None,
+            code: None,
         }
     }
 
     /// A reply on the same thread, addressed back to the sender, one hop further.
     pub fn reply(&self, from: Address, text: impl Into<String>) -> Self {
-        Envelope {
-            v: PROTOCOL_VERSION,
-            id: Uuid::now_v7(),
-            thread: self.thread,
-            reply_to: Some(self.id),
-            from,
-            to: self.from.clone(),
-            kind: MessageKind::Reply,
-            hops: self.hops.saturating_add(1),
-            ttl_s: self.ttl_s,
-            created_at: OffsetDateTime::now_utc(),
-            model: ModelChoice::default(),
-            body: Body {
-                text: text.into(),
-                attachments: Vec::new(),
-            },
-        }
+        let mut r = Envelope::new(from, self.from.clone(), MessageKind::Reply, text);
+        r.thread = self.thread;
+        r.reply_to = Some(self.id);
+        r.hops = self.hops.saturating_add(1);
+        r.ttl_s = self.ttl_s;
+        r
+    }
+
+    /// An error on the same thread, back to the sender, with its stable `code`.
+    pub fn error(&self, from: Address, code: &str, text: impl Into<String>) -> Self {
+        let mut e = self.reply(from, text);
+        e.kind = MessageKind::Error;
+        e.code = Some(code.to_owned());
+        e
     }
 
     pub fn is_expired(&self, now: OffsetDateTime) -> bool {
         now - self.created_at > time::Duration::seconds(i64::from(self.ttl_s))
+    }
+
+    /// When an ask with `deadline_s` fails with code `timeout`.
+    pub fn deadline(&self) -> Option<OffsetDateTime> {
+        self.deadline_s
+            .map(|s| self.created_at + time::Duration::seconds(i64::from(s)))
     }
 }
 
@@ -348,6 +545,10 @@ pub enum ProtoError {
     BadAddress(String),
     #[error("hop limit: {hops} > {max}")]
     HopLimit { hops: u8, max: u8 },
+    #[error("bad ref: {0}")]
+    BadRef(String),
+    #[error("unknown ask state: {0}")]
+    BadState(String),
 }
 
 #[cfg(test)]
@@ -470,6 +671,119 @@ mod tests {
         assert_eq!(
             limits.check_hops(&env),
             Err(ProtoError::HopLimit { hops: 7, max: 6 })
+        );
+    }
+
+    #[test]
+    fn ask_state_only_moves_forward() {
+        use AskState::*;
+        assert!(Queued.advances_to(Delivered));
+        assert!(Queued.advances_to(Read));
+        assert!(Read.advances_to(Answered));
+        assert!(Delivered.advances_to(Failed));
+        assert!(!Read.advances_to(Delivered));
+        assert!(!Answered.advances_to(Failed));
+        assert!(!Failed.advances_to(Answered));
+        assert!(Read.is_open() && !Answered.is_open() && !Failed.is_open());
+        for s in [Queued, Delivered, Read, Answered, Failed] {
+            assert_eq!(s.as_str().parse::<AskState>(), Ok(s));
+        }
+        assert!("lost".parse::<AskState>().is_err());
+    }
+
+    #[test]
+    fn a_ref_names_one_thing_and_reads_as_one_line() {
+        let path = Ref {
+            path: Some("/r/a.rs".into()),
+            lines: Some("10-80".into()),
+            ..Ref::default()
+        };
+        assert_eq!(path.validate(), Ok(()));
+        assert_eq!(path.label(), "/r/a.rs:10-80");
+        let commit = Ref {
+            commit: Some("1a2b3c".into()),
+            ..Ref::default()
+        };
+        assert_eq!(commit.label(), "commit 1a2b3c");
+        let remote = Ref {
+            remote: true,
+            ..path.clone()
+        };
+        assert_eq!(remote.label(), "/r/a.rs:10-80 (remote: not on this machine)");
+        for bad in [
+            Ref::default(),
+            Ref {
+                commit: Some("c".into()),
+                task: Some("t".into()),
+                ..Ref::default()
+            },
+            Ref {
+                commit: Some("c".into()),
+                lines: Some("3".into()),
+                ..Ref::default()
+            },
+            Ref {
+                lines: Some("a-b".into()),
+                ..path.clone()
+            },
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            refs_block(&[path, commit]),
+            "\nRefs:\n- /r/a.rs:10-80\n- commit 1a2b3c"
+        );
+        assert_eq!(refs_block(&[]), "");
+    }
+
+    #[test]
+    fn json_is_read_from_the_whole_text_or_its_last_json_block() {
+        assert_eq!(json_in(" {\"a\":1} "), Some(serde_json::json!({"a": 1})));
+        assert_eq!(
+            json_in("Here:\n```json\n[1]\n```\nand\n```json\n{\"ok\":true}\n```\ndone"),
+            Some(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(json_in("no data here"), None);
+        assert_eq!(json_in("```json\n{broken\n```"), None);
+    }
+
+    #[test]
+    fn new_fields_round_trip_and_unset_ones_stay_out() {
+        let ask = Envelope::new(addr("pi.w.1"), addr("claude"), MessageKind::Ask, "q");
+        let json = serde_json::to_string(&ask).expect("serialize");
+        for absent in ["expects", "deadline_s", "status", "data", "note", "code", "refs"] {
+            assert!(!json.contains(absent), "{absent} in {json}");
+        }
+        let mut rep = ask.reply(addr("claude.w.1"), "no");
+        rep.status = Some(ReplyStatus::Declined);
+        rep.data = Some(serde_json::json!({"ok": false}));
+        let back: Envelope =
+            serde_json::from_str(&serde_json::to_string(&rep).expect("ser")).expect("de");
+        assert_eq!(back, rep);
+        let err = ask.error(addr("claude.w.1"), "timeout", "too late");
+        assert_eq!(err.kind, MessageKind::Error);
+        assert_eq!(err.code.as_deref(), Some("timeout"));
+        assert_eq!(err.reply_to, Some(ask.id));
+    }
+
+    #[test]
+    fn an_ask_with_expects_refs_and_a_deadline_round_trips() {
+        let mut ask = Envelope::new(addr("pi.w.1"), addr("claude"), MessageKind::Ask, "check it");
+        ask.expects = Some(Expects::Json);
+        ask.shape = Some("{ok: bool}".into());
+        ask.body.refs.push(Ref {
+            commit: Some("abc".into()),
+            ..Ref::default()
+        });
+        ask.deadline_s = Some(5);
+        let json = serde_json::to_string(&ask).expect("ser");
+        assert!(json.contains(r#""expects":"json""#), "{json}");
+        assert!(json.contains(r#""refs":[{"commit":"abc"}]"#), "{json}");
+        let back: Envelope = serde_json::from_str(&json).expect("de");
+        assert_eq!(back, ask);
+        assert_eq!(
+            ask.deadline(),
+            Some(ask.created_at + time::Duration::seconds(5))
         );
     }
 

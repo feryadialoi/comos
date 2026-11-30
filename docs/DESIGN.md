@@ -106,25 +106,77 @@ One shape for every message, local or remote. Defined in `crates/proto`.
 
 ```json
 {
-  "v": 1,
   "id": "0193...",            // UUIDv7, also the dedupe key
   "thread": "0193...",        // first message's id
-  "reply_to": null,           // id this answers
+  "reply_to": null,           // id this answers (a follow-up ask: the reply it follows)
   "from": "claude.comos.1",
   "to": "codex@comos",
   "kind": "ask",              // tell | ask | reply | error
   "hops": 0,                  // +1 each time a woken agent sends on the same thread
   "ttl_s": 3600,
   "created_at": "2026-11-27T04:10:00Z",
-  "body": { "text": "Review crates/proto/src/lib.rs for serde mistakes", "attachments": [] }
+  "body": { "text": "Review the parser", "refs": [{ "path": "/repo/src/parse.rs", "lines": "10-80" }] },
+  // each optional and left out when unset:
+  "expects": "json", "shape": "{ok: bool, issues: [string]}",   // ask: answer with data
+  "deadline_s": 300,          // ask: fails with code timeout this long after created_at
+  "status": "declined",       // reply: declined | busy (absent: ok)
+  "data": { "ok": true },     // reply: a JSON value, for an ask that expects json
+  "note": "...",              // reply: what the daemon found wrong with it (no valid data)
+  "code": "wake_failed"       // error: stable reason
 }
 ```
 
 - `tell`: no reply expected.
 - `ask`: sender wants a `reply` on the same thread.
-- `error`: the daemon or adapter could not deliver or the woken turn failed.
-- Attachments are file paths plus sha256, never inline bytes. The envelope carries them, but no
-  tool sets them yet, and cross-host transfer of files is not built.
+- `reply`: the answer, with `status` ok (the default), `declined` or `busy`; the text says why.
+- `error`: the daemon could not deliver, or the woken turn failed. `code` is one of
+  `no_live_endpoint`, `unknown_endpoint`, `hop_limit`, `wake_limit`, `expired`, `wake_failed`,
+  `timeout`, or a refusal reason from a paired host.
+- A ref points at something instead of pasting it: `{path, lines?}` (a relative path is made
+  absolute against the sender's cwd), `{commit}` or `{task}`, at most 10. A file ref that came
+  from another host is marked `remote`: the receiver cannot open it. The receiver sees refs as a
+  short list under the text. Cross-host file transfer is not built.
+
+### 5.1 Ask state, progress, receipts
+
+Each ask has a delivery state, kept with the stored message and moving forward only:
+`queued` (stored, its target is being woken or it waits in the outbox for a host), `delivered`
+(in a live inbox, or accepted by the host), `read` (taken by the target, or its woken turn
+started), then `answered` (a reply came back) or `failed` (an error came back, or the deadline
+passed). While an ask is open, `comos_wait` on its thread answers `pending: true` with `state`
+and, if the answerer sent any, the latest `progress` line.
+
+`comos_progress` (the ask's `message_id`, default the ask you are answering; short text) sets
+that line. It is not mail: it is stored on the ask, wakes nobody and does not end a wait.
+
+Across the mesh, state and progress go back to the asking host as a receipt, a mesh request
+`{"op": "receipt", "id", "state"?, "progress"?}`: never stored as a message, sent only while
+connected, and applied only to an ask that host was sent.
+
+### 5.2 Follow-ups, fan-out, structured answers, deadlines
+
+- **Follow-up.** `comos_ask` with `thread` (and no `to`) sends the next ask on that thread to
+  the endpoint that answered there, with `reply_to` its last reply, so it is resumed (or still
+  warm) with its context. With several answerers on the thread, `to` picks one. Hop and wake
+  limits count per thread, as before.
+- **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `comos_wait`
+  there returns the replies so far and `waiting_on` (each open ask's target and state); `all:
+  true` returns only when every ask is answered or failed (or at the timeout). `comos_ask` with
+  `wait_s` and several targets waits for all.
+- **Structured answers.** An ask with `expects: "json"` (and an optional `shape` hint) tells the
+  receiver to answer with `comos_reply` `data`. A woken turn's final text is read as JSON, or its
+  last fenced `json` block. A reply with no valid data is still delivered, with `data: null` and
+  a `note`.
+- **Deadline.** `deadline_s` on an ask: when it passes with the ask open, the sender gets an
+  `error` with code `timeout`, a woken or warm turn answering it is cancelled, and the target's
+  unread copy is withdrawn (a late `comos_reply` is refused with `expired`). The timer is in
+  memory: a daemon restart drops it, and the ask then ends by its `ttl_s` as before.
+
+### 5.3 One protocol
+
+There is one envelope and one mesh protocol, with no version negotiation. Paired hosts must run
+the same build: both machines are updated together with `comos update`. A host on another
+build is not supported.
 
 ## 6. Delivery
 
@@ -203,11 +255,12 @@ Message plane (the control tools are in section 9.4):
 |---|---|---|
 | `comos_whoami` | | own endpoint name, kind and project |
 | `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
-| `comos_send` | `to`, `text`, `tier?`, `model?` | message id (`tell`) |
-| `comos_ask` | `to`, `text`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` |
-| `comos_wait` | `thread?`, `timeout_s` (max 50) | unread messages (on that thread), or `pending` |
+| `comos_send` | `to`, `text`, `refs?` | message id (`tell`) |
+| `comos_ask` | `to` (one or up to 5), `text`, `thread?`, `refs?`, `expects?`, `shape?`, `deadline_s?`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` with `state` |
+| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?` | unread messages (on that thread), or `pending`; on an ask thread `state`, `progress`, `waiting_on` |
 | `comos_inbox` | | unread messages, marked read |
-| `comos_reply` | `message_id`, `text` | message id |
+| `comos_reply` | `message_id`, `text`, `status?`, `data?`, `refs?` | message id |
+| `comos_progress` | `message_id?`, `text` | nothing; the asker's `comos_wait` shows it |
 
 ## 8. Live nudges
 
@@ -625,7 +678,8 @@ own `comos mcp` and can spawn workers that spawn workers:
 | Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$COMOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
 | Shutdown | SIGTERM or Ctrl-C closes the mesh connections, so peers see the host go at once rather than at the idle timeout |
 
-Not built yet: relaying through a third host, aliases, file attachments across hosts.
+Not built yet: relaying through a third host, aliases, file transfer across hosts (a file ref
+from there is marked `remote`).
 
 ## 13. Crates
 
