@@ -309,6 +309,9 @@ async fn run(cmd: Cmd) -> ExitCode {
                 Ok(e) => e,
                 Err(e) => return fail(e),
             };
+            let worker = std::env::var("COMOS_WORKER")
+                .ok()
+                .filter(|w| !w.is_empty());
             let cfg = comos_mcp::Config {
                 kind,
                 paths,
@@ -320,7 +323,11 @@ async fn run(cmd: Cmd) -> ExitCode {
                 cwd: cwd.map(|c| c.display().to_string()),
                 endpoint: std::env::var("COMOS_ENDPOINT")
                     .ok()
-                    .filter(|s| !s.is_empty()),
+                    .filter(|s| !s.is_empty())
+                    // A server the agent starts from its own config gets no name from comosd,
+                    // but in a worker it inherits the worker's.
+                    .or_else(|| worker.clone()),
+                worker: worker.is_some(),
                 hops: std::env::var("COMOS_HOPS")
                     .ok()
                     .and_then(|h| h.parse().ok())

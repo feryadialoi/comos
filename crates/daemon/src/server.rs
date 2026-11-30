@@ -263,6 +263,10 @@ struct RegisterParams {
     session: Option<String>,
     cwd: Option<String>,
     name: Option<String>,
+    /// A worker's `comos mcp`: when `name` is live already (the worker has another one), use
+    /// that endpoint instead of taking a new name.
+    #[serde(default)]
+    share: bool,
     /// The registering `comos mcp`'s ancestry, nearest first, so its agent's hooks find it.
     #[serde(default)]
     pids: Vec<u32>,
@@ -448,8 +452,16 @@ impl Daemon {
                 format!("this connection is already {name}"),
             ));
         }
-        let ep = self
-            .store()
+        let mut store = self.store();
+        if p.share
+            && let Some(name) = p.name.as_deref()
+            && let Some(ep) = store.endpoint(name).map_err(store_err)?
+            && ep.live
+        {
+            // Not this connection's endpoint: its end leaves the endpoint live.
+            return to_value(ep);
+        }
+        let ep = store
             .register(
                 NewEndpoint {
                     kind: p.kind,
@@ -461,6 +473,7 @@ impl Daemon {
                 OffsetDateTime::now_utc(),
             )
             .map_err(store_err)?;
+        drop(store);
         eprintln!("comosd: {} registered", ep.name);
         self.nudges.registered(&ep.name, p.pids);
         *registered = Some(ep.name.clone());

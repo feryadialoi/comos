@@ -544,7 +544,14 @@ fn worktree_free(root: &str, worker: &str) -> bool {
     !path.exists() && !branch_exists
 }
 
-fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcError> {
+/// Make the worktree and branch of `worker`. git runs the repository's `post-checkout` hook
+/// there, so when a worker asked for the spawn (`spawner`) the hook runs as that worker, like
+/// its shell and its done check (DESIGN.md section 10), and not as the human.
+fn create_worktree(
+    root: &str,
+    worker: &str,
+    spawner: Option<&str>,
+) -> Result<(String, String), RpcError> {
     let (path, branch) = worktree_place(root, worker);
     let parent = path.parent().ok_or_else(|| {
         RpcError::app("worktree_failed", "worktree path has no parent directory")
@@ -555,13 +562,17 @@ fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcErro
             format!("cannot create worktree parent: {e}"),
         )
     })?;
-    let output = std::process::Command::new("git")
-        .args(["-C", root, "worktree", "add"])
+    let mut git = std::process::Command::new("git");
+    git.args(["-C", root, "worktree", "add"])
         .arg(&path)
         .args(["-b", &branch])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_INDEX_FILE");
+    if let Some(spawner) = spawner {
+        git.env("COMOS_WORKER", spawner).env("COMOS_MANAGED", "1");
+    }
+    let output = git
         .output()
         .map_err(|e| {
             RpcError::app(
@@ -901,7 +912,8 @@ impl Daemon {
         if let Some(root) = root {
             // git can fail after making both, as when the repository's checkout hook does.
             // Neither was there when the name was reserved, so what is there now is ours.
-            let (path, branch) = create_worktree(root, &row.name).inspect_err(|_| {
+            let spawner = Some(row.supervisor.as_str()).filter(|s| self.is_worker(s));
+            let (path, branch) = create_worktree(root, &row.name, spawner).inspect_err(|_| {
                 if !worktree_free(root, &row.name) {
                     remove_worktree(root, &row.name);
                 }
@@ -1135,6 +1147,7 @@ impl Daemon {
                             &tool,
                             &full,
                             &self.policy_hold,
+                            &self.cfg.policy.allow_tools,
                         ) {
                             policy::Decision::Allow(rule) => {
                                 let _ = commands.send(Command::Answer {

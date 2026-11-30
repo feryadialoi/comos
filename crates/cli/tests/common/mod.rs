@@ -23,6 +23,23 @@ impl Mcp {
         Self::spawn(cmd, home, cwd)
     }
 
+    /// The `comos mcp` an agent running as `worker` starts: from its own config, which names
+    /// no project and passes only the worker's inherited environment, or with `endpoint` as
+    /// well, as the driver's own MCP config does.
+    pub fn start_in_worker(
+        home: &Path,
+        kind: &str,
+        cwd: &Path,
+        worker: &str,
+        endpoint: Option<&str>,
+    ) -> Mcp {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        cmd.args(["mcp", "--kind", kind]);
+        let mut env = vec![("COMOS_WORKER", worker), ("COMOS_MANAGED", "1")];
+        env.extend(endpoint.map(|e| ("COMOS_ENDPOINT", e)));
+        Self::spawn_with(cmd, home, cwd, &env)
+    }
+
     /// Like `start`, but with a shell between this process and `comos mcp`, as an agent that
     /// runs its MCP servers through a shell would have.
     pub fn start_under_shell(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
@@ -33,12 +50,19 @@ impl Mcp {
         Self::spawn(cmd, home, cwd)
     }
 
-    fn spawn(mut cmd: Command, home: &Path, cwd: &Path) -> Mcp {
+    fn spawn(cmd: Command, home: &Path, cwd: &Path) -> Mcp {
+        Self::spawn_with(cmd, home, cwd, &[])
+    }
+
+    fn spawn_with(mut cmd: Command, home: &Path, cwd: &Path, env: &[(&str, &str)]) -> Mcp {
         let mut child = cmd
             .current_dir(cwd)
             .env("COMOS_HOME", home)
             .env_remove("COMOS_ENDPOINT")
             .env_remove("COMOS_HOPS")
+            // A session's server is no worker's, even when the tests run in a worker's shell.
+            .env_remove("COMOS_WORKER")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

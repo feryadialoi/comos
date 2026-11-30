@@ -195,11 +195,19 @@ sequenceDiagram
 | Start a worker | `comos_spawn` with `kind`, `tier`, and `worktree: true` for its own branch under `<repo>/.comos/worktrees` |
 | Give it work | `comos_dispatch` with `prompt`; tasks queue while it is busy |
 | Prove it is done | `check`: a shell command run after the turn; a non-zero exit fails the task |
-| Let it work alone | `policy: "worktree"`: edits and commands inside its directory are approved; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
+| Let it work alone | `policy: "worktree"`: edits and commands inside its directory are approved, and so are reads of system paths and temp directories; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
 | Hear back | the result arrives as mail on thread = task id; `comos_wait` on it, no polling |
 | Change course | `comos_steer` mid-turn; `comos_cancel`, with `wrap_up` to commit WIP and write a handoff note first |
 | Hand it on | `comos_handover` to another worker or kind: wrap-up, then a new task with the note and the commit |
 | See it all | `comos_status` (state, model, token usage), `comos_watch` for one task |
+
+The policy answers file and shell tools. Tools it should also allow without asking are named in
+`config.toml`, matched exactly, and each such answer is recorded with the rule `allowed_tool`:
+
+```toml
+[policy]
+allow_tools = ["mcp__memoryos__commit_facts", "mcp__memoryos__recall_candidates"]
+```
 
 Workers survive a daemon restart and resume their sessions. A worker runs in its own process
 group, so stopping it stops everything it started.

@@ -287,6 +287,7 @@ Findings from the real runs:
   them with `--permission-prompt-tool stdio`.
 - agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
   worker has the comos tools without any user config. pi still needs `pi mcp add` (phase 2).
+  agy starts the `comos` server of its own config instead when it has one (section 16).
 - Workers are stored and resumed with their sessions after a daemon restart (section 9.6).
 
 Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
@@ -495,7 +496,8 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
 `rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
-(decided 2026-11-28): workers keep test homes and notes there. Each automatic answer is an
+(decided 2026-11-28): workers keep test homes and notes there. `[policy] allow_tools = [...]`
+names tools allowed without asking, matched exactly (section 16). Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
@@ -574,7 +576,8 @@ own `comos mcp` and can spawn workers that spawn workers:
   (`<endpoint>@<host>`) is a root.
 - The CLI in a worker's shell is the worker too. comosd starts each worker process with
   `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
-  same (and `COMOS_MANAGED`), as a check may run code the worker wrote. Where it is set
+  same (and `COMOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
+  of a worktree a worker's spawn makes (section 16). Where it is set
   `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
   worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
@@ -673,3 +676,57 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
 | 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |
+
+## 16. Hardening
+
+Fixes found while running ComOS on itself (built 2026-11-30).
+
+- **One endpoint per worker.** A worker's `comos mcp` registers under the worker's name. The
+  drivers name it with `COMOS_ENDPOINT` (claude in `--mcp-config`, codex in `-c mcp_servers`,
+  ACP in the session's `mcpServers`). An agent may start the server of its own config instead:
+  a real agy worker runs only that one, which gets no `COMOS_ENDPOINT` and so showed up as a
+  second, session endpoint named after the folder (`agy.<folder>.1`). `comos mcp` now falls
+  back to the `COMOS_WORKER` it inherits. When a worker's agent starts both servers, the second
+  registers with `share` and gets the live endpoint instead of a new name; the endpoint stays
+  live while the first is up, and the one left takes the name over with its next call.
+- **A read is a read.** The approval policy took every call that names a path for an edit, so
+  agy's `File` tool reading `/opt/homebrew/...` with `StartLine` and `EndLine` was held. A file
+  call whose fields carry nothing to put in the file (no content, replacement, edit or patch
+  field) is now a read, rule `read`: allowed inside the worker's directory, the read-only system
+  paths and the temp directories, and held elsewhere (`~/.ssh`, the real `~/.comos`). A tool
+  named as an edit, or a request that is not a whole JSON object, is never a read.
+- **`[policy] allow_tools`.** Tool names the policy allows without asking, matched exactly (for
+  example `"mcp__memoryos__commit_facts"`), default none. The policy otherwise answers only file
+  and shell calls, so every memory or search tool of a worker went to its supervisor. An allowed
+  tool is an `approval_auto` event with the rule `allowed_tool`. The name is all that is
+  matched: listing a shell tool (`Bash`) would allow every command, hold rules included.
+- **OpenCode shell events carry the command.** opencode announces a tool call as a `tool_call`
+  with `status: "pending"` before its input is whole: a shell call has only `{"cwd": ...}`
+  there, and the command arrives in a later `tool_call_update` (`rawInput.command`, sent twice,
+  then one with `status: "completed"` and no input; captured from a real run). The ACP driver
+  holds a `pending` call and records its `tool` event from the first update that has an input,
+  or as announced when the call or the turn ends without one. So `comos watch`, `comos events`
+  and `comos top` show what ran. agy sends its input with the `tool_call` and is unchanged.
+- **A Codex file change approval names its files.** `item/fileChange/requestApproval` carries
+  only `itemId`, `reason` and `grantRoot`, the last two usually null (captured from a real run),
+  so the request showed nothing. The files are in the `item/started` notification of that item
+  (`changes: [{path, kind: {type, move_path}, diff}]`). The driver keeps them per item and
+  passes `{"changes": [{"path", "kind"}], "reason"?, "grantRoot"?}` as the detail, with the
+  diffs in the whole request; a move's destination is a path of its own. The policy applies its
+  edit rule to every path: a change inside the worker's directory is `edit_in_cwd`, one outside
+  is held with the path named.
+- **A worktree hook is the worker that asked.** `git worktree add` runs the repository's
+  `post-checkout` hook in the new worktree. comosd ran it with its own environment, so the
+  `comos` CLI in a hook acted as `human` even when a worker asked for the spawn. That git
+  command now gets `COMOS_WORKER=<the spawning worker>` and `COMOS_MANAGED=1` when the caller
+  is a worker, like a worker's shell and its done check (section 10). A spawn by a session or
+  the human runs the hook as before.
+- **Code in a heredoc body is not a list of paths.** The policy scans a heredoc body for paths
+  a script could open, and took a lone `/` (a division, `'/'`) and comment markers (`//!`,
+  `///`, `/*`) for paths outside the worktree, holding harmless edits. In a body a token is now
+  a path only when it looks like one: `/`, `~/` or `$HOME/` followed by a segment that starts
+  with a name character (`/etc/hosts`, `~/.ssh/id_rsa`), which is still held. Two or more
+  slashes before a name are a path as well when the first segment is a top-level directory of
+  this machine (one metadata call on `/<segment>`): `//etc/hosts` is held as `/etc/hosts`,
+  while `//TODO` is a comment. On a shell line a lone `/` stays a path, so `cd / && rm -rf *`
+  is held.

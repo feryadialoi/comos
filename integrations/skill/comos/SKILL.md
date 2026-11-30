@@ -77,6 +77,9 @@ A worker is a persistent agent you drive across several tasks.
   new one gets the prompt, that note and the HEAD commit. It returns the new `worker` and `task`
   at once; approve the old task's commit if asked. `comos_cancel` with `wrap_up` does the first
   half only and keeps the note as the task's `handoff`.
+- **A worker may delegate** light work (searching, reading, running a test, mechanical edits) to
+  one helper on the fast tier with `comos_spawn`; it checks the helper's result and kills it
+  with `comos_kill` when done.
 
 On a paired host that allows it, `comos_spawn` takes `host` and a `cwd` on that machine. Name its
 workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_steer`, `comos_approve`,
