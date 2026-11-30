@@ -13,14 +13,16 @@ use time::OffsetDateTime;
 use super::focus;
 use super::layout::{self, CARD_HEIGHT, Handed};
 use super::request::{self, Row, Seen, Sight};
-use super::state::{App, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis};
+use super::state::{
+    App, AskRow, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis,
+};
 use crate::events::{self, fit, model_name, one_line};
 
 /// Event lines the open detail card asks for.
 const DETAIL_LINES: usize = 8;
 /// The graph's narrowest and widest cards.
-const CARD_MIN: usize = 24;
-const CARD_MAX: usize = 40;
+pub(super) const CARD_MIN: usize = 24;
+pub(super) const CARD_MAX: usize = 40;
 /// Columns of a tree row's state, `⏸ waiting on you 12m05s`.
 const STATE_WIDTH: usize = 23;
 const TOKENS_WIDTH: usize = 7;
@@ -145,7 +147,7 @@ pub(super) fn put(buf: &mut Buffer, area: Rect, row: u16, text: &Line) {
 /// How tall the whole frame is at `width` columns when nothing has to be cut or scrolled.
 pub fn natural_height(app: &App, width: u16, now: i64) -> u16 {
     if app.focus.is_some() {
-        return focus::natural_height(app, width);
+        return focus::natural_height(app, width, now);
     }
     let approval = if app.card_approval().is_some() {
         layout::APPROVAL_HEIGHT
@@ -163,6 +165,8 @@ fn main_height(app: &App, width: u16, now: i64) -> u16 {
         View::Tree => tree_lines(app, inner, now).0.len(),
         View::Graph => graph_of(app, now).height,
         View::Timeline => app.workers.len() + 2,
+        // A line per ask, and the selected one's text under it.
+        View::Asks => app.asks.len() + usize::from(!app.asks.is_empty()),
         // Cards of their own in place of the main card.
         View::Stats => {
             let rows: usize = stats_cards(app).iter().map(|(_, lines)| lines.len() + 2).sum();
@@ -192,6 +196,10 @@ pub fn draw(frame: &mut Frame, app: &App, now: i64) -> Seen {
     let mut seen = Seen::new();
     if app.reading.is_some() {
         request_view(frame.buffer_mut(), area, app, now, &mut seen);
+        return seen;
+    }
+    if app.inside.is_some() {
+        super::inside::draw(frame.buffer_mut(), area, app, now, &mut seen);
         return seen;
     }
     if app.focus.is_some() {
@@ -365,6 +373,12 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
             (" · ".to_owned(), dim()),
             (format!("{tokens}{tokens_word}"), Style::new()),
         ];
+        // Asks between agents that are no workers count too: they are work going on.
+        if app.focus.is_none() && !app.asks.is_empty() {
+            let word = if long { " asks open" } else { " asks" };
+            pieces.push((" · ".to_owned(), dim()));
+            pieces.push((format!("{}{word}", app.asks.len()), Style::new()));
+        }
         if let Some((used, budget, daily)) = app.focus_budget() {
             let word = if long { "subtree budget" } else { "budget" };
             let (spent, budget_text) = (layout::tokens(used), layout::tokens(budget));
@@ -403,10 +417,20 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Graph => "graph · ▼ supervises  ┊ handed over",
         View::Timeline => "timeline · last 30 minutes",
         View::Stats => return stats_view(buf, area, app),
+        View::Asks => "asks · open threads between any agents",
     };
     let inside = card(buf, area, vec![(title.into(), bold())], None, dim());
+    // Asks between live agents are there with no worker at all.
+    if app.view == View::Asks {
+        return asks_view(buf, inside, app, now);
+    }
     if app.workers.is_empty() {
+        let asks = format!(
+            "no workers yet: comos spawn --kind <kind> · k shows {} open asks",
+            app.asks.len()
+        );
         let text = match app.link {
+            Link::Online if !app.asks.is_empty() => asks.as_str(),
             Link::Online => "no workers yet: comos spawn --kind <kind>",
             _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
         };
@@ -418,7 +442,89 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Tree => tree_view(buf, inside, app, now),
         View::Graph => graph_view(buf, inside, app, now),
         View::Timeline => timeline_view(buf, inside, app, now),
-        View::Stats => {}
+        View::Stats | View::Asks => {}
+    }
+}
+
+/// What an ask's answerer is doing, as the asks view says it: its woken turn's last event and
+/// tool call, else the answerer's latest progress line.
+pub(super) fn ask_activity(ask: &AskRow) -> (String, Style) {
+    if let Some(a) = &ask.answering {
+        let ms = |s: u64| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let when = match a.quiet_s {
+            Some(q) => format!("quiet {}", layout::age(ms(q))),
+            None => format!("running {}", layout::rough_age(ms(a.for_s))),
+        };
+        let doing = a.doing.as_deref().map(|d| format!(" · {}", one_line(d)));
+        return (format!("{when}{}", doing.unwrap_or_default()), Style::new());
+    }
+    match &ask.progress {
+        Some(p) => (format!("progress: {}", one_line(p)), Style::new()),
+        None => (String::new(), dim()),
+    }
+}
+
+/// An ask's state word and its style: waiting to be read is amber, as the answer is not
+/// being worked on yet.
+fn ask_state(state: &str) -> (String, Style) {
+    let style = match state {
+        "queued" | "delivered" => amber(),
+        _ => Style::new(),
+    };
+    (state.to_owned(), style)
+}
+
+/// The asks view: one line per open ask, newest first, the selected one with its text.
+fn asks_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    let width = usize::from(area.width);
+    if app.asks.is_empty() {
+        let text = match app.link {
+            Link::Online => "no open asks",
+            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+        };
+        put(buf, area, 0, &line(vec![(text.into(), dim())], width));
+        return;
+    }
+    let pair = |a: &AskRow| format!("{} → {}", one_line(&a.from), one_line(&a.to));
+    let pair_width = app.asks.iter().map(|a| columns(&pair(a))).max().unwrap_or(0);
+    let pair_width = pair_width.min(width / 2);
+    let selected = app.ask_index();
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (at, ask) in app.asks.iter().enumerate() {
+        let here = selected == Some(at);
+        let age = layout::rough_age(now - ask.created_at.saturating_mul(1000));
+        let (mark_text, mark_style) = mark(&ask.to);
+        let (state, state_style) = ask_state(&ask.state);
+        let (doing, doing_style) = ask_activity(ask);
+        let left = format!("{}{mark_text} ", if here { "› " } else { "  " });
+        let fixed = columns(&left) + pair_width + 2 + 10 + 2 + columns(&age) + 1;
+        let room = width.saturating_sub(fixed);
+        let (doing, _, _) = fit(&doing, room);
+        let pad = room.saturating_sub(columns(&doing));
+        let name_style = if here { bold() } else { Style::new() };
+        let (pair_text, _, _) = fit(&pair(ask), pair_width);
+        let pair_pad = pair_width.saturating_sub(columns(&pair_text));
+        rows.push(line(
+            vec![
+                (left, mark_style),
+                (format!("{pair_text}{}  ", " ".repeat(pair_pad)), name_style),
+                (format!("{state:<10}  "), state_style),
+                (format!("{doing}{} ", " ".repeat(pad)), doing_style),
+                (age, dim()),
+            ],
+            width,
+        ));
+        if here {
+            let text = format!("    \"{}\"", one_line(&ask.text));
+            rows.push(line(vec![(text, dim())], width));
+        }
+    }
+    // Keep the selection on the screen.
+    let height = usize::from(area.height);
+    let at = selected.unwrap_or(0) + 1;
+    let skip = (at + 1).saturating_sub(height);
+    for (row, text) in rows.iter().skip(skip).enumerate() {
+        put(buf, area, row as u16, text);
     }
 }
 
@@ -751,15 +857,60 @@ fn graph_of(app: &App, now: i64) -> layout::Graph {
     layout::graph(&app.tree, &app.collapsed, width, &handed)
 }
 
+/// What one graph card shows: its title, border and three lines, and what goes dimmed after
+/// the first line where there is room.
+pub(super) struct Face {
+    pub title: String,
+    pub border: Style,
+    pub lines: [(String, Style); 3],
+    pub total: String,
+}
+
 fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     let graph = graph_of(app, now);
+    let face = |node: usize| {
+        let node_id = &app.tree.nodes[node].id;
+        let name = node_id.name();
+        let is_selected = app.selected.as_ref() == Some(node_id);
+        let waits = matches!(node_id, NodeId::Worker(_)) && app.waits(name)
+            || app.collapsed.contains(node_id) && app.rollup(node).waiting > 0;
+        let fold = match app.collapsed.contains(node_id) {
+            true => "▸ ",
+            false => "",
+        };
+        let (lines, total) = card_lines(app, node, now);
+        Face {
+            title: format!("{fold}{}", one_line(name)),
+            border: border_style(waits, is_selected),
+            lines,
+            total,
+        }
+    };
+    paint_graph(buf, area, &app.tree, &graph, app.selected.as_ref(), &face);
+}
+
+/// A card's border: amber while it waits on you, bold when selected.
+pub(super) fn border_style(waits: bool, selected: bool) -> Style {
+    match (waits, selected) {
+        (true, true) => amber().add_modifier(Modifier::BOLD),
+        (true, false) => amber(),
+        (false, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        (false, false) => dim(),
+    }
+}
+
+/// Paint a laid-out graph of `tree`'s cards, scrolled so the selected card shows.
+pub(super) fn paint_graph(
+    buf: &mut Buffer,
+    area: Rect,
+    tree: &super::state::Tree,
+    graph: &layout::Graph,
+    selected: Option<&NodeId>,
+    face: &dyn Fn(usize) -> Face,
+) {
     let (width, height) = (usize::from(area.width), usize::from(area.height));
-    let selected = app
-        .selected
-        .as_ref()
-        .and_then(|id| app.tree.find(id))
-        .and_then(|n| graph.place(n));
-    let (from_x, from_y) = selected.map_or((0, 0), |p| {
+    let chosen = selected.and_then(|id| tree.find(id)).and_then(|n| graph.place(n));
+    let (from_x, from_y) = chosen.map_or((0, 0), |p| {
         (
             layout::pan(p.x, p.width, graph.width, width),
             layout::pan(p.y, CARD_HEIGHT, graph.height, height),
@@ -792,27 +943,17 @@ fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         paint(*x, *y, &cut(text, *room), amber());
     }
     for p in &graph.places {
-        let node = &app.tree.nodes[p.node];
+        let node = &tree.nodes[p.node];
         let name = node.id.name();
-        let is_selected = app.selected.as_ref() == Some(&node.id);
-        let waits = matches!(node.id, NodeId::Worker(_)) && app.waits(name)
-            || app.collapsed.contains(&node.id) && app.rollup(p.node).waiting > 0;
-        let border = match (waits, is_selected) {
-            (true, true) => amber().add_modifier(Modifier::BOLD),
-            (true, false) => amber(),
-            (false, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            (false, false) => dim(),
-        };
+        let Face {
+            title,
+            border,
+            lines,
+            total,
+        } = face(p.node);
         let (glyph, glyph_style) = mark(name);
-        let fold = match app.collapsed.contains(&node.id) {
-            true => "▸ ",
-            false => "",
-        };
-        let lead = if is_selected { "›" } else { "─" };
-        let title = cut(
-            &format!("{fold}{}", one_line(name)),
-            p.width.saturating_sub(7),
-        );
+        let lead = if selected == Some(&node.id) { "›" } else { "─" };
+        let title = cut(&title, p.width.saturating_sub(7));
         let fill = p.width.saturating_sub(columns(&title) + 7);
         paint(p.x, p.y, &format!("╭{lead} "), border);
         paint(p.x + 3, p.y, glyph, glyph_style);
@@ -823,7 +964,6 @@ fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             &format!(" {}╮", "─".repeat(fill)),
             border,
         );
-        let (lines, total) = card_lines(app, p.node, now);
         let after = columns(&lines[0].0);
         for (i, (text, style)) in lines.into_iter().enumerate() {
             let y = p.y + 1 + i;
@@ -987,7 +1127,7 @@ pub(super) fn with_cwd(event: &FeedEvent, cwd: Option<&str>) -> serde_json::Valu
 }
 
 /// An event as the detail card shows it: a badge, its color and the detail.
-fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
+pub(super) fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
     use events::Color::{Amber, Dim, Plain};
     let data = with_cwd(event, cwd);
     let field = |key: &str| data[key].as_str().unwrap_or("").to_owned();
@@ -1113,6 +1253,9 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             format!("hand {worker} over to a kind or worker (enter, esc):"),
             text,
         ),
+        Mode::Steer { worker, text, .. } => {
+            prompt(format!("tell {worker} (enter sends, esc):"), text)
+        }
         Mode::ConfirmCancel { worker, task } => {
             let mut ask = format!("cancel task {task} on {worker}? y/n");
             // The question and its keys matter more than the id.
@@ -1139,6 +1282,15 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
                 };
                 vec![(hints.to_owned(), dim())]
             }
+            None if app.inside.is_some() => {
+                let hints = [
+                    "esc back · ↑↓ scroll · s steer · c cancel · a allow · d deny · n note · h handover · q",
+                    "esc back · ↑↓ · s steer · c cancel · a/d/n · h · q",
+                    "esc · ↑↓ · s · c · a/d/n · q",
+                ];
+                let fits = hints.into_iter().find(|h| columns(h) <= width);
+                vec![(fits.unwrap_or("esc back").to_owned(), dim())]
+            }
             None => vec![(keys(width, app.focus.is_some()).to_owned(), dim())],
         },
     };
@@ -1149,7 +1301,9 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
 fn keys(width: usize, focused: bool) -> &'static str {
     let (hints, shortest) = if focused {
         (
-            [
+            vec![
+                "←↑↓→ move · enter inside · space fold · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
+                "←↑↓→ move · space fold · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ move · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ · a/d/n answer · c cancel · h handover  [ ] switch · esc all · q",
                 "a/d/n · c · h · [ ] switch · esc all · q",
@@ -1158,12 +1312,12 @@ fn keys(width: usize, focused: bool) -> &'static str {
         )
     } else {
         (
-            [
-                "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
-                "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · c cancel · h handover · q",
-                "g/w/t/s view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
+            vec![
+                "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
+                "g/w/t/s/k view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
             ],
-            "g w t s · f focus · q quit",
+            "g w t s k · f focus · q quit",
         )
     };
     hints
@@ -1334,6 +1488,7 @@ pub(super) mod tests {
                 events,
                 tools: Vec::new(),
                 watched: Some(("task-lead-0001".into(), true, watched)),
+                asks: Vec::new(),
             },
             0,
         );
@@ -1482,11 +1637,34 @@ pub(super) mod tests {
         has(&frame, "10:01:03  tool          Read src/lib.rs");
         has(
             &frame,
-            "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
+            "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
         );
         assert!(!frame.contains("second line"), "{frame}");
         // Newest last.
         assert!(frame.find("cargo test") < frame.find("src/lib.rs"));
+    }
+
+    #[test]
+    fn an_asks_activity_is_its_turns_last_event_else_its_progress() {
+        use crate::top::state::{Answering, AskRow};
+        let mut ask = AskRow::default();
+        assert_eq!(ask_activity(&ask).0, "");
+        ask.progress = Some("12 of 16 laws".into());
+        assert_eq!(ask_activity(&ask).0, "progress: 12 of 16 laws");
+        // A woken turn's own events win over a progress line.
+        ask.answering = Some(Answering {
+            for_s: 240,
+            quiet_s: Some(12),
+            doing: Some("Read: laws.md".into()),
+        });
+        assert_eq!(ask_activity(&ask).0, "quiet 12s · Read: laws.md");
+        // A one-shot turn reports no events: only how long it has run.
+        ask.answering = Some(Answering {
+            for_s: 1778,
+            quiet_s: None,
+            doing: None,
+        });
+        assert_eq!(ask_activity(&ask).0, "running 29m");
     }
 
     #[test]
@@ -1829,7 +2007,7 @@ pub(super) mod tests {
     #[test]
     fn what_a_may_answer_follows_what_each_size_shows() {
         use Sight::{Cut, Hidden, Whole};
-        // 39 columns: more than the approval card has at 60, less than any focused card.
+        // 39 columns: more than the approval card has at 60, less than the focus panel's row.
         let short = "git push --force-with-lease origin main".to_owned();
         let huge = format!("echo {}", "y".repeat(700));
         const SIZES: [(u16, u16); 6] =
@@ -1840,16 +2018,16 @@ pub(super) mod tests {
                 short,
                 [
                     [Cut, Cut, Cut, Whole, Whole, Whole],
-                    [Hidden, Whole, Whole, Hidden, Whole, Whole],
+                    [Whole; 6],
                     [Whole; 6],
                 ],
             ),
-            // At 120 columns a nested focused card has the whole row but for its indent.
+            // The focus panel wraps a held command: whole where all of its rows fit.
             (
                 PUSH.to_owned(),
                 [
                     [Cut, Cut, Cut, Whole, Whole, Whole],
-                    [Hidden, Cut, Cut, Hidden, Whole, Whole],
+                    [Cut, Cut, Whole, Cut, Whole, Whole],
                     [Whole; 6],
                 ],
             ),
@@ -1857,7 +2035,7 @@ pub(super) mod tests {
                 huge,
                 [
                     [Cut; 6],
-                    [Hidden, Cut, Cut, Hidden, Cut, Cut],
+                    [Cut, Cut, Cut, Cut, Cut, Whole],
                     [Cut, Cut, Whole, Cut, Whole, Whole],
                 ],
             ),
@@ -1889,7 +2067,7 @@ pub(super) mod tests {
     #[test]
     fn at_any_size_whole_means_all_of_the_command_is_in_the_frame() {
         let long = format!("{PUSH} && echo 休息好 ⚠️ done");
-        for view in ["tree", "graph", "timeline", "focus", "detail"] {
+        for view in ["tree", "graph", "timeline", "focus", "inside", "detail"] {
             let mut app = asking(&long);
             app.view = match view {
                 "graph" => View::Graph,
@@ -1899,6 +2077,9 @@ pub(super) mod tests {
             app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
             if view == "focus" {
                 app.focus = Some("human".into());
+            }
+            if view == "inside" {
+                app.inside = Some(NodeId::Worker("codex.comos.w1".into()));
             }
             if view == "detail" {
                 app.reading = Some("r1".into());
@@ -1914,9 +2095,16 @@ pub(super) mod tests {
                         continue;
                     }
                     wholes += 1;
+                    // Beside the graph, the focus panel is what is right of where the two
+                    // cards meet; the graph's text would come between its wrapped lines.
+                    let panel: String = frame
+                        .lines()
+                        .map(|l| l.rsplit_once("││").map_or(l, |(_, right)| right))
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     // Without the borders and spaces, wrapped lines read as one text. The
                     // second cell of a wide character is empty in the text.
-                    let flat: String = frame
+                    let flat: String = panel
                         .chars()
                         .filter(|c| !c.is_whitespace() && !"│╭╮╰╯─".contains(*c))
                         .collect();

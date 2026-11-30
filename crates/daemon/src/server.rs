@@ -71,6 +71,8 @@ struct Daemon {
     warm: warm::WarmState,
     /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
     expired: exchange::Expired,
+    /// What each woken turn is doing, by the ask it answers.
+    answering: exchange::Answering,
     /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
     policy_hold: Vec<regex::Regex>,
     /// Open client connections on the unix socket.
@@ -212,6 +214,7 @@ pub async fn serve_in(
         nudges: nudge::NudgeState::default(),
         warm: warm::WarmState::default(),
         expired: exchange::Expired::default(),
+        answering: exchange::Answering::default(),
         policy_hold,
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
@@ -322,6 +325,8 @@ struct RegisterParams {
     /// The registering `comos mcp`'s ancestry, nearest first, so its agent's hooks find it.
     #[serde(default)]
     pids: Vec<u32>,
+    /// The terminal pane the agent runs in, for a pane nudge (nudge.rs).
+    pane: Option<nudge::Pane>,
 }
 
 #[derive(Deserialize)]
@@ -523,6 +528,7 @@ impl Daemon {
             "nudge" => self.nudge(params(req.params)?).await,
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
+            "asks" => self.asks(),
             "limits" => self.limits(),
             "stats" => self.stats(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
@@ -560,7 +566,7 @@ impl Daemon {
             .map_err(store_err)?;
         drop(store);
         eprintln!("comosd: {} registered", ep.name);
-        self.nudges.registered(&ep.name, p.pids);
+        self.nudges.registered(&ep.name, p.pids, p.pane);
         *registered = Some(ep.name.clone());
         to_value(ep)
     }
@@ -646,7 +652,7 @@ impl Daemon {
                     all: fan,
                 })
                 .await?;
-            for k in ["pending", "messages", "state", "progress", "waiting_on"] {
+            for k in ["pending", "messages", "state", "progress", "answering", "waiting_on"] {
                 if let Some(v) = got.get(k) {
                     sent[k] = v.clone();
                 }
@@ -808,6 +814,9 @@ impl Daemon {
             }
         }
         self.notify.notify_waiters();
+        if !woken && env.kind == MessageKind::Ask {
+            self.poke_pane(&to_endpoint);
+        }
         Ok((to_endpoint, woken))
     }
 

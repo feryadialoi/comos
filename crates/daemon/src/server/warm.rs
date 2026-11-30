@@ -33,13 +33,16 @@ use crate::config::TierModel;
 /// - codex: the app-server driver starts its thread with `sandbox: workspace-write` and
 ///   approval policy `untrusted`, where the headless turn is `-s read-only`. Denying approvals
 ///   is not the same as a read-only sandbox, so it stays one-shot.
-/// - agy, opencode: ACP. opencode runs tools by its own permission config without asking, which
-///   is not shown to equal `opencode run`; agy takes comos from the user's config and needs the
-///   per-run `--settings` allow rule that `agy acp` does not take. One-shot.
+/// - agy: ACP. Every tool call that needs approval comes here as `session/request_permission`
+///   and is denied, but the comos tools, as the headless turn's `--settings` allow rule does.
+///   Its comos server, from the session or from the user's agy config, gets the endpoint and
+///   hops from the process environment as well (comos_workers::spawn_answerer).
+/// - opencode: ACP, but it runs tools by its own permission config without asking, which is
+///   not shown to equal `opencode run`. One-shot.
 /// - pi: `pi --mode rpc` gets no endpoint name or hops for its comos server (the headless turn
 ///   passes them in the process env), so `answered_by_wake` and the hop limit would not hold.
 pub(super) fn warm_kind(kind: AgentKind) -> bool {
-    kind == AgentKind::Claude
+    matches!(kind, AgentKind::Claude | AgentKind::Agy)
 }
 
 /// Cancel the running turn and wait (10 s at most) for it to end. Returns whether it ended, so
@@ -371,7 +374,16 @@ impl Daemon {
                     job.resume = Some(s);
                 }
                 // As the headless turn: nothing that needs approval runs, but the comos tools.
+                Event::Tool { name, detail } => {
+                    let doing = if detail.is_empty() {
+                        name
+                    } else {
+                        format!("{name}: {detail}")
+                    };
+                    self.answering.touch(ask.id, Some(doing));
+                }
                 Event::ApprovalNeeded { request, tool, .. } => {
+                    self.answering.touch(ask.id, None);
                     let allow = is_comos_tool(&tool);
                     let note = (!allow).then(|| {
                         "denied: a woken agent answers without tools that need approval".to_owned()
@@ -416,7 +428,7 @@ impl Daemon {
                         .collect();
                     return Err(Failed::Warm(format!("exited with {code:?}: {tail}")));
                 }
-                _ => {}
+                _ => self.answering.touch(ask.id, None),
             }
         }
     }
@@ -447,6 +459,6 @@ mod tests {
             .into_iter()
             .filter(|k| warm_kind(*k))
             .collect();
-        assert_eq!(warm, [AgentKind::Claude]);
+        assert_eq!(warm, [AgentKind::Claude, AgentKind::Agy]);
     }
 }

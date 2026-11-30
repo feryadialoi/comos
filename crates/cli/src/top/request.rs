@@ -108,7 +108,7 @@ pub fn one_row(request: &ApprovalRow, cwd: Option<&str>) -> String {
 
 /// `text` over as many lines of `width` columns as it needs, broken where it has line breaks.
 /// Nothing is left out; below two columns a wide character would not fit, so there are none.
-fn wrap(text: &str, width: usize) -> Vec<String> {
+pub(super) fn wrap(text: &str, width: usize) -> Vec<String> {
     if width < 2 {
         return Vec::new();
     }

@@ -9,6 +9,7 @@
 //! | codex | busy | UserPromptSubmit | `hookSpecificOutput.additionalContext` |
 //! | codex | stop | Stop | `{"decision":"block","reason":...}`: the turn goes on |
 //! | agy | stop | Stop | `{"decision":"continue","reason":...}`: the turn goes on |
+//! | agy | active | PreInvocation | `{}`: marks the session busy, so comosd nudges its pane only while idle |
 //! | pi, opencode | any, with `--json` | from their extension | the daemon's answer plus `text` |
 //!
 //! It never fails the agent's turn: no daemon, no endpoint or any error means no output, exit 0.
@@ -32,6 +33,8 @@ pub enum Event {
     Stop,
     /// The session is idle: wait for mail.
     Idle,
+    /// A model call is starting: mark the session busy, take no mail.
+    Active,
 }
 
 impl Event {
@@ -40,6 +43,7 @@ impl Event {
             Event::Busy => "busy",
             Event::Stop => "stop",
             Event::Idle => "idle",
+            Event::Active => "active",
         }
     }
 }
@@ -58,6 +62,22 @@ const STDIN_CAP: u64 = 1024 * 1024;
 const STDIN_WAIT: Duration = Duration::from_millis(500);
 
 pub async fn run(
+    paths: Paths,
+    kind: AgentKind,
+    event: Event,
+    as_json: bool,
+    timeout_s: Option<u64>,
+    model: Option<String>,
+) -> ExitCode {
+    let code = take(paths, kind, event, as_json, timeout_s, model).await;
+    if event == Event::Active && !as_json {
+        // agy reads a PreInvocation hook's stdout as JSON, whatever happened.
+        println!("{{}}");
+    }
+    code
+}
+
+async fn take(
     paths: Paths,
     kind: AgentKind,
     event: Event,
@@ -102,6 +122,9 @@ pub async fn run(
             Err(_) => return ExitCode::SUCCESS,
         }
     };
+    if event == Event::Active {
+        return ExitCode::SUCCESS;
+    }
     let messages = answer["messages"].as_array().cloned().unwrap_or_default();
     if as_json {
         let mut out = answer;

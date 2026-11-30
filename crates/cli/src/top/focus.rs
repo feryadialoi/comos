@@ -1,51 +1,283 @@
-//! Drawing `comos top` focused on one supervisor: the header, a card per worker of its subtree,
-//! the subtree's activity and the line of keys.
+//! Drawing `comos top` focused on one supervisor: the header, its subtree as one graph (the
+//! supervisor, its workers, and the agents they asked), a panel on the selected node, and the
+//! line of keys.
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 
 use super::draw::{
-    amber, bold, card, clock, columns, cut, dim, footer, header, line, mark, put, sight_in,
-    state_text, style, usage_text, with_cwd,
+    CARD_MAX, CARD_MIN, Face, amber, ask_activity, bold, border_style, card, clock, columns, dim, footer, header, line, paint_graph, put, state_text, style, usage_text,
+    with_cwd,
 };
-use super::layout::{self, FOCUS_CARD_HEIGHT};
-use super::request::{self, Seen, Sight};
-use super::state::{App, NodeId, TaskRow, WorkerRow};
+use super::layout;
+use super::request::{self, Seen};
+use super::state::{App, FocusTree, NodeId, TaskRow, WorkerRow};
 use crate::events::{self, fit, model_name, one_line};
 
-/// Event lines the activity card asks for.
-const ACTIVITY_LINES: usize = 10;
-/// What a long list of names leaves of a model id at the least.
-const MODEL_ROOM: usize = 8;
 /// A task id's last characters tell tasks apart; its first ones are the time it was made.
 const SHORT_ID: usize = 8;
+/// The narrowest screen with room for the panel beside the graph.
+const PANEL_MIN: u16 = 44;
+/// The panel's rows under a narrow graph at the least, so a held command, its second line,
+/// shows.
+const PANEL_ROWS_MIN: u16 = 4;
+const PANEL_MAX: u16 = 60;
+/// The widest a focused card gets, narrower than the graph view's, as the panel takes room.
+const FOCUS_CARD_MAX: usize = 32;
+const SIDE_BY_SIDE: u16 = 100;
+/// Most recent events the panel lists.
+const RECENT: usize = 12;
 
 type Pieces = Vec<(String, Style)>;
 
-fn main_height(app: &App, width: u16) -> u16 {
-    let inner = usize::from(width.saturating_sub(4));
-    let cells = layout::focus_cells(&app.focus_depths(), inner);
-    let rows = cells.last().map_or(0, |cell| cell.row + 1);
-    u16::try_from(rows * FOCUS_CARD_HEIGHT + 2).unwrap_or(u16::MAX)
+/// The focused graph, laid out, with what each card shows.
+fn graph(app: &App, focus: &FocusTree, now: i64) -> layout::Graph {
+    let width = |node: usize| {
+        // `╭─ ✻ name ─╮` takes the name and seven more.
+        let title = columns(focus.tree.nodes[node].id.name()) + 9;
+        let face = face(app, focus, node, now);
+        face.lines
+            .iter()
+            .map(|(text, _)| columns(text) + 4)
+            .fold(title, usize::max)
+            .clamp(CARD_MIN, FOCUS_CARD_MAX.min(CARD_MAX))
+    };
+    let mut graph = layout::graph(&focus.tree, &app.focus_collapsed, width, &[]);
+    // An asked agent hangs from whoever asked it by a hollow arrow.
+    for p in graph.places.iter().filter(|p| focus.asked.contains(&p.node)) {
+        let arrow = (p.middle(), p.y.wrapping_sub(1));
+        for cell in &mut graph.solid {
+            if (cell.0, cell.1) == arrow && cell.2 == '▼' {
+                cell.2 = '▽';
+            }
+        }
+    }
+    graph
 }
 
-fn activity_height(app: &App) -> u16 {
-    app.focus_activity().len().clamp(1, ACTIVITY_LINES) as u16 + 2
+/// What one card of the focused graph shows.
+fn face(app: &App, focus: &FocusTree, node: usize, now: i64) -> Face {
+    let id = &focus.tree.nodes[node].id;
+    let name = id.name();
+    let selected = app.selected.as_ref() == Some(id);
+    let fold = if app.focus_collapsed.contains(id) { "▸ " } else { "" };
+    let title = format!("{fold}{}", one_line(name));
+    if focus.asked.contains(&node) {
+        let asks = app.asks_to(name);
+        let lines = match asks.first() {
+            Some(ask) => {
+                let age = layout::rough_age(now - ask.created_at.saturating_mul(1000));
+                let waiting = matches!(ask.state.as_str(), "queued" | "delivered");
+                let state_style = if waiting { amber() } else { Style::new() };
+                let (doing, doing_style) = ask_activity(ask);
+                let doing = if doing.is_empty() { "no activity yet".into() } else { doing };
+                let more = match asks.len() {
+                    1 => String::new(),
+                    n => format!(" · {n} asks"),
+                };
+                [
+                    (format!("asked · {} {age}", ask.state), state_style),
+                    (doing, doing_style.patch(Style::new())),
+                    (format!("by {}{more}", one_line(&ask.from)), dim()),
+                ]
+            }
+            None => [
+                ("asked".into(), dim()),
+                (String::new(), dim()),
+                (String::new(), dim()),
+            ],
+        };
+        return Face {
+            title,
+            border: border_style(false, selected),
+            lines,
+            total: String::new(),
+        };
+    }
+    let NodeId::Worker(worker_name) = id else {
+        let sum = app.rollup(app.tree.find(id).unwrap_or(0));
+        let asks = app.asks.iter().filter(|a| a.from == name).count();
+        let role = match app.full(name) {
+            true => ("supervisor · full".into(), amber()),
+            false => ("supervisor".into(), dim()),
+        };
+        let asked = match asks {
+            0 => sum.summary(),
+            n => format!("{} · {n} asks open", sum.summary()),
+        };
+        let model = app.supervisor_model(name).unwrap_or_default();
+        return Face {
+            title,
+            border: border_style(false, selected),
+            lines: [role, (asked, Style::new()), (model, dim())],
+            total: String::new(),
+        };
+    };
+    let Some(worker) = app.worker(worker_name) else {
+        return Face {
+            title,
+            border: border_style(false, selected),
+            lines: Default::default(),
+            total: String::new(),
+        };
+    };
+    let state = state_text(app, worker_name, now);
+    let doing = match app.approvals.iter().find(|a| a.worker == *worker_name) {
+        Some(request) => (
+            request::one_row(request, Some(&worker.cwd)),
+            amber().patch(bold()),
+        ),
+        None => {
+            let task = app.task_of(worker);
+            let mut tool = tool_line(app, worker, task.as_deref());
+            tool.remove(0);
+            tool.pop().unwrap_or_default()
+        }
+    };
+    // What the daemon's limits say of it goes before the model, which the panel has too.
+    let who = app
+        .limit_tags(worker)
+        .unwrap_or_else(|| model_name(worker.model.as_deref()));
+    let usage = format!("{who} · {}", usage_text(app, worker_name));
+    let exited = worker.state == "exited";
+    let fade = |s: Style| if exited { s.patch(dim()) } else { s };
+    Face {
+        title,
+        border: border_style(app.waits(worker_name), selected),
+        lines: [
+            (state.text, fade(state.style)),
+            (doing.0, fade(doing.1)),
+            (usage, dim()),
+        ],
+        total: state.total.unwrap_or_default(),
+    }
+}
+
+/// The panel's rows, and where a held command is in them: its request and its rows.
+type Held = Option<(String, std::ops::Range<usize>)>;
+
+fn panel_rows(app: &App, width: usize, now: i64) -> (Vec<Pieces>, Held) {
+    let Some(id) = app.selected.clone() else {
+        return (vec![vec![("nothing selected".into(), dim())]], None);
+    };
+    let name = id.name();
+    let mut rows: Vec<Pieces> = Vec::new();
+    let mut seen = None;
+    if let Some(worker) = app.selected_worker() {
+        let [first, second, third, fourth] = card_lines(app, worker, width, now);
+        rows.push(first);
+        // A held command takes as many rows as it needs: what the panel shows of them decides
+        // whether `a` may answer it.
+        match app.approvals.iter().find(|a| a.worker == worker.name) {
+            Some(asked) => {
+                let command = request::one_row(asked, Some(&worker.cwd));
+                let lines = request::wrap(&command, width);
+                let at = rows.len();
+                seen = Some((asked.request_id.clone(), at..at + lines.len()));
+                rows.extend(lines.into_iter().map(|l| vec![(l, amber().patch(bold()))]));
+            }
+            None => rows.push(second),
+        }
+        rows.push(third);
+        rows.push(fourth);
+        rows.push(vec![(String::new(), dim())]);
+        rows.push(vec![("recent".into(), bold())]);
+        let recent: Vec<_> = app
+            .focus_activity()
+            .into_iter()
+            .filter(|e| e.worker == worker.name)
+            .collect();
+        if recent.is_empty() {
+            rows.push(vec![("nothing has happened yet".into(), dim())]);
+        }
+        let skip = recent.len().saturating_sub(RECENT);
+        for event in recent.into_iter().skip(skip) {
+            let data = with_cwd(event, Some(worker.cwd.as_str()));
+            let (badge, color, detail) = events::describe(&event.kind, &data);
+            let mut row = vec![
+                (format!("{} ", clock(app, &event.at)), dim()),
+                (format!("{} ", badge.trim()), style(color)),
+                (one_line(&detail), Style::new()),
+            ];
+            // An event from before the worker changed model says which one it ran.
+            if let Some(model) = event.model.as_deref().filter(|m| Some(*m) != worker.model.as_deref()) {
+                row.push((format!(" · {}", model_name(Some(model))), dim()));
+            }
+            rows.push(row);
+        }
+        return (rows, seen);
+    }
+    let asks = app.asks_to(name);
+    if !asks.is_empty() {
+        for ask in asks {
+            let age = layout::rough_age(now - ask.created_at.saturating_mul(1000));
+            let (doing, doing_style) = ask_activity(ask);
+            rows.push(vec![
+                (format!("from {} ", one_line(&ask.from)), bold()),
+                (format!("· {} {age}", ask.state), Style::new()),
+            ]);
+            if !doing.is_empty() {
+                rows.push(vec![(doing, doing_style)]);
+            }
+            rows.push(vec![(format!("\"{}\"", one_line(&ask.text)), dim())]);
+        }
+        return (rows, seen);
+    }
+    // The supervisor at the top.
+    let (live, waiting, tokens) = app.totals();
+    rows.push(vec![(
+        format!("{live} workers live · {waiting} waiting on you · {} tokens", layout::tokens(tokens)),
+        Style::new(),
+    )]);
+    let mine: Vec<_> = app.asks.iter().filter(|a| a.from == name).collect();
+    if mine.is_empty() {
+        rows.push(vec![("no open asks".into(), dim())]);
+    }
+    for ask in mine {
+        let (doing, doing_style) = ask_activity(ask);
+        rows.push(vec![
+            (format!("→ {} ", one_line(&ask.to)), bold()),
+            (format!("{} ", ask.state), Style::new()),
+            (doing, doing_style),
+        ]);
+    }
+    (rows, seen)
+}
+
+/// The rows of the main part: the graph's, or the panel's when it is beside the graph and
+/// longer.
+fn main_height(app: &App, width: u16, now: i64) -> u16 {
+    let Some(focus) = app.focus_tree() else {
+        return 3;
+    };
+    let graph = graph(app, &focus, now).height;
+    let panel = panel_rows(app, panel_width(width), now).0.len();
+    let rows = if width >= SIDE_BY_SIDE {
+        graph.max(panel) + 2
+    } else {
+        graph + 2 + panel + 2
+    };
+    u16::try_from(rows).unwrap_or(u16::MAX)
+}
+
+/// The panel's columns beside the graph: a third of the screen, within bounds.
+fn panel_outer(width: u16) -> u16 {
+    (width / 3).clamp(PANEL_MIN, PANEL_MAX)
+}
+
+fn panel_width(width: u16) -> usize {
+    let outer = if width >= SIDE_BY_SIDE { panel_outer(width) } else { width };
+    usize::from(outer.saturating_sub(4))
 }
 
 /// How tall the focused frame is when nothing has to be cut or scrolled.
-pub fn natural_height(app: &App, width: u16) -> u16 {
-    (layout::HEADER_HEIGHT + activity_height(app) + 1).saturating_add(main_height(app, width))
+pub fn natural_height(app: &App, width: u16, now: i64) -> u16 {
+    (layout::HEADER_HEIGHT + 1).saturating_add(main_height(app, width, now))
 }
 
 pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) {
-    let heights = layout::heights(
-        area.height,
-        main_height(app, area.width),
-        false,
-        activity_height(app),
-    );
+    let heights = layout::heights(area.height, main_height(app, area.width, now), false, 0);
     let mut y = area.y;
     let mut next = |height: u16| {
         let part = Rect { y, height, ..area };
@@ -53,127 +285,87 @@ pub fn draw(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) 
         part
     };
     header(buf, next(heights.header), app);
-    workers_card(buf, next(heights.main), app, now, seen);
-    activity_card(buf, next(heights.detail), app);
+    let main = next(heights.main);
+    if main.height > 0 {
+        let (graph_area, panel_area) = if area.width >= SIDE_BY_SIDE {
+            let left = Rect {
+                width: main.width - panel_outer(area.width),
+                ..main
+            };
+            let right = Rect {
+                x: main.x + left.width,
+                width: panel_outer(area.width),
+                ..main
+            };
+            (left, right)
+        } else {
+            let panel = panel_rows(app, panel_width(area.width), now).0.len() as u16 + 2;
+            let panel = panel
+                .min((main.height / 2).max(PANEL_ROWS_MIN))
+                .min(main.height);
+            let top = Rect {
+                height: main.height - panel,
+                ..main
+            };
+            let bottom = Rect {
+                y: main.y + top.height,
+                height: panel,
+                ..main
+            };
+            (top, bottom)
+        };
+        graph_card(buf, graph_area, app, now);
+        if let Some(s) = panel_card(buf, panel_area, app, now) {
+            seen.extend(Some(s));
+        }
+    }
     footer(buf, next(heights.footer), app, now);
 }
 
-/// A card per focused worker, in rows, scrolled so the selected one shows.
-fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Seen) {
+fn graph_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     if area.height == 0 {
         return;
     }
-    let workers = app.focus_cards();
-    let inner = usize::from(area.width.saturating_sub(4));
-    let cells = layout::focus_cells(&app.focus_depths(), inner);
-    let selected = app.selected.as_ref().map(NodeId::name);
-    let selected_row = workers
-        .iter()
-        .zip(&cells)
-        .find(|((w, _), _)| selected == Some(w.name.as_str()))
-        .map_or(0, |(_, cell)| cell.row);
-    let rows = cells.last().map_or(0, |cell| cell.row + 1);
-    let room = usize::from(area.height.saturating_sub(2));
-    let fitting = (room / FOCUS_CARD_HEIGHT).max(1);
-    let from = layout::pan(selected_row, 1, rows, fitting);
-    let shown: Vec<usize> = (0..cells.len())
-        .filter(|i| (from..from + fitting).contains(&cells[*i].row))
-        .collect();
-    // A card out of sight may be the one that waits, so say that there are more.
-    let more = (shown.len() < cells.len())
-        .then(|| match (shown.first(), shown.last()) {
-            (Some(a), Some(b)) => format!("cards {}-{} of {}", a + 1, b + 1, cells.len()),
-            _ => String::new(),
-        })
-        .map(|text| (text, dim()));
-    let title = vec![("focus · a card per worker".to_owned(), bold())];
-    let inside = card(buf, area, title, more, dim());
-    for i in shown {
-        let (worker, parent) = workers[i];
-        let cell = &cells[i];
-        let y = ((cell.row - from) * FOCUS_CARD_HEIGHT) as u16;
-        let part = Rect {
-            x: inside.x + cell.x as u16,
-            y: inside.y + y,
-            width: cell.width as u16,
-            height: (FOCUS_CARD_HEIGHT as u16).min(inside.height.saturating_sub(y)),
-        };
-        // The branch lines end at the card, in the columns its indent leaves.
-        let lead = columns(&cell.branch) as u16;
-        for row in 0..part.height {
-            let text = if row == 0 { &cell.branch } else { &cell.below };
-            if lead > 0 {
-                buf.set_string(part.x - lead, part.y + row, text, dim());
-            }
-        }
-        // The indent says who spawned a card, so the title does only where it cannot.
-        let parent = parent.filter(|_| !cell.whole);
-        let is_selected = selected == Some(worker.name.as_str());
-        seen.extend(worker_card(
-            buf,
-            part,
-            app,
-            worker,
-            parent,
-            is_selected,
-            now,
-        ));
-        if worker.state == "exited" {
-            buf.set_style(part, dim());
-        }
-    }
+    let title = vec![("focus · ▼ supervises  ▽ asked".to_owned(), bold())];
+    let inside = card(buf, area, title, None, dim());
+    let Some(focus) = app.focus_tree() else {
+        return;
+    };
+    let graph = graph(app, &focus, now);
+    let face = |node: usize| face(app, &focus, node, now);
+    paint_graph(buf, inside, &focus.tree, &graph, app.selected.as_ref(), &face);
 }
 
-/// `<mark> <worker> · <model>`, and who spawned it when `parent` is given. The model gives way first, so both names
-/// stay whole where they can.
-fn card_title(worker: &WorkerRow, parent: Option<&str>, selected: bool, width: usize) -> Pieces {
-    let (glyph, glyph_style) = mark(&worker.name);
-    let lead = if selected { "› " } else { "" };
-    let lead = format!("{lead}{glyph} ");
-    let name = one_line(&worker.name);
-    let under = parent.map_or_else(String::new, |p| format!(" · under {}", one_line(p)));
-    // The border takes six columns of a title's row, and ` · ` three.
-    let taken = columns(&lead) + columns(&name) + columns(&under) + 9;
-    let model = model_name(worker.model.as_deref());
-    let model = cut(&model, width.saturating_sub(taken).max(MODEL_ROOM));
-    vec![
-        (lead, glyph_style),
-        (name, bold()),
-        (format!(" · {model}"), dim()),
-        (under, dim()),
-    ]
-}
-
-fn worker_card(
+/// The selected node in full: a worker's task, tool, check, usage and recent events; an asked
+/// agent's asks; the supervisor's totals and asks.
+fn panel_card(
     buf: &mut Buffer,
     area: Rect,
     app: &App,
-    worker: &WorkerRow,
-    parent: Option<&str>,
-    selected: bool,
     now: i64,
-) -> Option<(String, Sight)> {
+) -> Option<(String, request::Sight)> {
     if area.height == 0 {
         return None;
     }
-    let border = match (app.waits(&worker.name), selected) {
-        (true, true) => amber().patch(bold()),
-        (true, false) => amber(),
-        (false, true) => Style::new().fg(ratatui::style::Color::Cyan).patch(bold()),
-        (false, false) => dim(),
-    };
-    let title = card_title(worker, parent, selected, area.width.into());
+    let name = app.selected.as_ref().map(NodeId::name).unwrap_or("");
+    let (glyph, glyph_style) = super::draw::mark(name);
+    let title = vec![(format!("{glyph} "), glyph_style), (one_line(name), bold())];
+    let border = border_style(app.waits(name), false);
     let inside = card(buf, area, title, None, border);
     let width = usize::from(inside.width);
-    for (row, pieces) in card_lines(app, worker, width, now).into_iter().enumerate() {
+    let (rows, held) = panel_rows(app, width, now);
+    for (row, pieces) in rows.into_iter().enumerate() {
         put(buf, inside, row as u16, &line(pieces, width));
     }
-    // The held command is the second line, which a clipped card may not reach.
-    let asked = app.approvals.iter().find(|a| a.worker == worker.name)?;
-    (inside.height > 1).then(|| {
-        let command = request::one_row(asked, Some(&worker.cwd));
-        (asked.request_id.clone(), sight_in(&command, width))
-    })
+    // Whole only when every row of the command is on the screen.
+    let (id, at) = held?;
+    let shown = at.clone().filter(|row| *row < usize::from(inside.height)).count();
+    let sight = match shown {
+        0 => request::Sight::Hidden,
+        n if n == at.len() => request::Sight::Whole,
+        _ => request::Sight::Cut,
+    };
+    Some((id, sight))
 }
 
 /// The four lines of a worker's card.
@@ -280,52 +472,23 @@ fn check_line(app: &App, worker: &WorkerRow, task: Option<&TaskRow>, width: usiz
     ]
 }
 
-/// The latest events of the focused workers, each as `comos events` writes it.
-fn activity_card(buf: &mut Buffer, area: Rect, app: &App) {
-    if area.height == 0 {
-        return;
-    }
-    let title = vec![("activity · these workers only".to_owned(), bold())];
-    let inside = card(buf, area, title, None, dim());
-    let width = usize::from(inside.width);
-    let activity = app.focus_activity();
-    if activity.is_empty() {
-        let text = line(vec![("nothing has happened yet".into(), dim())], width);
-        put(buf, inside, 0, &text);
-    }
-    let skip = activity.len().saturating_sub(inside.height.into());
-    for (row, event) in activity.into_iter().skip(skip).enumerate() {
-        let worker = app.worker(&event.worker);
-        let data = with_cwd(event, worker.map(|w| w.cwd.as_str()));
-        let pieces = events::line_pieces(
-            &clock(app, &event.at),
-            &event.kind,
-            &data,
-            &event.worker,
-            event.model.as_deref(),
-        );
-        let pieces = pieces.map(|(text, color)| (text, style(color))).to_vec();
-        put(buf, inside, row as u16, &line(pieces, width));
-    }
-}
-
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
-    use ratatui::style::{Color, Modifier};
+    use ratatui::style::Modifier;
     use serde_json::json;
 
     use super::*;
-    use crate::top::draw::tests::{checking_scene, has, now, render, scene};
+    use crate::top::draw::tests::{has, now, render, scene};
     use crate::top::draw::{self, text_of};
     use crate::top::state::tests::*;
-    use crate::top::state::{Tree, Update};
+    use crate::top::state::{Action, Update};
 
     /// The draw tests' scene with a done check on the lead's task, its branch and tool calls,
     /// and a second supervisor with one worker.
-    fn two_supervisors() -> App {
+    pub(in crate::top) fn two_supervisors() -> App {
         let mut app = scene();
         app.workers[0].branch = Some("comos/claude.comos.w1".into());
         let mut workers = app.workers.clone();
@@ -377,6 +540,7 @@ mod tests {
                     tool(22, 1101, "agy.site.w1", "task-site-0003", "npm run deploy"),
                 ],
                 watched: None,
+                asks: Vec::new(),
             },
             0,
         );
@@ -389,158 +553,188 @@ mod tests {
         render(app, width, draw::natural_height(app, width, now()))
     }
 
-    #[test]
-    fn focus_cards_time_each_state_and_show_the_task_total_where_it_fits() {
-        let mut app = checking_scene();
-        app.focus = Some("human".into());
-        let wide = render(&app, 120, natural_height(&app, 120));
-        has(&wide, "◐ checking 1m18s · task 19m  task ead-0001 Prompt");
-        has(&wide, "⏸ waiting on you 5m00s · task 10m  task ext-0002");
-
-        // No room for the total beside the task's id, so the total is what goes.
-        let narrow = render(&app, 48, natural_height(&app, 48));
-        has(&narrow, "⏸ waiting on you 5m00s  task ext-000");
-        assert!(!narrow.contains("5m00s · task"), "{narrow}");
+    /// Two asks: the supervisor's to an agent that is no worker, and a worker's to another.
+    pub(in crate::top) fn with_asks() -> App {
+        use crate::top::state::{Answering, AskRow};
+        let mut app = two_supervisors();
+        app.asks = vec![
+            AskRow {
+                id: "a2".into(),
+                from: "claude.comos.w1".into(),
+                to: "codex@@vps".into(),
+                state: "delivered".into(),
+                text: "Check the build".into(),
+                created_at: ms(1200 - 20) / 1000,
+                progress: None,
+                answering: None,
+            },
+            AskRow {
+                id: "a1".into(),
+                from: "human".into(),
+                to: "agy.fv.1".into(),
+                state: "read".into(),
+                text: "Review the laws".into(),
+                created_at: ms(1200 - 252) / 1000,
+                progress: None,
+                answering: Some(Answering {
+                    for_s: 240,
+                    quiet_s: Some(12),
+                    doing: Some("Read: laws.md".into()),
+                }),
+            },
+        ];
+        app
     }
 
     #[test]
-    fn the_focused_frame_shows_one_subtree() {
-        let app = two_supervisors();
-        let frame = whole(&app, 100);
+    fn the_focused_frame_is_one_graph_with_a_panel_on_the_selection() {
+        let mut app = with_asks();
+        let frame = whole(&app, 200);
         has(&frame, "╭─ ComOS ─ mac ─ focus: • human · 1 of 2 ─");
-        has(&frame, "[ ] switch · esc all ─╮");
         has(&frame, "3 workers live · 1 waiting on you · 45.0k tokens");
-        has(&frame, "╭─ › ✻ claude.comos.w1 · claude-sonnet-5-5 ─");
-        // The indent shows who spawned them, so the titles do not.
-        has(&frame, "├─ ╭─ π pi.comos.w1 · claude-haiku-5-5 ─");
-        has(&frame, "└─ ╭─ ◆ codex.comos.w1 · default ─");
-        assert!(!frame.contains(" · under "), "{frame}");
-        // The ids are shown by their last characters.
-        has(
-            &frame,
-            "● busy 19m00s  task ead-0001 Prompt of task-lead-0001",
-        );
-        has(&frame, "now Bash cargo clippy");
-        has(
-            &frame,
-            "check cargo test --workspace · failed: 1 test failed",
-        );
-        has(&frame, "40.0k · comos/claude.comos.w1");
-        // pi's task ended, and neither a tool call nor a check came with it.
-        has(&frame, "now no tool call yet");
-        has(&frame, "no done check");
-        has(&frame, "█  5.0k · no worktree");
-        // The waiting card has the held command and the reason where those two lines were.
+        has(&frame, "╭─ focus · ▼ supervises  ▽ asked ─");
+        // The supervisor at the top, the selected worker under it, its workers and the agent
+        // it asked under that.
+        has(&frame, "╭─ • human ─");
+        has(&frame, "╭› ✻ claude.comos.w1 ─");
+        has(&frame, "│ Bash cargo clippy ");
+        has(&frame, "╭─ ◆ codex.comos.w1 ─");
+        has(&frame, "│ git push origin main ");
+        has(&frame, "╭─ • codex@@vps ─");
+        has(&frame, "│ asked · delivered 20s");
+        has(&frame, "│ by claude.comos.w1");
         let rows: Vec<&str> = frame.lines().collect();
-        let waits = rows
-            .iter()
-            .position(|l| l.contains("⏸ waiting on you 5m00s · task 10m  task ext-0002"))
-            .expect("codex's state");
-        assert!(
-            rows[waits + 1].contains("│ git push origin main "),
-            "{frame}"
-        );
-        assert!(
-            rows[waits + 2].contains("│ held: matched hold rule: git push "),
-            "{frame}"
-        );
-        // Parents come before the workers they spawned.
-        assert!(frame.find("✻ claude.comos.w1 ·") < frame.find("π pi.comos.w1 ·"));
-        assert!(!frame.contains("agy"), "{frame}");
+        let lead = rows.iter().position(|l| l.contains("╭› ✻ claude.comos.w1")).expect("lead");
+        let asked = rows.iter().position(|l| l.contains("• codex@@vps")).expect("asked");
+        assert!(lead < asked, "{frame}");
+        assert!(rows[asked - 1].contains('▽'), "{frame}");
+        // The panel: the selected worker in full, and its recent events.
+        has(&frame, "╭─ ✻ claude.comos.w1 ─");
+        has(&frame, "│ now Bash cargo clippy");
+        has(&frame, "│ 40.0k · comos/claude.comos.w1");
+        has(&frame, "│ recent");
+        has(&frame, "│ 10:18:20 tool Bash cargo clippy");
+        // An event from before the model changed names the model it ran.
+        has(&frame, "check failed 1 test failed · claude-asked-5");
+        // Only this supervisor's subtree.
+        assert!(!frame.contains("agy.site.w1"), "{frame}");
         assert!(!frame.contains("npm run deploy"), "{frame}");
-        assert!(!frame.contains("wants to run"), "{frame}");
         assert!(!frame.contains("who supervises whom"), "{frame}");
-        has(&frame, "╭─ activity · these workers only ─");
-        // The lines of `comos events`: time, badge, mark, worker, model and detail.
-        has(
-            &frame,
-            "10:18:20  tool          ✻ claude.comos.w1       claude-sonnet-5-5   Bash cargo clippy",
+        has(&frame, "←↑↓→ move · enter inside · space fold · a allow · d deny · n note");
+        assert!(frame.lines().all(|l| columns(l) <= 200), "{frame}");
+        // Narrower than the graph: it pans so the selected card shows whole.
+        press(&mut app, KeyCode::Down, 0);
+        press(&mut app, KeyCode::Right, 0);
+        press(&mut app, KeyCode::Right, 0);
+        let narrow = whole(&app, 120);
+        has(&narrow, "╭› • codex@@vps ─");
+        has(&narrow, "│ asked · delivered 20s");
+        assert!(narrow.lines().all(|l| columns(l) <= 120), "{narrow}");
+    }
+
+    #[test]
+    fn the_supervisor_and_an_asked_agent_have_their_own_panel() {
+        let mut app = with_asks();
+        press(&mut app, KeyCode::Up, 0);
+        let frame = whole(&app, 160);
+        has(&frame, "╭› • human ─");
+        has(&frame, "│ 3 workers, 1 waiting ·");
+        has(&frame, "│ → agy.fv.1 read quiet 12s · Read: laws.md");
+        press(&mut app, KeyCode::Down, 0);
+        press(&mut app, KeyCode::Right, 0);
+        let frame = whole(&app, 160);
+        has(&frame, "╭› ▲ agy.fv.1 ─");
+        has(&frame, "│ from human · read 4m");
+        has(&frame, "│ quiet 12s · Read: laws.md");
+        has(&frame, "│ \"Review the laws\"");
+    }
+
+    #[test]
+    fn on_a_narrow_screen_the_panel_goes_under_the_graph() {
+        let app = with_asks();
+        let frame = whole(&app, 80);
+        assert!(frame.lines().all(|l| columns(l) <= 80), "{frame}");
+        let rows: Vec<&str> = frame.lines().collect();
+        let graph_end = rows.iter().rposition(|l| l.starts_with("╰─")).expect("cards");
+        let panel = rows
+            .iter()
+            .position(|l| l.starts_with("╭─ ✻ claude.comos.w1 ─"))
+            .expect("panel");
+        assert!(panel > 4 && panel <= graph_end, "{frame}");
+        has(&frame, "│ check cargo test --workspace · failed: 1 test failed");
+    }
+
+    #[test]
+    fn a_held_request_is_answered_from_the_panel_that_shows_it() {
+        let mut app = with_asks();
+        press(&mut app, KeyCode::Down, 0);
+        press(&mut app, KeyCode::Right, 0);
+        assert_eq!(app.selected, Some(NodeId::Worker("codex.comos.w1".into())));
+        let frame = draw::tests::look(&mut app, 120, 40);
+        has(&frame, "╭─ ◆ codex.comos.w1 ─");
+        has(&frame, "│ held: matched hold rule: git push");
+        let answer = press(&mut app, KeyCode::Char('a'), 10_000);
+        assert!(
+            matches!(answer, Some(Action::Approve { allow: true, .. })),
+            "{answer:?}"
         );
-        has(
-            &frame,
-            "10:16:40  check failed  ✻ claude.comos.w1       claude-asked-5      1 test fai",
-        );
-        has(&frame, "cancelled     π pi.comos.w1");
-        assert!(!frame.contains("started "), "{frame}");
-        has(&frame, "←↑↓→ move · a allow · d deny · n note");
-        has(&frame, "[ ] switch · esc all · q");
-        assert!(!frame.contains("f focus"), "{frame}");
     }
 
     #[test]
     fn switching_shows_the_other_subtree_and_esc_everything() {
         let mut app = two_supervisors();
         press(&mut app, KeyCode::Char(']'), 0);
-        let frame = whole(&app, 100);
+        let frame = whole(&app, 120);
         has(&frame, "focus: ✻ claude.site.1 · unknown · 2 of 2");
-        has(&frame, "1 workers live · 0 waiting on you · 0 tokens");
-        has(&frame, "╭─ › ▲ agy.site.w1 · default ─");
-        has(&frame, "now Bash npm run deploy");
+        has(&frame, "╭› ▲ agy.site.w1 ─");
+        has(&frame, "│ now Bash npm run deploy");
         assert!(!frame.contains("comos.w1"), "{frame}");
-        app.peer_models
-            .insert("claude.site.1".into(), "claude-opus-5-5".into());
-        let known = whole(&app, 100);
-        has(&known, "focus: ✻ claude.site.1 · claude-opus-5-5 · 2 of 2");
         press(&mut app, KeyCode::Esc, 0);
-        let frame = whole(&app, 100);
+        let frame = whole(&app, 120);
         has(&frame, "╭─ tree · who supervises whom ─");
-        has(&frame, "4 workers live · 1 waiting on you");
-        has(&frame, "f focus");
         assert!(!frame.contains("focus: "), "{frame}");
     }
 
     #[test]
-    fn cards_share_a_row_only_where_there_is_room() {
-        let app = two_supervisors();
-        let titles_on_a_row = |width: u16| {
-            let frame = whole(&app, width);
-            assert!(frame.lines().all(|l| columns(l) <= width.into()), "{frame}");
-            frame
-                .lines()
-                .map(|l| l.matches("╭─ ").count())
-                .max()
-                .unwrap_or(0)
-        };
-        // A worker with workers of its own and the ones under it each take a row.
-        assert_eq!([80, 120, 160].map(titles_on_a_row), [1, 1, 1]);
-        // Direct workers with none share one where there is room.
-        let mut flat = two_supervisors();
-        for w in &mut flat.workers {
-            if w.name.ends_with(".comos.w1") {
-                w.supervisor = "human".into();
+    fn space_folds_a_branch_and_any_size_draws() {
+        let mut app = chain();
+        let open = whole(&app, 160);
+        has(&open, "╭─ ✻ claude.deep.w3 ─");
+        press(&mut app, KeyCode::Char(' '), 0);
+        let folded = whole(&app, 160);
+        has(&folded, "╭› ✻ ▸ claude.deep.w1 ─");
+        assert!(!folded.contains("claude.deep.w3"), "{folded}");
+        let mut app = with_asks();
+        for key in [KeyCode::Down, KeyCode::Right, KeyCode::Right] {
+            press(&mut app, key, 0);
+            for width in [0, 1, 5, 12, 24, 40, 60, 99, 100, 106, 160] {
+                for height in [0, 1, 4, 8, 14, 30] {
+                    render(&app, width, height);
+                }
             }
         }
-        flat.tree = Tree::build(&flat.workers);
-        let on_a_row = |width: u16| {
-            let frame = whole(&flat, width);
-            let rows = frame.lines().map(|l| l.matches("╭─ ").count());
-            rows.max().unwrap_or(0)
-        };
-        assert_eq!([80, 120, 160].map(on_a_row), [1, 2, 2]);
-        has(
-            &whole(&app, 80),
-            "c cancel · h handover  [ ] switch · esc all · q",
-        );
     }
 
     #[test]
-    fn a_short_screen_scrolls_to_the_selected_card_and_any_size_draws() {
-        let mut app = two_supervisors();
-        let top = render(&app, 80, 18);
-        has(&top, "claude.comos.w1 · claude-sonnet-5-5");
-        has(&top, "of 3 ─╮");
-        assert!(!top.contains("◆ codex.comos.w1 ·"), "{top}");
-        press(&mut app, KeyCode::Down, 0);
-        press(&mut app, KeyCode::Down, 0);
-        let bottom = render(&app, 80, 18);
-        has(&bottom, "╭─ › ◆ codex.comos.w1");
-        assert!(!bottom.contains("✻ claude.comos.w1 · claude-s"), "{bottom}");
-        for width in [0, 1, 5, 12, 24, 40, 60, 103, 106] {
-            for height in [0, 1, 4, 8, 14, 30] {
-                render(&app, width, height);
-            }
-        }
+    fn an_exited_worker_is_dim() {
+        let app = chain();
+        let mut terminal = Terminal::new(TestBackend::new(160, 60)).expect("terminal");
+        terminal
+            .draw(|f| {
+                draw::draw(f, &app, now());
+            })
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let text = text_of(buf);
+        let (y, line) = text
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("○ exited"))
+            .expect("exited card");
+        let x = columns(&line[..line.find("○ exited").expect("state")]) as u16;
+        assert!(buf[(x, y as u16)].modifier.contains(Modifier::DIM), "{text}");
     }
+
 
     /// human -> w1 -> w2 -> w3, as when each worker spawns the next, with `w4` under the first
     /// exited before `w5` was spawned there.
@@ -562,111 +756,5 @@ mod tests {
         app
     }
 
-    /// The line of `frame` with the title of `name`'s card, and the column its corner is in.
-    fn title_of(frame: &str, name: &str) -> (usize, usize) {
-        let wanted = format!(" {name} · ");
-        let (y, line) = frame
-            .lines()
-            .enumerate()
-            .find(|(_, l)| l.contains("╭─ ") && l.contains(&wanted))
-            .unwrap_or_else(|| panic!("no card of {name}:\n{frame}"));
-        let before = &line[..line.find(&wanted).expect("title")];
-        let corner = before.rfind('╭').expect("corner");
-        (y, columns(&line[..corner]))
-    }
 
-    #[test]
-    fn a_chain_of_workers_is_drawn_as_a_tree() {
-        let app = chain();
-        let names: Vec<&str> = app
-            .focus_cards()
-            .iter()
-            .map(|(w, _)| w.name.as_str())
-            .collect();
-        // Depth first, and the exited one after its live sibling.
-        let wanted = ["w1", "w2", "w3", "w5", "w4"].map(|w| format!("claude.deep.{w}"));
-        assert_eq!(names, wanted);
-        assert_eq!(app.focus_depths(), [0, 1, 2, 1, 1]);
-        for width in [60, 100, 160] {
-            let frame = whole(&app, width);
-            assert!(frame.lines().all(|l| columns(l) <= width.into()), "{frame}");
-            assert!(!frame.contains(" · under "), "{frame}");
-            let at = wanted.each_ref().map(|name| title_of(&frame, name));
-            // Each card is below the one before it, so none overlap, and a step in per depth.
-            assert!(at.windows(2).all(|w| w[1].0 == w[0].0 + FOCUS_CARD_HEIGHT));
-            let left = at[0].1;
-            assert_eq!(
-                at.map(|(_, x)| x),
-                [0, 3, 6, 3, 3].map(|x| left + x),
-                "{frame}"
-            );
-            let rows: Vec<&str> = frame.lines().collect();
-            // The indent column of each of the cards' lines, from the first nested card on.
-            let indent: Vec<String> = (at[1].0..at[4].0 + FOCUS_CARD_HEIGHT)
-                .map(|y| rows[y].chars().skip(left).take(6).collect())
-                .collect();
-            let wanted = [
-                ("├─ ╭─ ", "│  │ ", "│  ╰─"),
-                ("│  └─ ", "│     ", "│     "),
-                ("├─ ╭─ ", "│  │ ", "│  ╰─"),
-                ("└─ ╭─ ", "   │ ", "   ╰─"),
-            ];
-            for (card, (first, middle, last)) in indent.chunks(FOCUS_CARD_HEIGHT).zip(wanted) {
-                assert_eq!(card[0], first, "{frame}");
-                assert!(card[1..5].iter().all(|l| l.starts_with(middle)), "{frame}");
-                assert!(card[5].starts_with(last), "{frame}");
-            }
-        }
-    }
-
-    #[test]
-    fn a_deep_card_scrolls_into_view_and_an_exited_one_is_dim() {
-        let mut app = chain();
-        press(&mut app, KeyCode::Down, 0);
-        press(&mut app, KeyCode::Down, 0);
-        let frame = render(&app, 60, 14);
-        has(&frame, "│  └─ ╭─ › ✻ claude.deep.w3 ");
-        has(&frame, "of 5 ─╮");
-        assert!(!frame.contains("claude.deep.w1 · "), "{frame}");
-
-        let mut terminal = Terminal::new(TestBackend::new(100, 60)).expect("terminal");
-        terminal
-            .draw(|f| {
-                draw::draw(f, &app, now());
-            })
-            .expect("draw");
-        let buf = terminal.backend().buffer();
-        let text = text_of(buf);
-        let dimmed = |name: &str| {
-            let (y, x) = title_of(&text, name);
-            // The state on the card's first line, which only the card's dimming makes dim.
-            let cell = &buf[(x as u16 + 2, y as u16 + 1)];
-            cell.modifier.contains(Modifier::DIM)
-        };
-        assert!(dimmed("claude.deep.w4"), "{text}");
-        assert!(!dimmed("claude.deep.w5"), "{text}");
-    }
-
-    #[test]
-    fn the_waiting_lines_are_amber() {
-        let app = two_supervisors();
-        let mut terminal = Terminal::new(TestBackend::new(100, 40)).expect("terminal");
-        terminal
-            .draw(|f| {
-                draw::draw(f, &app, now());
-            })
-            .expect("draw");
-        let buf = terminal.backend().buffer();
-        for wanted in ["│ git push origin main", "│ held: matched"] {
-            let (x, y) = text_of(buf)
-                .lines()
-                .enumerate()
-                .find_map(|(y, l)| {
-                    let at = l.find(wanted)?;
-                    Some((columns(&l[..at]) as u16 + 2, y as u16))
-                })
-                .expect(wanted);
-            assert_eq!(buf[(x, y)].fg, Color::Yellow, "{wanted}");
-        }
-    }
 }

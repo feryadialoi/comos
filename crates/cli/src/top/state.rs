@@ -122,6 +122,32 @@ pub struct ApprovalRow {
     pub full: Option<String>,
 }
 
+/// One open ask of the `asks` answer, newest first: any agent's, workers' or not.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AskRow {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub state: String,
+    /// The first line of the ask.
+    #[serde(default)]
+    pub text: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub progress: Option<String>,
+    /// What the woken turn answering it is doing.
+    pub answering: Option<Answering>,
+}
+
+/// `answering` of an ask: how long its turn has run, how long since its last event, and its
+/// last tool call.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Answering {
+    pub for_s: u64,
+    pub quiet_s: Option<u64>,
+    pub doing: Option<String>,
+}
+
 /// One event of the `events` or `watch` answer.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FeedEvent {
@@ -293,6 +319,15 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
+/// What focus mode draws: the focused supervisor, its workers under it, and the agents they
+/// asked that are none of them, each under whoever asked it.
+#[derive(Debug, Clone, Default)]
+pub struct FocusTree {
+    pub tree: Tree,
+    /// The nodes that are asked agents, not workers.
+    pub asked: HashSet<usize>,
+}
+
 /// Who supervises whom. Siblings are in the order they were spawned.
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
@@ -450,6 +485,8 @@ pub enum View {
     Timeline,
     /// The `stats` report of the last hour.
     Stats,
+    /// Every open ask, between any agents.
+    Asks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -472,6 +509,12 @@ pub enum Mode {
         worker: String,
         text: String,
     },
+    /// Typing a message for a worker's running task.
+    Steer {
+        task: String,
+        worker: String,
+        text: String,
+    },
 }
 
 /// What a key asks the outside world to do.
@@ -489,6 +532,10 @@ pub enum Action {
     Handover {
         task: String,
         to: String,
+    },
+    Steer {
+        task: String,
+        text: String,
     },
 }
 
@@ -519,6 +566,8 @@ pub struct Update {
     /// The `stats` report of the last hour, when the stats view asked for it and the daemon
     /// has it.
     pub stats: Option<serde_json::Value>,
+    /// Every open ask; empty from a daemon older than `asks`.
+    pub asks: Vec<AskRow>,
 }
 
 pub struct App {
@@ -543,20 +592,28 @@ pub struct App {
     pub view: View,
     /// The `stats` report last read, for the stats view.
     pub stats: Option<serde_json::Value>,
+    pub asks: Vec<AskRow>,
+    /// The ask selected in the asks view, by id.
+    pub ask_selected: Option<String>,
     pub selected: Option<NodeId>,
     pub collapsed: HashSet<NodeId>,
+    /// What is folded in focus mode, apart from the views': a branch folded there shows whole
+    /// when focused.
+    pub focus_collapsed: HashSet<NodeId>,
     pub detail_open: bool,
     /// The supervisor whose workers are all that shows.
     pub focus: Option<String>,
     /// A name to focus once the workers are read (`--focus`).
     pub wanted_focus: Option<String>,
-    /// Focused cards side by side at the screen's width, for the up and down arrows.
-    pub per_row: usize,
     pub mode: Mode,
     /// What the last frame showed of each request's command or path.
     pub seen: Seen,
     /// The request whose whole text fills the screen.
     pub reading: Option<String>,
+    /// The agent whose live view fills the screen, and how many rows it is scrolled up from
+    /// its latest.
+    pub inside: Option<NodeId>,
+    pub inside_scroll: usize,
     /// What the last action came to, whether it failed, and when.
     notice: Option<(String, bool, i64)>,
     /// A shorter way to say the notice.
@@ -583,15 +640,19 @@ impl App {
             watched: None,
             view: View::Tree,
             stats: None,
+            asks: Vec::new(),
+            ask_selected: None,
             selected: None,
             collapsed: HashSet::new(),
+            focus_collapsed: HashSet::new(),
             detail_open: true,
             focus: None,
             wanted_focus: None,
-            per_row: 1,
             mode: Mode::Normal,
             seen: Seen::new(),
             reading: None,
+            inside: None,
+            inside_scroll: 0,
             notice: None,
             notice_short: None,
             swapped_at: None,
@@ -613,6 +674,8 @@ impl App {
             .filter_map(|p| Some((p.name, p.model?)))
             .collect();
         self.approvals = update.approvals;
+        self.asks = update.asks;
+        self.keep_ask_selection();
         if let Some(tasks) = update.tasks {
             self.tasks = tasks;
         }
@@ -674,6 +737,36 @@ impl App {
         if next.is_some() && next != card {
             self.swapped_at = Some(now);
         }
+    }
+
+    /// Fill the screen with `node`'s live view, from its latest.
+    fn go_inside(&mut self, node: Option<NodeId>) {
+        if let Some(node) = node {
+            self.selected = Some(node.clone());
+            self.inside = Some(node);
+            self.inside_scroll = 0;
+        }
+    }
+
+    /// Keep the asks view's selection on an ask still open, else the first.
+    fn keep_ask_selection(&mut self) {
+        let open = |id: &String| self.asks.iter().any(|a| a.id == *id);
+        if !self.ask_selected.as_ref().is_some_and(open) {
+            self.ask_selected = self.asks.first().map(|a| a.id.clone());
+        }
+    }
+
+    /// Where the selected ask is in the list.
+    pub fn ask_index(&self) -> Option<usize> {
+        let id = self.ask_selected.as_ref()?;
+        self.asks.iter().position(|a| a.id == *id)
+    }
+
+    fn step_ask(&mut self, by: isize) {
+        let at = self.ask_index().unwrap_or(0);
+        let last = self.asks.len().saturating_sub(1);
+        let next = at.saturating_add_signed(by).min(last);
+        self.ask_selected = self.asks.get(next).map(|a| a.id.clone());
     }
 
     pub fn worker(&self, name: &str) -> Option<&WorkerRow> {
@@ -851,6 +944,18 @@ impl App {
         events
     }
 
+    /// Everything known of a worker for its live view: its task's events, its feed events and
+    /// tool calls, in order, each once.
+    pub fn inside_events(&self, worker: &str, task: Option<&str>) -> Vec<&FeedEvent> {
+        let mut events = self.detail_events(worker, task);
+        if let Some(feed) = self.activity.get(worker) {
+            events.extend(feed.iter().filter(|e| task.is_none() || e.task.as_deref() == task));
+        }
+        events.sort_by_key(|e| e.seq);
+        events.dedup_by_key(|e| e.seq);
+        events
+    }
+
     pub fn rollup(&self, at: usize) -> Rollup {
         let mut sum = Rollup::default();
         for node in std::iter::once(at).chain(self.tree.descendants(at)) {
@@ -944,18 +1049,51 @@ impl App {
             .collect()
     }
 
-    /// How many workers are above each of the focused cards, in their order.
-    pub fn focus_depths(&self) -> Vec<usize> {
-        let mut depths: HashMap<&str, usize> = HashMap::new();
-        self.focus_cards()
-            .into_iter()
-            .map(|(worker, parent)| {
-                let above = parent.and_then(|p| depths.get(p));
-                let depth = above.map_or(0, |d| d + 1);
-                depths.insert(&worker.name, depth);
-                depth
-            })
-            .collect()
+    /// The focused subtree as a tree of its own: the supervisor at the top, its workers as
+    /// `focus_cards` orders them, and each agent one of them asked that is none of them.
+    pub fn focus_tree(&self) -> Option<FocusTree> {
+        let root = self.focus_root()?;
+        let mut out = FocusTree::default();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let add = |tree: &mut Tree, id: NodeId, parent: Option<usize>| {
+            let n = tree.nodes.len();
+            tree.nodes.push(Node {
+                id,
+                parent,
+                children: Vec::new(),
+            });
+            match parent {
+                Some(p) => tree.nodes[p].children.push(n),
+                None => tree.roots.push(n),
+            }
+            n
+        };
+        let top = add(&mut out.tree, self.tree.nodes[root].id.clone(), None);
+        at.insert(self.tree.nodes[root].id.name().to_owned(), top);
+        for (worker, parent) in self.focus_cards() {
+            let up = parent.map_or(top, |p| at[p]);
+            let n = add(&mut out.tree, NodeId::Worker(worker.name.clone()), Some(up));
+            at.insert(worker.name.clone(), n);
+        }
+        // Oldest first, so an asked agent stays where it first showed. One card per agent,
+        // under the first of them that asked it.
+        for ask in self.asks.iter().rev() {
+            let Some(&from) = at.get(&ask.from) else {
+                continue;
+            };
+            if at.contains_key(&ask.to) {
+                continue;
+            }
+            let n = add(&mut out.tree, NodeId::Supervisor(ask.to.clone()), Some(from));
+            at.insert(ask.to.clone(), n);
+            out.asked.insert(n);
+        }
+        Some(out)
+    }
+
+    /// The open asks to `name`, newest first.
+    pub fn asks_to(&self, name: &str) -> Vec<&AskRow> {
+        self.asks.iter().filter(|a| a.to == name).collect()
     }
 
     /// Which supervisor is focused, counted from 1, and how many there are.
@@ -970,6 +1108,11 @@ impl App {
         let root = std::iter::successors(Some(at), |n| self.tree.nodes[*n].parent).last();
         if let Some(root) = root {
             self.focus = Some(self.tree.nodes[root].id.name().to_owned());
+            self.focus_collapsed.clear();
+            // From the supervisor itself: a worker of it, so the keys have one to act on.
+            if self.selected.as_ref() == Some(&self.tree.nodes[root].id) {
+                self.selected = None;
+            }
             self.keep_selection();
         }
     }
@@ -1016,6 +1159,7 @@ impl App {
         self.focus = Some(self.tree.nodes[root].id.name().to_owned());
         // Nothing selected before is in here, so a waiting card is picked, else the first.
         self.selected = None;
+        self.focus_collapsed.clear();
         self.keep_selection();
     }
 
@@ -1060,11 +1204,10 @@ impl App {
 
     /// The nodes the current view lists, in order.
     fn listed(&self) -> Vec<NodeId> {
-        if self.focus.is_some() {
-            return self
-                .focus_cards()
+        if let Some(focus) = self.focus_tree() {
+            return layout::visible(&focus.tree, &self.focus_collapsed)
                 .into_iter()
-                .map(|(w, _)| NodeId::Worker(w.name.clone()))
+                .map(|n| focus.tree.nodes[n].id.clone())
                 .collect();
         }
         let id = |n: usize| self.tree.nodes[n].id.clone();
@@ -1076,15 +1219,22 @@ impl App {
                 .map(id)
                 .filter(|n| matches!(n, NodeId::Worker(_)))
                 .collect(),
-            View::Tree | View::Graph | View::Stats => layout::visible(&self.tree, &self.collapsed)
-                .into_iter()
-                .map(id)
-                .collect(),
+            View::Tree | View::Graph | View::Stats | View::Asks => {
+                layout::visible(&self.tree, &self.collapsed)
+                    .into_iter()
+                    .map(id)
+                    .collect()
+            }
         }
     }
 
     /// Keep the selection on a node the view shows.
     fn keep_selection(&mut self) {
+        // Inside an agent, the selection is that agent, listed or not.
+        if self.inside.is_some() {
+            self.selected = self.inside.clone();
+            return;
+        }
         let listed = self.listed();
         if let Some(selected) = &self.selected
             && listed.contains(selected)
@@ -1187,22 +1337,39 @@ impl App {
         }
     }
 
-    /// Left and right go through the focused cards in order, up and down a row of them.
+    /// The arrows move along the focused graph's edges: up to the parent, down to the first
+    /// child, left and right along the layer, across branches too.
     fn focus_arrow(&mut self, key: KeyCode) {
-        match key {
-            KeyCode::Left => self.step(-1),
-            KeyCode::Right => self.step(1),
-            KeyCode::Up | KeyCode::Down => {
-                let listed = self.listed();
-                let at = listed.iter().position(|id| Some(id) == self.selected.as_ref());
-                if let Some(at) = at {
-                    let down = key == KeyCode::Down;
-                    let slots = layout::focus_slots(&self.focus_depths(), self.per_row);
-                    let next = layout::focus_step(&slots, at, down);
-                    self.selected = listed.get(next).cloned();
-                }
+        let Some(focus) = self.focus_tree() else {
+            return;
+        };
+        let tree = &focus.tree;
+        let Some(at) = self.selected.as_ref().and_then(|id| tree.find(id)) else {
+            return;
+        };
+        let node = &tree.nodes[at];
+        let next = match key {
+            KeyCode::Up => node.parent,
+            KeyCode::Down if !self.focus_collapsed.contains(&node.id) => {
+                node.children.first().copied()
             }
-            _ => {}
+            KeyCode::Left | KeyCode::Right => {
+                let depth = |n: usize| {
+                    std::iter::successors(tree.nodes[n].parent, |p| tree.nodes[*p].parent).count()
+                };
+                let layer: Vec<usize> = layout::visible(tree, &self.focus_collapsed)
+                    .into_iter()
+                    .filter(|n| depth(*n) == depth(at))
+                    .collect();
+                let here = layer.iter().position(|n| *n == at);
+                let by = if key == KeyCode::Left { -1 } else { 1 };
+                here.and_then(|h| h.checked_add_signed(by))
+                    .and_then(|i| layer.get(i).copied())
+            }
+            _ => None,
+        };
+        if let Some(n) = next {
+            self.selected = Some(tree.nodes[n].id.clone());
         }
     }
 
@@ -1334,6 +1501,22 @@ impl App {
                     None
                 }
             },
+            Mode::Steer {
+                task,
+                worker,
+                mut text,
+            } => match key.code {
+                KeyCode::Enter => {
+                    let text = text.trim().to_owned();
+                    (!text.is_empty()).then_some(Action::Steer { task, text })
+                }
+                KeyCode::Esc => None,
+                code => {
+                    edit(&mut text, code, ctrl);
+                    self.mode = Mode::Steer { task, worker, text };
+                    None
+                }
+            },
         }
     }
 
@@ -1350,16 +1533,51 @@ impl App {
                 _ => return None,
             }
         }
+        if self.inside.is_some() && self.reading.is_none() {
+            match code {
+                KeyCode::Esc => {
+                    self.inside = None;
+                    self.inside_scroll = 0;
+                    self.keep_selection();
+                    return None;
+                }
+                KeyCode::Up => {
+                    self.inside_scroll = self.inside_scroll.saturating_add(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.inside_scroll = self.inside_scroll.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Char('s') => {
+                    let (task, worker) = self.running("steer", now)?;
+                    self.mode = Mode::Steer {
+                        task,
+                        worker,
+                        text: String::new(),
+                    };
+                    return None;
+                }
+                // What acts on the agent: answering, cancelling, handing over, reading a request.
+                KeyCode::Char('q' | 'a' | 'd' | 'n' | 'c' | 'h') | KeyCode::Enter => {}
+                // Nothing else is on this screen.
+                _ => return None,
+            }
+        }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Char(view @ ('g' | 'w' | 't' | 's')) if self.focus.is_none() => {
+            KeyCode::Char(view @ ('g' | 'w' | 't' | 's' | 'k')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
                     't' => View::Timeline,
                     's' => View::Stats,
+                    'k' => View::Asks,
                     _ => View::Tree,
                 };
                 self.keep_selection();
+            }
+            KeyCode::Up | KeyCode::Down if self.focus.is_none() && self.view == View::Asks => {
+                self.step_ask(if code == KeyCode::Up { -1 } else { 1 });
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                 if self.focus.is_some() {
@@ -1383,6 +1601,16 @@ impl App {
                 self.keep_selection();
             }
             // The graph needs the arrows to move, so it folds with the space bar.
+            KeyCode::Char(' ') if self.focus.is_some() => {
+                if let Some(focus) = self.focus_tree()
+                    && let Some(at) = self.selected.as_ref().and_then(|id| focus.tree.find(id))
+                {
+                    let node = &focus.tree.nodes[at];
+                    if !self.focus_collapsed.remove(&node.id) && !node.children.is_empty() {
+                        self.focus_collapsed.insert(node.id.clone());
+                    }
+                }
+            }
             KeyCode::Char(' ')
                 if self.focus.is_none() && matches!(self.view, View::Tree | View::Graph) =>
             {
@@ -1393,12 +1621,25 @@ impl App {
                     }
                 }
             }
+            // Into an agent from focus and the asks view, where it shows a held command
+            // whole; from there, or from the views, into a request too long for its card.
+            KeyCode::Enter if self.inside.is_none() && self.focus.is_some() => {
+                self.go_inside(self.selected.clone());
+            }
+            KeyCode::Enter if self.inside.is_none() && self.view == View::Asks => {
+                let to = self.ask_index().map(|at| self.asks[at].to.clone());
+                let node = to.map(|to| match self.worker(&to) {
+                    Some(_) => NodeId::Worker(to),
+                    None => NodeId::Supervisor(to),
+                });
+                self.go_inside(node);
+            }
             KeyCode::Enter => {
                 if let Some(id) = self.to_read() {
                     self.reading = Some(id);
                     // What the last screen refused says nothing about this one.
                     self.notice = None;
-                } else if self.focus.is_none() {
+                } else if self.inside.is_none() {
                     self.detail_open = !self.detail_open;
                 }
             }
@@ -1989,14 +2230,21 @@ pub mod tests {
         press(&mut app, KeyCode::Esc, 0);
         assert_eq!((app.reading.as_deref(), app.detail_open), (None, true));
 
-        // The asking worker's enter shows its request, in focus too.
+        // In focus, enter goes inside the asking worker, where its request shows whole; from
+        // there enter reads it, and each esc steps back one level.
         app.selected = Some(NodeId::Worker("agy.p.w1".into()));
         see_all(&mut app);
         press(&mut app, KeyCode::Char('f'), 0);
         press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.inside, Some(NodeId::Worker("agy.p.w1".into())));
+        assert_eq!(app.reading, None);
+        press(&mut app, KeyCode::Enter, 0);
         assert_eq!(app.reading.as_deref(), Some("r1"));
         press(&mut app, KeyCode::Esc, 0);
-        assert!(app.focus.is_some(), "the first esc closes the request");
+        assert!(app.inside.is_some(), "the first esc closes the request");
+        press(&mut app, KeyCode::Esc, 0);
+        assert!(app.inside.is_none() && app.focus.is_some(), "the second leaves the agent");
+        press(&mut app, KeyCode::Enter, 0);
         press(&mut app, KeyCode::Enter, 0);
         // Another request arriving does not take its place.
         let two = vec![
@@ -2063,12 +2311,17 @@ pub mod tests {
             ]
         );
         assert_eq!(app.totals(), (4, 0, 1230));
-        // The views and folding wait until focus is left.
-        for key in [KeyCode::Char('t'), KeyCode::Char(' '), KeyCode::Enter] {
+        // The views wait until focus is left, and its folding is its own.
+        for key in [KeyCode::Char('t'), KeyCode::Char(' ')] {
             press(&mut app, key, 0);
         }
         assert_eq!((app.view, app.detail_open), (View::Graph, true));
         assert!(app.collapsed.is_empty());
+        // Enter goes inside the selected worker; esc comes back to focus.
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.inside, Some(NodeId::Worker("agy.p.w1".into())));
+        press(&mut app, KeyCode::Esc, 0);
+        assert_eq!((app.inside.as_ref(), app.focus.as_deref()), (None, Some("human")));
         press(&mut app, KeyCode::Esc, 0);
         assert_eq!((app.focus.as_deref(), app.view), (None, View::Graph));
         assert_eq!(selected(&app), "agy.p.w1");
@@ -2116,24 +2369,26 @@ pub mod tests {
     }
 
     #[test]
-    fn focused_arrows_move_between_cards_and_keys_act_on_the_selected_one() {
+    fn focused_arrows_move_along_the_graph_and_keys_act_on_the_selected_one() {
         let mut rows = family();
         rows[1] = running(rows[1].clone(), "task-codex", "busy");
         let mut app = app(rows, vec![approval("r1", "agy.p.w1", "git push")]);
         app.selected = Some(NodeId::Worker("claude.p.w1".into()));
         press(&mut app, KeyCode::Char('f'), 0);
-        app.per_row = 2;
-        // claude / codex / pi / agy, each on a row of its own as they are one subtree
+        // human > claude > (codex, pi > agy): down to the first child, along a layer, up to
+        // the parent, and the supervisor at the top is a node too.
         for (key, on) in [
-            (KeyCode::Right, "codex.p.w1"),
-            (KeyCode::Down, "pi.p.w1"),
+            (KeyCode::Down, "codex.p.w1"),
+            (KeyCode::Right, "pi.p.w1"),
+            (KeyCode::Right, "pi.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
-            (KeyCode::Left, "pi.p.w1"),
-            (KeyCode::Up, "codex.p.w1"),
+            (KeyCode::Up, "pi.p.w1"),
+            (KeyCode::Left, "codex.p.w1"),
             (KeyCode::Up, "claude.p.w1"),
-            (KeyCode::Up, "claude.p.w1"),
-            (KeyCode::Left, "claude.p.w1"),
+            (KeyCode::Up, "human"),
+            (KeyCode::Up, "human"),
+            (KeyCode::Down, "claude.p.w1"),
         ] {
             press(&mut app, key, 0);
             assert_eq!(selected(&app), on, "{key:?}");
@@ -2144,7 +2399,7 @@ pub mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('c'), 10_000), None);
         assert_eq!(app.mode, Mode::Normal);
 
-        press(&mut app, KeyCode::Right, 0);
+        press(&mut app, KeyCode::Down, 0);
         press(&mut app, KeyCode::Char('c'), 0);
         assert_eq!(
             press(&mut app, KeyCode::Char('y'), 0),
@@ -2161,7 +2416,7 @@ pub mod tests {
                 to: "pi".into()
             })
         );
-        press(&mut app, KeyCode::Down, 0);
+        press(&mut app, KeyCode::Right, 0);
         press(&mut app, KeyCode::Down, 0);
         assert_eq!(
             press(&mut app, KeyCode::Char('d'), 10_000),

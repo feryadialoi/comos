@@ -5,6 +5,7 @@
 
 mod draw;
 mod focus;
+mod inside;
 pub(crate) mod layout;
 mod poll;
 mod request;
@@ -227,9 +228,6 @@ fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
                 reading = workers.clone();
                 let _ = ask.send(Ask::Focus(workers));
             }
-            // The main card takes two columns of border and two of margin.
-            let inner = terminal.size()?.width.saturating_sub(4);
-            app.per_row = layout::focus_per_row(inner.into());
             let at = now();
             let mut seen = request::Seen::new();
             terminal.draw(|f| seen = draw::draw(f, &app, at))?;

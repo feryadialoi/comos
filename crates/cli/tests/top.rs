@@ -39,7 +39,7 @@ say '{"type":"agent_settled","aborted":false}'
 while read -r line; do :; done
 "#;
 
-const KEYS: &str = "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q";
+const KEYS: &str = "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
@@ -272,20 +272,19 @@ fn once_draws_the_workers_and_what_waits() {
         );
         line_with(&frame, "[ ] switch · esc all ─╮");
         line_with(&frame, "1 workers live · 0 waiting on you · 1.2k tokens │");
-        line_with(&frame, &format!("╭─ › π {other} · claude-haiku-5-5 "));
+        // Its card in the graph, and the panel on it.
+        line_with(&frame, &format!("╭› π {other} ─"));
+        line_with(&frame, &format!("╭─ π {other} ─"));
         let short = &built[built.len() - 8..];
         let state = line_with(&frame, &format!("task {short} Build the site"));
         assert!(state.contains("✓ done"), "{state}");
         line_with(&frame, "│ now bash make site ");
-        line_with(&frame, "│ check echo site is fine · ok: site is fine ");
+        line_with(&frame, "│ check echo site is f");
+        line_with(&frame, " · ok: site is fine ");
         line_with(&frame, "· no worktree ");
-        let call = line_with(&frame, "  tool          π ");
-        assert!(
-            call.contains(&other) && call.contains("claude-haiku-5-5"),
-            "{call}"
-        );
-        assert!(call.contains("bash make"), "{call}");
-        line_with(&frame, "  check ok      π ");
+        line_with(&frame, "│ recent ");
+        line_with(&frame, " tool bash make site ");
+        line_with(&frame, " check ok site is fine ");
         line_with(&frame, "[ ] switch · esc all · q");
         for hidden in [&lead, &helper, "cargo test", "make proj", "git push"] {
             assert!(!frame.contains(hidden), "{hidden} in {name}:\n{frame}");
@@ -297,15 +296,22 @@ fn once_draws_the_workers_and_what_waits() {
     println!("{frame}");
     line_with(&frame, "─ focus: • human · 1 of 2 ");
     line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
-    line_with(&frame, &format!("╭─ › ✻ {lead} · claude-opus-9-test "));
-    // The helper is a step in under the lead, which is what says who spawned it.
-    line_with(&frame, &format!("│ └─ ╭─ π {helper} · claude-haiku-5-5 "));
+    // The lead's card, the helper it spawned under it, and the panel on the lead.
+    let rows: Vec<&str> = frame.lines().collect();
+    let card = |title: &str| {
+        rows.iter()
+            .position(|l| l.contains(title))
+            .unwrap_or_else(|| panic!("no {title:?} in\n{frame}"))
+    };
+    assert!(card(&format!("╭› ✻ {lead} ─")) < card(&format!("╭─ π {helper} ─")), "{frame}");
+    line_with(&frame, &format!("╭─ ✻ {lead} ─"));
     assert!(!frame.contains(" · under "), "{frame}");
     line_with(&frame, "│ git push origin main ");
     line_with(&frame, "│ held: matched hold rule:");
-    line_with(&frame, "│ now bash make proj ");
-    line_with(&frame, "  tool          ✻ ");
-    line_with(&frame, "  ask           ✻ ");
+    // The helper's card says what it does now.
+    line_with(&frame, "│ bash make proj ");
+    line_with(&frame, " tool Bash cargo test ");
+    line_with(&frame, " ask git push origin main ");
     for hidden in [other.as_str(), &boss.name, "make site", "site is fine"] {
         assert!(!frame.contains(hidden), "{hidden} in\n{frame}");
     }
@@ -511,4 +517,47 @@ fn hook_model_shows_in_peers_and_top_once() {
 
     supervisor.tool("comos_kill", json!({ "worker": worker }));
     drop(supervisor);
+}
+
+/// Asks between agents that are no workers, all of the review's day, show: counted in the
+/// header, pointed to from the empty tree, and listed by the asks view with their state.
+#[test]
+fn asks_between_live_agents_show_without_any_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = common::DaemonGuard::new(&home);
+    let mut asker = Mcp::start(&home, "pi", "p", dir.path());
+    let mut answerer = Mcp::start(&home, "claude", "p", dir.path());
+    asker.tool("comos_whoami", json!({}));
+    answerer.tool("comos_whoami", json!({}));
+    asker.tool(
+        "comos_ask",
+        json!({ "to": "claude.p.1", "text": "Review the parser\nsecond line" }),
+    );
+
+    let once = |view: &str| {
+        let out = top(&home, Some("100"))
+            .args(["--once", "--view", view])
+            .output()
+            .expect("top");
+        text(&out).0
+    };
+    let tree = once("tree");
+    line_with(&tree, "1 asks open");
+    line_with(&tree, "k shows 1 open asks");
+
+    let asks = once("asks");
+    let row = line_with(&asks, "pi.p.1 → claude.p.1");
+    assert!(row.contains("delivered"), "{asks}");
+    assert!(row.trim_start_matches('│').trim_start().starts_with('›'), "{asks}");
+    // The selected ask's first line, and only that.
+    line_with(&asks, "\"Review the parser\"");
+    assert!(!asks.contains("second line"), "{asks}");
+
+    // Read by its answerer: the state moves on.
+    answerer.tool("comos_inbox", json!({}));
+    let asks = once("asks");
+    assert!(line_with(&asks, "pi.p.1 → claude.p.1").contains("read"), "{asks}");
 }

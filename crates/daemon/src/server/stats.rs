@@ -268,6 +268,7 @@ impl Daemon {
 
     /// The wake's process starts now.
     pub(super) fn wake_started(&self, ask: Uuid) {
+        self.answering.started(ask);
         let more = json!({ "started": unix_ms(OffsetDateTime::now_utc()) });
         let added = self.store().metric_add("wake", &ask.to_string(), &more);
         Self::measured("wake", added);
@@ -305,6 +306,7 @@ impl Daemon {
 
     /// The wake ended now, with the turn's text or with `error`.
     pub(super) fn wake_ended(&self, ask: Uuid, error: Option<&str>) {
+        self.answering.ended(ask);
         let outcome = match error {
             None => "ok",
             Some(e) if e.starts_with("timed out") => "timeout",

@@ -14,7 +14,15 @@
 //!   start a turn by itself (Claude's `asyncRewake`, pi and opencode extensions). One watch per
 //!   endpoint: a newer `idle` or a `busy` ends the older watch with `superseded`.
 //!
+//! - `active`: a model call is starting (agy's PreInvocation). Marks the session busy and
+//!   takes no mail, as it fires on every call within a turn.
+//!
 //! Every event that returns mail marks it read: the hook puts it in front of the agent.
+//!
+//! Pane nudges: an agent whose hooks cannot start a turn by themselves (agy runs its hooks
+//! synchronously) would leave an ask unread while idle. When its `comos mcp` registered from a
+//! Rex pane or a tmux pane, an ask to it while it is idle types one line into that pane, once
+//! per idle period.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -54,6 +62,78 @@ pub(super) struct NudgeState {
     /// Endpoint -> messages a nudge handed over cut. `comos_inbox` and `comos_wait` return
     /// them whole, once.
     kept: Mutex<HashMap<String, Vec<comos_store::StoredMessage>>>,
+    /// Endpoint -> the terminal pane its agent runs in, for agents with no wake of their own.
+    panes: Mutex<HashMap<String, Pane>>,
+    /// Endpoints in a turn now (between a busy or active event and the stop that ends it).
+    busy: Mutex<HashSet<String>>,
+    /// Endpoints already nudged in this idle period.
+    poked: Mutex<HashSet<String>>,
+}
+
+/// The terminal pane an agent runs in, read from its `comos mcp`'s environment.
+#[derive(Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Pane {
+    /// `REX_BLOCK`, with `REX_SERVER` when set.
+    pub rex_block: Option<String>,
+    pub rex_server: Option<String>,
+    /// `TMUX_PANE`, with the server socket from `TMUX`.
+    pub tmux_pane: Option<String>,
+    pub tmux_socket: Option<String>,
+}
+
+/// The line typed into an idle agent's pane when an ask arrives.
+pub(super) const POKE_TEXT: &str =
+    "You have a ComOS message. Call comos_inbox and answer it with comos_reply.";
+
+/// One program run to type into a pane.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PaneCmd {
+    prog: String,
+    args: Vec<String>,
+    env: Vec<(String, String)>,
+}
+
+impl Pane {
+    /// The commands that type `text` and Enter into the pane, or none when it is not known.
+    pub(super) fn commands(&self, text: &str) -> Vec<PaneCmd> {
+        let s = |v: &str| v.to_owned();
+        if let Some(b) = &self.rex_block {
+            let env = self
+                .rex_server
+                .iter()
+                .map(|v| (s("REX_SERVER"), v.clone()))
+                .collect::<Vec<_>>();
+            // Text and Enter in one write: the agent sees a submitted line, not a draft.
+            return vec![PaneCmd {
+                prog: s("rex"),
+                args: vec![s("send"), s("-b"), b.clone(), format!("{text}\r")],
+                env,
+            }];
+        }
+        if let Some(p) = &self.tmux_pane {
+            let mut base = Vec::new();
+            if let Some(sock) = &self.tmux_socket {
+                base.extend([s("-S"), sock.clone()]);
+            }
+            let mut typed = base.clone();
+            typed.extend([s("send-keys"), s("-t"), p.clone(), s("-l"), s(text)]);
+            let mut enter = base;
+            enter.extend([s("send-keys"), s("-t"), p.clone(), s("Enter")]);
+            let cmd = |args| PaneCmd {
+                prog: s("tmux"),
+                args,
+                env: Vec::new(),
+            };
+            return vec![cmd(typed), cmd(enter)];
+        }
+        Vec::new()
+    }
+}
+
+/// Agents whose hooks cannot start a turn while the session is idle, so an ask needs a pane
+/// nudge. Claude (`asyncRewake`), pi and opencode (their extensions) wake themselves.
+pub(super) fn needs_pane_nudge(kind: AgentKind) -> bool {
+    matches!(kind, AgentKind::Agy)
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,6 +142,7 @@ pub(super) enum NudgeEvent {
     Busy,
     Stop,
     Idle,
+    Active,
 }
 
 #[derive(Deserialize)]
@@ -79,7 +160,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl NudgeState {
-    pub(super) fn registered(&self, name: &str, pids: Vec<u32>) {
+    pub(super) fn registered(&self, name: &str, pids: Vec<u32>, pane: Option<Pane>) {
+        if let Some(pane) = pane.filter(|p| !p.commands("").is_empty()) {
+            lock(&self.panes).insert(name.to_owned(), pane);
+        }
         if pids.is_empty() {
             return;
         }
@@ -91,6 +175,30 @@ impl NudgeState {
     pub(super) fn disconnected(&self, name: &str) {
         lock(&self.lineage).remove(name);
         lock(&self.armed).remove(name);
+        lock(&self.panes).remove(name);
+        lock(&self.busy).remove(name);
+        lock(&self.poked).remove(name);
+    }
+
+    /// A hook event: a turn starts or goes on (busy, active) or ends with nothing to keep it
+    /// going (stop without mail). Either way the next idle period may be nudged again.
+    fn turn(&self, name: &str, busy: bool) {
+        lock(&self.poked).remove(name);
+        if busy {
+            lock(&self.busy).insert(name.to_owned());
+        } else {
+            lock(&self.busy).remove(name);
+        }
+    }
+
+    /// The pane to nudge for `name` now: it has one, it is idle, and it was not nudged yet in
+    /// this idle period. Taking it marks the period nudged.
+    pub(super) fn take_poke(&self, name: &str) -> Option<Pane> {
+        let pane = lock(&self.panes).get(name).cloned()?;
+        if lock(&self.busy).contains(name) || !lock(&self.poked).insert(name.to_owned()) {
+            return None;
+        }
+        Some(pane)
     }
 
     /// The messages a nudge cut for `name` (on `thread`, if given), whole, taken once.
@@ -140,6 +248,10 @@ impl Daemon {
                 .set_endpoint_model(&name, model)
                 .map_err(store_err)?;
         }
+        if p.event == NudgeEvent::Active {
+            self.nudges.turn(&name, true);
+            return Ok(json!({ "endpoint": name, "messages": [] }));
+        }
         let token = self.nudges.order.fetch_add(1, Ordering::Relaxed);
         // Any event ends the previous watch; only `idle` arms a new one.
         let cancelled = if p.event == NudgeEvent::Idle {
@@ -152,6 +264,9 @@ impl Daemon {
         };
         let Some(mut cancelled) = cancelled else {
             let msgs = self.take_mail(&name)?;
+            // A stop that hands over mail keeps the turn going.
+            self.nudges
+                .turn(&name, p.event == NudgeEvent::Busy || !msgs.is_empty());
             return Ok(json!({ "endpoint": name, "messages": msgs }));
         };
 
@@ -217,9 +332,88 @@ impl Daemon {
     }
 }
 
+impl Daemon {
+    /// An ask reached `name`'s inbox: when its agent cannot wake itself and sits idle in a
+    /// known pane, type the nudge line there. Best effort: a failure leaves the ask unread, as
+    /// it would be without the pane.
+    pub(super) fn poke_pane(&self, name: &str) {
+        let kind = match self.store().endpoint(name) {
+            Ok(Some(ep)) if ep.live => ep.kind,
+            _ => return,
+        };
+        if !needs_pane_nudge(kind) {
+            return;
+        }
+        let Some(pane) = self.nudges.take_poke(name) else {
+            return;
+        };
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            for PaneCmd { prog, args, env } in pane.commands(POKE_TEXT) {
+                let out = tokio::process::Command::new(&prog)
+                    .args(&args)
+                    .envs(env)
+                    .stdin(std::process::Stdio::null())
+                    .kill_on_drop(true)
+                    .output();
+                match tokio::time::timeout(Duration::from_secs(10), out).await {
+                    Ok(Ok(o)) if o.status.success() => {}
+                    Ok(Ok(o)) => {
+                        eprintln!(
+                            "comosd: nudging {name}'s pane: {prog} exited {}: {}",
+                            o.status,
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        );
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("comosd: nudging {name}'s pane: cannot run {prog}: {e}");
+                        return;
+                    }
+                    Err(_) => {
+                        eprintln!("comosd: nudging {name}'s pane: {prog} timed out");
+                        return;
+                    }
+                }
+            }
+            eprintln!("comosd: nudged {name}'s pane");
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tmux_pane_gets_the_text_literally_then_enter_on_its_own_server() {
+        let pane = Pane {
+            tmux_pane: Some("%3".into()),
+            tmux_socket: Some("/tmp/tmux-501/default".into()),
+            ..Pane::default()
+        };
+        let cmds = pane.commands("hi; rm -rf x");
+        let args: Vec<_> = cmds
+            .iter()
+            .map(|c| (c.prog.as_str(), c.args.join(" ")))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                (
+                    "tmux",
+                    "-S /tmp/tmux-501/default send-keys -t %3 -l hi; rm -rf x".to_owned()
+                ),
+                (
+                    "tmux",
+                    "-S /tmp/tmux-501/default send-keys -t %3 Enter".to_owned()
+                ),
+            ]
+        );
+        assert!(Pane::default().commands("x").is_empty());
+        assert!(needs_pane_nudge(AgentKind::Agy));
+        assert!(!needs_pane_nudge(AgentKind::Claude));
+    }
 
     #[test]
     fn a_short_text_is_left_alone_and_a_long_one_fits_the_cap_with_its_note() {

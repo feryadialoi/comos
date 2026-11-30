@@ -353,6 +353,11 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
         cmd.env("COMOS_WORKER", &spec.name);
     } else {
         cmd.env_remove("COMOS_WORKER");
+        // As the one-shot wake: on the process too, so a comos server the agent takes from its
+        // own config (agy) still answers as this endpoint, with these hops.
+        if let Some(m) = &spec.mcp {
+            cmd.envs(m.env.iter().map(|(k, v)| (k, v)));
+        }
     }
     #[cfg(unix)]
     cmd.process_group(0);

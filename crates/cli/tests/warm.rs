@@ -58,6 +58,7 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
           id=$((n+200))
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_progress\",\"arguments\":{\"text\":\"half way\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done
+          echo '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"/src/lib.rs"}}]}}'
           until [ -e "$DIR/progress-gate" ]; do sleep 0.05; done ;;
         esac
         case "$line" in *use-tools*)
@@ -311,12 +312,23 @@ fn a_warm_answerer_reports_progress_on_the_ask_it_answers() {
         peek(&mut s.asker)["progress"] == json!("half way")
     });
     assert_eq!(peek(&mut s.asker)["state"], json!("read"));
+    // And what the turn is doing, from its own events: alive, and its last tool call.
+    until("the tool call", || {
+        peek(&mut s.asker)["answering"]["doing"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("Read"))
+    });
+    let answering = peek(&mut s.asker)["answering"].clone();
+    assert!(answering["for_s"].is_u64(), "{answering}");
+    assert!(answering["quiet_s"].is_u64(), "{answering}");
     let gate = s.log.parent().expect("dir").join("progress-gate");
     std::fs::write(gate, "").expect("gate");
     let back = s
         .asker
         .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
     assert_eq!(warm(&back["messages"][0]).1, 2, "{back}");
+    // The turn ended: nothing is answering any more.
+    assert_eq!(peek(&mut s.asker).get("answering"), None);
 }
 
 #[test]
