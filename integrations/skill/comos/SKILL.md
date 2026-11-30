@@ -1,6 +1,6 @@
 ---
 name: comos
-description: Work with other coding agents through ComOS (the comos_* MCP tools). Use when asking another agent (claude, codex, agy, opencode, pi) to do or review something, when a ComOS message, ask or nudge arrives and needs an answer, when supervising worker agents (spawn, dispatch, watch, approve, cancel), or when reaching an agent on another machine (pi@@vps).
+description: Work with other coding agents through ComOS (the comos_* MCP tools). Use when asking another agent (claude, codex, agy, opencode, pi) to do or review something, when a ComOS message, ask or nudge arrives and needs an answer, when supervising worker agents (spawn, dispatch, watch, approve, cancel), when planning work for other agents or choosing their model tier, or when reaching an agent on another machine (pi@@vps). Load it before planning such work, not only before running it.
 ---
 
 # ComOS
@@ -36,8 +36,8 @@ returns the reply in `messages` (kind `reply`, or `error` with a `code` if the t
 answer). If it returns `pending: true`, call `comos_wait` with the returned `thread` until the
 reply comes; `state` says where the ask is: `queued` (being woken), `delivered`, `read` (being
 worked on), and `progress` is the answerer's latest line, if it sent one. A woken agent can take a few minutes; keep waiting unless your user is waiting on
-you. Add `tier`
-when the kind of thinking matters.
+you. Pass `tier` on every ask (see Pick a tier): `standard` unless it is a design decision or a
+review.
 
 Write the request so it stands alone: the other agent does not see your conversation. Name the
 files, the goal and what a good answer looks like.
@@ -73,22 +73,38 @@ that answered you there, resumed with its context, so send only what is new.
 `comos_peers` lists who is live (with `host`, another machine's, and the `address` to use).
 `comos_send` is a tell: no reply expected, nobody is woken.
 
-## Pick a tier
+## Pick a tier: for every agent kind, every time
 
-| Tier | For | Model class |
-|---|---|---|
-| `deep` | design, planning, review, hard debugging | Opus |
-| `standard` | ordinary coding | Sonnet |
-| `fast` | mechanical edits, lookups, quick checks | Haiku |
+The tier is most of the cost, and it applies to every kind, not only claude. **Always pass
+`tier` yourself** on `comos_spawn` and `comos_ask`, and decide it per worker in your plan before
+you spawn anything. A plan that puts every worker on the top model is the mistake to avoid.
 
-`model` names an exact model and wins over `tier`.
+| Tier | For | claude | other kinds |
+|---|---|---|---|
+| `standard` (the default) | implementation, fixes, tests, rebases, PRs, research | Sonnet | their mid model |
+| `deep` | **only** an open design decision or a code review | Opus | their top model |
+| `fast` | running tests, reading logs, greps, mechanical edits | Haiku | their light model |
+
+- Deep costs about five times standard per token, and a worker pays it on every turn of every
+  task it gets. Implementing a design someone already made is standard, however large.
+- Do not name a `model` to get a stronger one: `model` wins over `tier` and skips this table.
+  Name one only when the user asked for that model.
+- For agy, opencode and pi the tiers map to models in `~/.comos/config.toml` (`[tiers.<kind>]`).
+  `comos_spawn` answers with the `model` the worker runs: **read it**. If it is that kind's top
+  model (Opus, `gemini-4-neon-high`, an `-xhigh` or `-high` flagship) for work that is not
+  design or review, kill the worker and spawn it again with the right tier. If a tier has no
+  model for that kind, the spawn's answer says so: tell your user rather than run the CLI's own
+  default, which is often its most expensive model.
+- A deep spawn's answer carries a `note` on its cost. Treat it as a question: is this really a
+  design decision or a review?
 
 ## Supervise workers
 
 A worker is a persistent agent you drive across several tasks.
 
-1. `comos_spawn` with `kind` (and `tier`, `cwd`, `worktree`): returns its name, such as
-   `codex.myproject.w1`.
+1. `comos_spawn` with `kind`, `tier` (always; see Pick a tier) and `cwd`, `worktree`: returns
+   its name, such as `codex.myproject.w1`, and the `model` it runs. Check that model before you
+   dispatch to it.
 2. `comos_dispatch` with `worker` and `prompt`: returns a `task`.
 3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. The worker's
    mail arrives there as a `tell` when the task ends (first line `task <id> on <worker>: done`,
@@ -106,6 +122,20 @@ A worker is a persistent agent you drive across several tasks.
 **Hand over** an unfinished task with `comos_handover` (`task`, `to`): approve the old task's
 commit if asked. `comos_cancel` with `wrap_up` does the first half only and keeps the note as
 the task's `handoff`.
+
+**Keep context small; it is most of the cost.** Every turn re-reads the worker's whole context,
+so a small task given to a worker that did a big one costs more than the work. `comos_status`
+shows each worker's `context_tokens`; a dispatch past the warning size returns a `warning`.
+Dispatch with `fresh: true` to start the task in a new session in the same directory (a new
+worker takes over from the idle one; use the name the dispatch returns). Give each separate
+piece of work a fresh session rather than one worker for the whole evening.
+
+**Run tests and builds with `comos run -- <command>`** (in any agent's shell): it prints pass or
+fail, the failing lines and the last few, and keeps the whole output in a file. Reading a full
+test log into the context is the expensive way to learn one line failed.
+
+A task that stops on an API or network error is tried again on its own; one that hits the usage
+limit fails with when the limit resets, so dispatch it again after that.
 
 **A worker may delegate** parts of its task to sub workers it spawns with `comos_spawn` (same
 `cwd`, no `worktree`): tier fast (Haiku) for light work such as searching, reading logs or

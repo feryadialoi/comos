@@ -303,6 +303,11 @@ pub(crate) fn describe(kind: &str, data: &Value) -> (&'static str, Color, String
             };
             ("tool", Color::Plain, detail)
         }
+        // A worker's narration between its tool calls; `comos top` shows it whole.
+        "said" => {
+            let first = field("text").trim().lines().next().unwrap_or("");
+            ("said", Color::Plain, first.to_owned())
+        }
         "approval_needed" => ("ask", Color::Amber, call_text(data)),
         "approval_auto" => ("auto", Color::Green, call_text(data)),
         "approval_answered" => {

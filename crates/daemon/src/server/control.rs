@@ -44,6 +44,8 @@ pub(super) struct WorkerSlot {
     wrapping: Option<Uuid>,
     /// Set once it is to be stopped, which may be after the workers under it.
     stopping: bool,
+    /// Turns of the current task tried again after a transient failure.
+    retries: u32,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -223,6 +225,9 @@ pub(super) struct WorkerInfo {
     session: Option<String>,
     /// Summed over the turns of this worker; null until its CLI reports any.
     usage: Option<Usage>,
+    /// The tokens its last model call read: what each further turn pays to read again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_tokens: Option<u64>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
 }
@@ -312,6 +317,10 @@ pub(super) struct DispatchParams {
     allow_read: Vec<String>,
     #[serde(default, deserialize_with = "paths")]
     allow_write: Vec<String>,
+    /// Start the task in a new session: a new worker of the same kind and model in this
+    /// worker's directory takes over from it, which must be idle.
+    #[serde(default)]
+    fresh: bool,
 }
 
 /// A list of paths, or one string of them separated by commas.
@@ -506,11 +515,20 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
         format!("{before}{long}{after}")
     };
     Some(match kind {
-        "turn_ended" => fit(
-            format!("{subject}: {}\n", field("outcome")),
-            field("text"),
-            String::new(),
-        ),
+        "turn_ended" => {
+            let limit = match data["usage_limit"]["resets"].as_str() {
+                Some(at) => format!("\nusage limit: resets {at}; dispatch it again after that."),
+                None if data["usage_limit"].is_object() => {
+                    "\nusage limit: dispatch it again once it resets.".to_owned()
+                }
+                None => String::new(),
+            };
+            fit(
+                format!("{subject}: {}\n", field("outcome")),
+                field("text"),
+                limit,
+            )
+        }
         "approval_needed" => {
             let id = field("request_id");
             let sup = field("supervisor");
@@ -549,6 +567,49 @@ fn shorten_prompt(event: &mut comos_store::TaskEvent) {
         event.data["prompt_chars"] = json!(prompt.chars().count());
     }
 }
+
+/// Why a turn failed, as far as its text tells.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Failure {
+    /// The API or the network failed for a moment: the same turn is worth trying again.
+    Transient,
+    /// The account's usage limit; `resets` as the CLI words it (`11pm (Asia/Jakarta)`).
+    UsageLimit { resets: Option<String> },
+    /// The work itself failed.
+    Other,
+}
+
+/// What a failed turn's text says of its cause. Only the CLI's own error lines count: an
+/// `API Error:` with a network or server cause, or the usage limit notice, as real runs print
+/// them (`API Error: Can't reach the API server ... (ENOTFOUND)`, `You've hit your 5-hour
+/// limit · resets 11pm (Asia/Jakarta) · out of usage credits`).
+pub(super) fn classify_failure(text: &str) -> Failure {
+    let t = text.trim();
+    let lower = t.to_lowercase();
+    if lower.contains("hit your") && lower.contains("limit") || lower.contains("usage limit reached") {
+        let resets = t
+            .split_once("resets ")
+            .map(|(_, rest)| rest.split(" ·").next().unwrap_or(rest).trim().to_owned())
+            .filter(|r| !r.is_empty());
+        return Failure::UsageLimit { resets };
+    }
+    const PASSING: [&str; 14] = [
+        "enotfound", "econnreset", "econnrefused", "etimedout", "eai_again", "can't reach",
+        "connection error", "overloaded", "timed out", "internal server error", " 500", " 502",
+        " 503", " 529",
+    ];
+    if lower.starts_with("api error") && PASSING.iter().any(|p| lower.contains(p)) {
+        return Failure::Transient;
+    }
+    Failure::Other
+}
+
+/// Longest narration line kept in a `said` event, in characters.
+const SAID_MAX: usize = 2000;
+
+/// What a worker is told when its turn is tried again.
+const RETRY_PROMPT: &str = "Your last turn stopped on an API or network error. Carry on with \
+the task from where you were; do not repeat work that is already done.";
 
 fn outcome_state(o: Outcome) -> &'static str {
     match o {
@@ -1051,7 +1112,35 @@ impl Daemon {
         if let Some(base) = &base {
             prepare_base(&repo_root(&cwd)?, base)?;
         }
-        to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)
+        let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
+        // No model for this tier and kind: the CLI's own default runs, often its costliest.
+        let tier = serde_json::to_value(choice.tier.unwrap_or(self.cfg.defaults.tier))
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let unmapped = self.cfg.model_for(p.kind, &choice).model.is_none();
+        let kind = p.kind;
+        let mut out = to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)?;
+        // Said where the choice is made: the tier is most of a worker's cost.
+        let mut notes = Vec::new();
+        if unmapped {
+            notes.push(format!(
+                "tier {tier} has no model for {kind} in [tiers.{kind}] of config.toml, so it runs \
+                 {kind}'s own default model, which is often its most costly; tell your user"
+            ));
+        }
+        if deep {
+            notes.push(
+                "tier deep runs the most capable and most costly model (Opus for claude, about \
+                 5x standard per token). Keep it for open design decisions and reviews; spawn \
+                 implementation, tests and research on standard, and log reading on fast."
+                    .to_owned(),
+            );
+        }
+        if !notes.is_empty() {
+            out["note"] = json!(notes.join(" "));
+        }
+        Ok(out)
     }
 
     /// Start a new worker: name it, give it a worktree when asked, persist it, launch it.
@@ -1388,6 +1477,7 @@ impl Daemon {
             queued: 0,
             session: row.session.clone(),
             usage: None,
+            context_tokens: None,
             started_at: row.started_at,
         };
         let mut workers = self.workers();
@@ -1410,6 +1500,7 @@ impl Daemon {
                 choice,
                 wrapping: None,
                 stopping: false,
+                retries: 0,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -1479,6 +1570,15 @@ impl Daemon {
                     "tool",
                     json!({ "name": tool, "detail": detail }),
                 );
+            }
+            Event::Said { text } => {
+                let text: String = text.chars().take(SAID_MAX).collect();
+                self.event(current, name, "said", json!({ "text": text }));
+            }
+            Event::Context { tokens } => {
+                if let Some(w) = self.workers().get_mut(name) {
+                    w.info.context_tokens = Some(tokens);
+                }
             }
             Event::ApprovalNeeded {
                 request,
@@ -1616,6 +1716,15 @@ impl Daemon {
                     if let Err(e) = self.store().set_task_handoff(task, &text) {
                         eprintln!("comosd: could not store the handoff of {task}: {e}");
                     }
+                }
+                // A failure of the API or the network for a moment: the same session tries
+                // again after a pause, and the task stays its current one meanwhile.
+                if outcome == Outcome::Failed
+                    && !wrapped
+                    && classify_failure(&text) == Failure::Transient
+                    && self.retry_later(name, task, &text)
+                {
+                    return;
                 }
                 // A statement of its own, so the store is unlocked before the next step.
                 let row = self.store().task(task).ok().flatten();
@@ -1821,19 +1930,102 @@ impl Daemon {
                 w.info.state = "idle";
                 w.approvals.clear();
                 w.check = None;
+                w.retries = 0;
             }
             _ => return,
         }
         let _ = self
             .store()
             .set_task_state(task, state, Some(&text), OffsetDateTime::now_utc());
+        let mut data = json!({ "outcome": state, "text": text, "usage": usage });
+        // Out of usage: the supervisor dispatches it again once the limit resets.
+        if state == "failed"
+            && let Failure::UsageLimit { resets } = classify_failure(&text)
+        {
+            data["usage_limit"] = json!({ "resets": resets });
+        }
+        self.event(Some(task), name, "turn_ended", data);
+        self.start_next(name);
+    }
+
+    /// Replace an idle worker by a new one of the same kind and model, in its directory and
+    /// under its supervisor, so the next task starts a new session there. Returns the new
+    /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
+    fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
+        let (kind, cwd, choice, lineage) = {
+            let workers = self.workers();
+            let w = workers
+                .get(old)
+                .ok_or_else(|| RpcError::app("unknown_worker", format!("no worker {old}")))?;
+            Self::check_supervisor(w, caller)?;
+            if w.info.current_task.is_some() || !w.queue.is_empty() {
+                return Err(RpcError::app(
+                    "worker_busy",
+                    format!("{old} has a task: fresh needs an idle worker"),
+                ));
+            }
+            if workers.values().any(|o| o.info.supervisor == old && o.info.state != "exited") {
+                return Err(RpcError::app(
+                    "has_workers",
+                    format!("{old} supervises workers: fresh would stop them"),
+                ));
+            }
+            (w.info.kind, w.info.cwd.clone(), w.choice.clone(), w.lineage.clone())
+        };
+        let info = self.start_worker(kind, cwd, choice, Under::Lineage(lineage), false, None)?;
+        self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
+        self.kill_worker(KillParams {
+            caller: caller.to_owned(),
+            worker: old.to_owned(),
+        })?;
+        Ok(info.name)
+    }
+
+    /// Try the current task's failed turn again after a pause, if it has tries left. Says
+    /// whether it will; when not, the task fails as it would have.
+    fn retry_later(self: &Arc<Self>, name: &str, task: Uuid, error: &str) -> bool {
+        let attempt = {
+            let mut workers = self.workers();
+            let Some(w) = workers.get_mut(name) else {
+                return false;
+            };
+            let delays = &self.cfg.workers.retry_delays_s;
+            let tried = usize::try_from(w.retries).unwrap_or(usize::MAX);
+            if w.stopping || tried >= delays.len() {
+                return false;
+            }
+            w.retries += 1;
+            w.retries
+        };
+        let delays = &self.cfg.workers.retry_delays_s;
+        let delay = delays[usize::try_from(attempt - 1).unwrap_or(0)];
         self.event(
             Some(task),
             name,
-            "turn_ended",
-            json!({ "outcome": state, "text": text, "usage": usage }),
+            "retrying",
+            json!({ "attempt": attempt, "of": delays.len(), "in_s": delay, "error": error }),
         );
-        self.start_next(name);
+        let d = self.clone();
+        let worker = name.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            // Only if it is still this task's turn to take: not cancelled, handed over or
+            // stopped meanwhile.
+            let commands = {
+                let workers = d.workers();
+                match workers.get(&worker) {
+                    Some(w) if w.info.current_task == Some(task) && !w.stopping => {
+                        Some(w.commands.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(commands) = commands {
+                d.event(Some(task), &worker, "retried", json!({ "attempt": attempt }));
+                let _ = commands.send(Command::Prompt(RETRY_PROMPT.into()));
+            }
+        });
+        true
     }
 
     /// Start the next queued task if the worker is ready and idle.
@@ -1887,8 +2079,16 @@ impl Daemon {
         }
     }
 
-    pub(super) fn dispatch_task(self: &Arc<Self>, p: DispatchParams) -> RpcResult {
+    pub(super) fn dispatch_task(self: &Arc<Self>, mut p: DispatchParams) -> RpcResult {
         self.actor(&p.caller)?;
+        // A new session for this task: the context the worker carries is not read again.
+        let replaced = if p.fresh {
+            let old = p.worker.clone();
+            p.worker = self.fresh_successor(&p.caller, &old)?;
+            Some(old)
+        } else {
+            None
+        };
         let approvals = p.approvals.clone().unwrap_or_else(|| "supervisor".into());
         if !matches!(approvals.as_str(), "supervisor" | "human") {
             return Err(RpcError::invalid_params(
@@ -1954,7 +2154,22 @@ impl Daemon {
             }
         }
         self.start_next(&p.worker);
-        Ok(json!({ "task": task.id, "worker": p.worker }))
+        let mut out = json!({ "task": task.id, "worker": p.worker });
+        if let Some(old) = replaced {
+            out["replaced"] = json!(old);
+        }
+        // Every turn of the task pays to read the worker's context again.
+        let warn_at = self.cfg.workers.context_warn_tokens;
+        let carried = self.workers().get(&p.worker).and_then(|w| w.info.context_tokens);
+        if let Some(tokens) = carried.filter(|t| warn_at > 0 && *t > warn_at) {
+            out["warning"] = json!(format!(
+                "{} carries {}k tokens of context, read again by every turn; dispatch with \
+                 fresh: true to start a new session in its directory",
+                p.worker,
+                tokens / 1000
+            ));
+        }
+        Ok(out)
     }
 
     /// Store a new task of a worker under the root supervisor `root`.
@@ -2637,6 +2852,7 @@ mod tests {
                 queued: 1,
                 session: None,
                 usage: None,
+                context_tokens: None,
                 started_at: OffsetDateTime::now_utc(),
             },
             commands: mpsc::unbounded_channel().0,
@@ -2651,6 +2867,7 @@ mod tests {
             choice: ModelChoice::default(),
             wrapping: None,
             stopping: false,
+            retries: 0,
         }
     }
 
@@ -2709,6 +2926,37 @@ mod tests {
         };
         d.clone().on_worker_event("claude.p.w1", ended);
         (d, time)
+    }
+
+    #[test]
+    fn a_failed_turn_is_classed_by_the_cli_s_own_error_lines() {
+        use Failure::*;
+        for transient in [
+            "API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)",
+            "API Error: 529 {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}",
+            "API Error: Request timed out.",
+            "API Error: Connection error.",
+            "API Error: 500 Internal server error",
+        ] {
+            assert_eq!(classify_failure(transient), Transient, "{transient}");
+        }
+        assert_eq!(
+            classify_failure("You've hit your 5-hour limit · resets 11pm (Asia/Jakarta) · out of usage credits"),
+            UsageLimit { resets: Some("11pm (Asia/Jakarta)".into()) }
+        );
+        assert_eq!(
+            classify_failure("Claude AI usage limit reached"),
+            UsageLimit { resets: None }
+        );
+        // The work failing, or a worker's own words about errors, is no passing failure.
+        for other in [
+            "check failed: 1 test failed",
+            "The test timed out against the dev server.",
+            "API Error: 400 invalid_request_error: prompt is too long",
+            "",
+        ] {
+            assert_eq!(classify_failure(other), Other, "{other}");
+        }
     }
 
     #[test]

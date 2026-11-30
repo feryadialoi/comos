@@ -65,6 +65,9 @@ pub struct WorkerRow {
     pub state: String,
     pub current_task: Option<String>,
     pub usage: Option<Usage>,
+    /// The tokens its last model call read; a daemon older than the field sends none.
+    #[serde(default)]
+    pub context_tokens: Option<u64>,
     pub started_at: String,
 }
 
@@ -1719,6 +1722,7 @@ pub mod tests {
             state: "idle".into(),
             current_task: None,
             usage: None,
+            context_tokens: None,
             started_at: at(started),
         }
     }

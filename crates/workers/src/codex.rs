@@ -365,6 +365,9 @@ impl Protocol for Codex {
                 if str_at(&msg, "/params/item/type") == Some("agentMessage")
                     && let Some(t) = str_at(&msg, "/params/item/text")
                 {
+                    if !t.trim().is_empty() {
+                        out.event(Event::Said { text: t.trim().to_owned() });
+                    }
                     self.turn.text = t.to_owned();
                 }
             }
