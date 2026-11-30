@@ -40,6 +40,9 @@ fn decide_with_home(
     home: Option<&Path>,
 ) -> Decision {
     if is_file_call(tool, detail) {
+        if is_read(tool, detail) {
+            return decide_read(cwd, detail, home);
+        }
         return decide_edit(cwd, detail, home);
     }
     if is_shell_call(tool, detail) {
@@ -130,6 +133,29 @@ fn is_file_call(tool: &str, detail: &str) -> bool {
             && !detail_has(detail, COMMAND_KEYS))
 }
 
+/// Parts of a field name that mark a file call as one that changes the file: agy's `Content`,
+/// `Replacement` and `ReplacementChunks`, claude's `new_string`, `content` and `edits`, a patch.
+const EDIT_FIELD_PARTS: &[&str] = &[
+    "content", "replace", "edit", "patch", "diff", "new", "old", "text", "chunk", "source",
+    "insert", "delete", "write", "change", "grant",
+];
+
+/// Whether a file call only reads: it names a path and carries nothing to put in the file
+/// (agy reads with `{"Path": ..., "StartLine": 1, "EndLine": 400}`). A tool named as an edit, or
+/// a detail that is not a whole JSON object, is never a read.
+fn is_read(tool: &str, detail: &str) -> bool {
+    if is_edit_tool(tool) {
+        return false;
+    }
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(detail.trim()) else {
+        return false;
+    };
+    !fields.keys().any(|key| {
+        let key = key.to_lowercase();
+        EDIT_FIELD_PARTS.iter().any(|part| key.contains(part))
+    })
+}
+
 /// Meant for a call [`is_file_call`] has turned down.
 fn is_shell_call(tool: &str, detail: &str) -> bool {
     is_shell_tool(tool) || detail_has(detail, COMMAND_KEYS)
@@ -182,6 +208,24 @@ fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
         }
     }
     Decision::Allow("edit_in_cwd".into())
+}
+
+/// A read is allowed where a shell command may reach: the worker's directory, the read-only
+/// system paths and the temp directories. Elsewhere (`~/.ssh`) it is the supervisor's call.
+fn decide_read(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
+    let paths = extract_edit_paths(detail);
+    if paths.is_empty() {
+        return Decision::Ask("no path found in file read detail".into());
+    }
+    for raw in &paths {
+        if is_under_real_comos(raw, home) {
+            return Decision::Ask(format!("path targets ~/.comos: {raw}"));
+        }
+        if !is_allowed_system_path(raw, home) && !path_inside_cwd(cwd, raw, home) {
+            return Decision::Ask(format!("read outside cwd: {raw}"));
+        }
+    }
+    Decision::Allow("read".into())
 }
 
 fn decide_shell(cwd: &Path, detail: &str, hold: &[Regex], home: Option<&Path>) -> Decision {
@@ -819,6 +863,47 @@ mod tests {
 
         // Neither a command nor a path: still the supervisor's call.
         assert_ask(eval("Search the web", &json!({ "query": "x" }).to_string()));
+    }
+
+    /// agy's `File` tool reads with a line range and edits with `Replacement` or `Content`
+    /// (shapes from real runs; the read of /opt/homebrew was held on 2026-11-30).
+    #[test]
+    fn a_file_call_without_content_is_a_read() {
+        let read = |path: &str| {
+            let detail = json!({ "Path": path, "StartLine": 1, "EndLine": 400 }).to_string();
+            eval("File", &detail)
+        };
+        let rule = |d: Decision| match d {
+            Decision::Allow(rule) => rule,
+            Decision::Ask(why) => panic!("held: {why}"),
+        };
+        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/calc.py";
+        assert_eq!(rule(read("/opt/homebrew/lib/python3.13/site-packages/x/y.py")), "read");
+        assert_eq!(rule(read(inside)), "read");
+        assert_eq!(rule(read("/usr/include/stdio.h")), "read");
+        assert_eq!(rule(read("/tmp/notes.txt")), "read");
+        assert_eq!(rule(read("/Users/tester/.cargo/registry/src/x/lib.rs")), "read");
+        // Elsewhere a read is held, and so is the real ~/.comos.
+        assert_ask(read("/Users/tester/.ssh/id_rsa"));
+        assert_ask(read("~/.ssh/config"));
+        assert_ask(read("/etc/passwd"));
+        assert_ask(read("/Users/tester/Project/comos/src/lib.rs"));
+        assert_ask(read("/opt/homebrew/../../etc/passwd"));
+        assert_ask(read("/Users/tester/.comos/config.toml"));
+        // claude's Read asks the same way.
+        assert_allow(eval("Read", &json!({ "file_path": "/opt/homebrew/etc/x.conf" }).to_string()));
+        assert_ask(eval("Read", &json!({ "file_path": "/Users/tester/.zshrc" }).to_string()));
+
+        // With something to write it is an edit: allowed inside the directory only.
+        for field in ["Replacement", "Content", "ReplacementChunks", "new_string", "content"] {
+            let edit = |path: &str| eval("File", &json!({ "Path": path, field: "x" }).to_string());
+            assert_eq!(rule(edit(inside)), "edit_in_cwd", "{field}");
+            assert_ask(edit("/opt/homebrew/lib/x.py"));
+            assert_ask(edit("/tmp/notes.txt"));
+        }
+        // A tool named as an edit is one whatever it carries, and so is a detail cut short.
+        assert_ask(eval("Write", &json!({ "file_path": "/opt/homebrew/x" }).to_string()));
+        assert_ask(eval("File", r#"{"Path":"/opt/homebrew/x","Conte..."#));
     }
 
     #[test]

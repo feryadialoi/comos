@@ -687,4 +687,9 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   back to the `COMOS_WORKER` it inherits. When a worker's agent starts both servers, the second
   registers with `share` and gets the live endpoint instead of a new name; the endpoint stays
   live while the first is up, and the one left takes the name over with its next call.
-
+- **A read is a read.** The approval policy took every call that names a path for an edit, so
+  agy's `File` tool reading `/opt/homebrew/...` with `StartLine` and `EndLine` was held. A file
+  call whose fields carry nothing to put in the file (no content, replacement, edit or patch
+  field) is now a read, rule `read`: allowed inside the worker's directory, the read-only system
+  paths and the temp directories, and held elsewhere (`~/.ssh`, the real `~/.comos`). A tool
+  named as an edit, or a request that is not a whole JSON object, is never a read.
