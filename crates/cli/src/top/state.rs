@@ -161,6 +161,8 @@ pub struct History {
     open: HashSet<String>,
     /// When the current task started.
     pub task_started: Option<i64>,
+    /// When the current task's done check began.
+    check_started: Option<i64>,
     /// Tokens of the latest turns, oldest first.
     pub turns: VecDeque<u64>,
     /// The latest done check: its task, and its result once it has ended.
@@ -205,6 +207,7 @@ impl History {
             "started" => {
                 self.current = event.task.clone();
                 self.task_started = Some(at);
+                self.check_started = None;
                 self.open.clear();
                 self.enter(at, Phase::Busy);
             }
@@ -213,6 +216,7 @@ impl History {
             }
             "checking" => {
                 self.check = event.task.clone().map(|t| (t, None));
+                self.check_started = Some(at);
                 self.open.clear();
                 self.enter(at, Phase::Busy);
             }
@@ -774,6 +778,28 @@ impl App {
                 millis(&task.created_at)
             })?;
         Some((now - started).max(0))
+    }
+
+    /// How long the worker has been in the state it shows, in milliseconds: busy since its
+    /// turn began, checking since the check began, waiting since it began to wait. `None` in
+    /// any other state, and where the events do not say.
+    pub fn state_age(&self, w: &WorkerRow, now: i64) -> Option<i64> {
+        let current = w.current_task.as_ref()?;
+        let history = self.history.get(&w.name)?;
+        if history.current.as_ref() != Some(current) {
+            return None;
+        }
+        let since = match self.shown(w) {
+            Shown::Busy => history.task_started,
+            Shown::Checking => history.check_started,
+            Shown::Waiting => history
+                .segments
+                .last()
+                .filter(|(_, phase)| *phase == Phase::Waiting)
+                .map(|(at, _)| *at),
+            _ => None,
+        }?;
+        Some((now - since).max(0))
     }
 
     /// The worker whose task this worker's newest handed-over task came from.
@@ -1682,6 +1708,40 @@ pub mod tests {
         // The change in force when the window opens stays.
         h.prune(ms(65));
         assert_eq!(h.segments, [(ms(60), Phase::Gone), (ms(70), Phase::Idle)]);
+    }
+
+    #[test]
+    fn a_state_is_timed_from_when_the_worker_entered_it() {
+        let mut app = app(
+            vec![running(worker("w", "human", 0), "t1", "busy")],
+            vec![],
+        );
+        // Without the events nothing says when the state began.
+        assert_eq!(app.state_age(&app.workers[0], ms(100)), None);
+
+        let mut history = History::default();
+        let mut after = |app: &mut App, secs: i64, state: &str, kind: &str, data: Value| {
+            history.apply(&event(secs, secs, "w", "t1", kind, data));
+            app.history.insert("w".into(), std::mem::take(&mut history));
+            app.workers[0].state = state.into();
+            let age = app.state_age(&app.workers[0], ms(100));
+            history = app.history.remove("w").expect("history");
+            age.map(|ms| ms / 1000)
+        };
+        let ask = |id: &str| json!({ "request_id": id });
+        let waits = "awaiting_approval";
+        let mut at_step = |secs, state, kind, data| after(&mut app, secs, state, kind, data);
+        assert_eq!(at_step(10, "busy", "started", json!({})), Some(90));
+        assert_eq!(at_step(20, waits, "approval_needed", ask("r1")), Some(80));
+        // A second request does not start the wait again, nor does one of two answers.
+        assert_eq!(at_step(30, waits, "approval_needed", ask("r2")), Some(80));
+        assert_eq!(at_step(40, waits, "approval_answered", ask("r1")), Some(80));
+        // Busy counts from the start of the turn, not from the last answer.
+        assert_eq!(at_step(50, "busy", "approval_answered", ask("r2")), Some(90));
+        assert_eq!(at_step(60, waits, "approval_needed", ask("r3")), Some(40));
+        assert_eq!(at_step(70, "busy", "approval_answered", ask("r3")), Some(90));
+        assert_eq!(at_step(78, "checking", "checking", json!({})), Some(22));
+        assert_eq!(at_step(90, "idle", "turn_ended", json!({})), None);
     }
 
     #[test]

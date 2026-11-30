@@ -529,6 +529,14 @@ event travels over the mesh and that host runs its own `[notify]` command.
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
   `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
   cross the mesh.
+- The time beside a worker's state in `comos top` (fixed 2026-11-30) counts from when it entered
+  that state: busy since its turn began, an answered approval included; checking since the
+  check began; waiting since the first of the requests it has waited on without a break. Before,
+  every state showed the task's age, so a 78 s done check read as 56 min. The task's age follows
+  as `· task 56m`, dimmed, when it differs and there is room: in the tree if the state column
+  can grow without shrinking names or models, in a graph card within its widest size, in a focus
+  card if the task's id still shows after it. The times come from the events; where those do not
+  say when a state began, no time is shown for it.
 - `comos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
   supervisor's subtree, as a card per worker and an activity card in the `comos events` line
   format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,

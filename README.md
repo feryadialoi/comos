@@ -254,6 +254,11 @@ cut; `--json` carries it whole as `model`.
 `comos top` is the dashboard for supervising them: who supervises whom, what waits on you, and
 what the selected worker is doing, read from the daemon about once a second.
 
+The time beside a state is how long the worker has been in it: `busy` since its turn began,
+`checking` since the done check began, `waiting on you` (or another supervisor) since the
+request. Where the task has run for a different time, that follows, dimmed, if there is room:
+`◐ checking 1m18s · task 56m`.
+
 ```
 ╭─ ComOS ─ mac ────────────────────────────────────────────────────────────────────────────────────╮
 │                                                 3 workers live · 1 waiting on you · 45.0k tokens │
@@ -262,7 +267,7 @@ what the selected worker is doing, read from the daemon about once a second.
 │   ▾ • human                                    supervisor                                        │
 │ › └─ ▾ ✻ claude.comos.w1    claude-sonnet-5-5  ● busy 19m00s            40.0k                    │
 │      ├─   π pi.comos.w1     claude-haiku-5-5   ○ idle                    5.0k                    │
-│      └─   ◆ codex.comos.w1  default            ⏸ waiting on you 10m00s                           │
+│      └─   ◆ codex.comos.w1  default            ⏸ waiting on you 5m00s · task 10m                 │
 │             ⇠ handed over from pi.comos.w1                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ ⏸ ◆ codex.comos.w1 wants to run ──────────────────────────── held: matched hold rule: git push ─╮

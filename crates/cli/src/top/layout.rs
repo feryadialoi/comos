@@ -336,6 +336,14 @@ pub fn age(ms: i64) -> String {
     }
 }
 
+/// A duration to the minute, for one that is only background: `42s`, `56m`, `1h04m`.
+pub fn rough_age(ms: i64) -> String {
+    match ms.max(0) / 1000 {
+        s @ 60..3600 => format!("{}m", s / 60),
+        _ => age(ms),
+    }
+}
+
 /// Rows of a focused worker's card: four lines and the border.
 pub const FOCUS_CARD_HEIGHT: usize = 6;
 /// The narrowest a focused card gets before it takes a row of its own.
@@ -728,6 +736,10 @@ mod tests {
         assert_eq!(
             [42_000, 192_000, 3_840_000].map(age),
             ["42s", "3m12s", "1h04m"]
+        );
+        assert_eq!(
+            [42_000, 192_000, 3_381_000, 3_840_000].map(rough_age),
+            ["42s", "3m", "56m", "1h04m"]
         );
         assert_eq!(sparkline([0, 50, 100]), "▁▄█");
         assert_eq!(sparkline([0, 0]), "▁▁");

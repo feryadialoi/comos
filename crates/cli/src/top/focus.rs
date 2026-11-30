@@ -194,7 +194,17 @@ fn card_lines(app: &App, worker: &WorkerRow, width: usize, now: i64) -> [Pieces;
         }
         None => "  no task yet".to_owned(),
     };
-    let first = vec![state, (said, Style::new())];
+    // The total goes in only where the task's id still shows after it.
+    let taken = columns(&state.text) + "  task ".len() + SHORT_ID;
+    let total = state
+        .total
+        .filter(|t| taken + columns(t) <= width)
+        .unwrap_or_default();
+    let first = vec![
+        (state.text, state.style),
+        (total, dim()),
+        (said, Style::new()),
+    ];
     let [second, third] = match app.approvals.iter().find(|a| a.worker == worker.name) {
         // What it wants to do, and why that is yours to answer.
         Some(request) => {
@@ -308,7 +318,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::top::draw::tests::{has, now, render, scene};
+    use crate::top::draw::tests::{checking_scene, has, now, render, scene};
     use crate::top::draw::{self, text_of};
     use crate::top::state::tests::*;
     use crate::top::state::{Tree, Update};
@@ -379,6 +389,20 @@ mod tests {
     }
 
     #[test]
+    fn focus_cards_time_each_state_and_show_the_task_total_where_it_fits() {
+        let mut app = checking_scene();
+        app.focus = Some("human".into());
+        let wide = render(&app, 120, natural_height(&app, 120));
+        has(&wide, "◐ checking 1m18s · task 19m  task ead-0001 Prompt");
+        has(&wide, "⏸ waiting on you 5m00s · task 10m  task ext-0002");
+
+        // No room for the total beside the task's id, so the total is what goes.
+        let narrow = render(&app, 48, natural_height(&app, 48));
+        has(&narrow, "⏸ waiting on you 5m00s  task ext-000");
+        assert!(!narrow.contains("5m00s · task"), "{narrow}");
+    }
+
+    #[test]
     fn the_focused_frame_shows_one_subtree() {
         let app = two_supervisors();
         let frame = whole(&app, 100);
@@ -409,7 +433,7 @@ mod tests {
         let rows: Vec<&str> = frame.lines().collect();
         let waits = rows
             .iter()
-            .position(|l| l.contains("⏸ waiting on you 10m00s  task ext-0002"))
+            .position(|l| l.contains("⏸ waiting on you 5m00s · task 10m  task ext-0002"))
             .expect("codex's state");
         assert!(
             rows[waits + 1].contains("│ git push origin main "),
