@@ -34,6 +34,7 @@ pub struct Acp {
     resume: Option<String>,
     can_load: bool,
     mcp: Option<crate::Mcp>,
+    mcp_off: Vec<String>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
@@ -46,6 +47,8 @@ pub struct Acp {
     /// earlier turns already took.
     session_cost: Option<f64>,
     billed: f64,
+    /// Tool calls announced `pending`, whose input is not whole yet: (call id, name, input).
+    calls: Vec<(String, String, String)>,
 }
 
 impl Acp {
@@ -58,6 +61,7 @@ impl Acp {
             resume: spec.resume.clone(),
             can_load: false,
             mcp: spec.mcp.clone(),
+            mcp_off: spec.user_mcp.off.clone(),
             next_id: 0,
             pending: HashMap::new(),
             session: None,
@@ -67,6 +71,50 @@ impl Acp {
             perms: HashMap::new(),
             session_cost: None,
             billed: 0.0,
+            calls: Vec::new(),
+        }
+    }
+
+    /// A `tool_call`. opencode announces a call `pending` before its input is whole (a shell
+    /// call with only `{"cwd": ...}`) and sends the command in a later `tool_call_update`, so
+    /// such a call waits for that update.
+    fn tool_call(&mut self, u: &Value, out: &mut Out) {
+        let name = str_at(u, "/title")
+            .or_else(|| str_at(u, "/name"))
+            .unwrap_or("tool")
+            .to_owned();
+        let detail = tool_input(u).unwrap_or_default();
+        match str_at(u, "/toolCallId") {
+            Some(id) if str_at(u, "/status") == Some("pending") => {
+                self.calls.push((id.to_owned(), name, detail));
+            }
+            _ => out.event(Event::Tool { name, detail }),
+        }
+    }
+
+    /// A `tool_call_update`: the first one with an input, or the one that ends the call,
+    /// reports a call that waited.
+    fn tool_call_update(&mut self, u: &Value, out: &mut Out) {
+        let Some(at) = str_at(u, "/toolCallId")
+            .and_then(|id| self.calls.iter().position(|(call, ..)| call == id))
+        else {
+            return;
+        };
+        let input = tool_input(u);
+        let ended = matches!(str_at(u, "/status"), Some("completed" | "failed"));
+        if input.is_some() || ended {
+            let (_, name, announced) = self.calls.remove(at);
+            out.event(Event::Tool {
+                name,
+                detail: input.unwrap_or(announced),
+            });
+        }
+    }
+
+    /// Report the calls still waiting, as announced: their turn is over.
+    fn flush_calls(&mut self, out: &mut Out) {
+        for (_, name, detail) in self.calls.drain(..) {
+            out.event(Event::Tool { name, detail });
         }
     }
 
@@ -264,12 +312,18 @@ impl Acp {
                     _ => text,
                 };
                 let usage = self.turn_usage(msg);
+                self.flush_calls(out);
                 if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.prompt(next, out);
                 }
             }
         }
     }
+}
+
+/// The input of a tool call or of an update to one, shortened for display.
+fn tool_input(u: &Value) -> Option<String> {
+    u.get("rawInput").or_else(|| u.get("args")).map(compact)
 }
 
 /// The current model in a response that describes the session.
@@ -286,6 +340,22 @@ fn session_model(response: &Value) -> Option<String> {
 impl Protocol for Acp {
     fn args(&self) -> Vec<String> {
         vec!["acp".into()]
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        if self.mcp_off.is_empty() {
+            return Vec::new();
+        }
+        // opencode lays this over its configs. It takes only a whole entry, which replaces the
+        // real one, so a stand-in that is switched off: nothing of the real one is copied.
+        let off = json!({ "type": "local", "command": ["true"], "enabled": false });
+        let servers: serde_json::Map<String, Value> = self
+            .mcp_off
+            .iter()
+            .map(|name| (name.clone(), off.clone()))
+            .collect();
+        let config = json!({ "mcp": servers }).to_string();
+        vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config)]
     }
 
     fn is_busy(&self) -> bool {
@@ -362,17 +432,8 @@ impl Protocol for Acp {
                             self.session_cost = u.pointer("/cost/amount").and_then(Value::as_f64);
                         }
                     }
-                    Some("tool_call") => out.event(Event::Tool {
-                        name: str_at(&u, "/title")
-                            .or_else(|| str_at(&u, "/name"))
-                            .unwrap_or("tool")
-                            .to_owned(),
-                        detail: u
-                            .get("rawInput")
-                            .or_else(|| u.get("args"))
-                            .map(compact)
-                            .unwrap_or_default(),
-                    }),
+                    Some("tool_call") => self.tool_call(&u, out),
+                    Some("tool_call_update") => self.tool_call_update(&u, out),
                     _ => {}
                 }
             }
@@ -563,6 +624,67 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn tools(events: &[Event]) -> Vec<(&str, &str)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Tool { name, detail } => Some((name.as_str(), detail.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Lines of a real `opencode acp` shell call (2026-11-30): the `tool_call` has only the
+    /// cwd, two `tool_call_update`s carry the command, and one ends the call.
+    #[test]
+    fn an_opencode_shell_call_is_recorded_with_its_command() {
+        let mut p = Acp::new(&spec(AgentKind::Opencode));
+        let mut steps = handshake(AgentKind::Opencode);
+        steps.push(Step::Cmd(Command::Prompt("run it".into())));
+        let lines = captured(include_str!("../tests/fixtures/opencode-shell.jsonl"));
+        assert_eq!(lines.len(), 4);
+        steps.extend(lines.into_iter().map(Step::Line));
+        let (_, events) = run(&mut p, steps);
+        assert_eq!(
+            tools(&events),
+            [(
+                "shell",
+                r#"{"command":"echo hello-comos > out.txt","cwd":"/tmp/comos-w1/oc/ocproj"}"#
+            )]
+        );
+    }
+
+    #[test]
+    fn a_pending_call_that_never_gets_its_input_is_still_recorded() {
+        let update = |update: Value| {
+            Step::Line(json!({ "jsonrpc": "2.0", "method": "session/update",
+                "params": { "sessionId": "S1", "update": update } }))
+        };
+        let pending = |id: &str| {
+            update(json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "shell",
+                "status": "pending", "rawInput": { "cwd": "/w" } }))
+        };
+        let mut p = Acp::new(&spec(AgentKind::Opencode));
+        let mut steps = handshake(AgentKind::Opencode);
+        steps.extend([
+            Step::Cmd(Command::Prompt("run".into())),
+            // Ended without ever sending an input.
+            pending("c1"),
+            update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c1", "status": "failed" })),
+            // Still waiting when the turn ends.
+            pending("c2"),
+            // An update for a call that was never announced is nothing to record.
+            update(json!({ "sessionUpdate": "tool_call_update", "toolCallId": "c9",
+                "status": "in_progress", "rawInput": { "command": "ls" } })),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": "end_turn" } })),
+        ]);
+        let (_, events) = run(&mut p, steps);
+        let cwd = r#"{"cwd":"/w"}"#;
+        assert_eq!(tools(&events), [("shell", cwd), ("shell", cwd)]);
+        // The call is recorded before the turn's end.
+        assert!(matches!(events.last(), Some(Event::TurnEnded { .. })));
     }
 
     #[test]

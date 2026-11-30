@@ -106,25 +106,79 @@ One shape for every message, local or remote. Defined in `crates/proto`.
 
 ```json
 {
-  "v": 1,
   "id": "0193...",            // UUIDv7, also the dedupe key
   "thread": "0193...",        // first message's id
-  "reply_to": null,           // id this answers
+  "reply_to": null,           // id this answers (a follow-up ask: the reply it follows)
   "from": "claude.comos.1",
   "to": "codex@comos",
   "kind": "ask",              // tell | ask | reply | error
   "hops": 0,                  // +1 each time a woken agent sends on the same thread
   "ttl_s": 3600,
   "created_at": "2026-11-27T04:10:00Z",
-  "body": { "text": "Review crates/proto/src/lib.rs for serde mistakes", "attachments": [] }
+  "body": { "text": "Review the parser", "refs": [{ "path": "/repo/src/parse.rs", "lines": "10-80" }] },
+  // each optional and left out when unset:
+  "expects": "json", "shape": "{ok: bool, issues: [string]}",   // ask: answer with data
+  "deadline_s": 300,          // ask: fails with code timeout this long after created_at
+  "status": "declined",       // reply: declined | busy (absent: ok)
+  "data": { "ok": true },     // reply: a JSON value, for an ask that expects json
+  "note": "...",              // reply: what the daemon found wrong with it (no valid data)
+  "code": "wake_failed"       // error: stable reason
 }
 ```
 
 - `tell`: no reply expected.
 - `ask`: sender wants a `reply` on the same thread.
-- `error`: the daemon or adapter could not deliver or the woken turn failed.
-- Attachments are file paths plus sha256, never inline bytes. The envelope carries them, but no
-  tool sets them yet, and cross-host transfer of files is not built.
+- `reply`: the answer, with `status` ok (the default), `declined` or `busy`; the text says why.
+- `error`: the daemon could not deliver, or the woken turn failed. `code` is one of
+  `no_live_endpoint`, `unknown_endpoint`, `hop_limit`, `wake_limit`, `expired`, `wake_failed`,
+  `timeout`, or a refusal reason from a paired host.
+- A ref points at something instead of pasting it: `{path, lines?}` (a relative path is made
+  absolute against the sender's cwd), `{commit}` or `{task}`, at most 10. A file ref that came
+  from another host is marked `remote`: the receiver cannot open it. The receiver sees refs as a
+  short list under the text. Cross-host file transfer is not built.
+
+### 5.1 Ask state, progress, receipts
+
+Each ask has a delivery state, kept with the stored message and moving forward only:
+`queued` (stored, its target is being woken or it waits in the outbox for a host), `delivered`
+(in a live inbox, or accepted by the host), `read` (taken by the target, or its woken turn
+started), then `answered` (a reply came back) or `failed` (an error came back, or the deadline
+passed). While an ask is open, `comos_wait` on its thread answers `pending: true` with `state`
+and, if the answerer sent any, the latest `progress` line.
+
+`comos_progress` (the ask's `message_id`, default the ask you are answering; short text) sets
+that line. It is not mail: it is stored on the ask, wakes nobody and does not end a wait.
+
+Across the mesh, state and progress go back to the asking host as a receipt, a mesh request
+`{"op": "receipt", "id", "state"?, "progress"?}`: never stored as a message, sent only while
+connected, and applied only to an ask that host was sent.
+
+### 5.2 Follow-ups, fan-out, structured answers, deadlines
+
+- **Follow-up.** `comos_ask` with `thread` (and no `to`) sends the next ask on that thread to
+  the endpoint that answered there, with `reply_to` its last reply, so it is resumed (or still
+  warm) with its context. With several answerers on the thread, `to` picks one. Hop and wake
+  limits count per thread, as before.
+- **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `comos_wait`
+  there returns the replies so far and `waiting_on` (each open ask's target and state); `all:
+  true` returns only when every ask is answered or failed (or at the timeout). `comos_ask` with
+  `wait_s` and several targets waits for all.
+- **Structured answers.** An ask with `expects: "json"` (and an optional `shape` hint) tells the
+  receiver to answer with `comos_reply` `data`. A woken turn's final text is read as JSON, or its
+  last fenced `json` block. A reply with no valid data is still delivered, with `data: null` and
+  a `note`.
+- **Deadline.** `deadline_s` on an ask: when it passes with the ask open, the sender gets an
+  `error` with code `timeout`, a woken or warm turn answering it is cancelled, and the target's
+  unread copy is withdrawn (a late `comos_reply` is refused with `expired`). A warm turn is
+  cancelled and its process stays warm; a headless turn is killed. Between hosts each daemon
+  runs the timer: the sender's posts the error, the target's withdraws and cancels. Timers are
+  armed again for the open asks when a daemon starts.
+
+### 5.3 One protocol
+
+There is one envelope and one mesh protocol, with no version negotiation. Paired hosts must run
+the same build: both machines are updated together with `comos update`. A host on another
+build is not supported.
 
 ## 6. Delivery
 
@@ -181,16 +235,20 @@ Found by running the real CLIs, not from docs:
   enables it for one run. pi's default `codemode` exposure hides MCP tools behind a code tool
   that small models do not find; `"exposure": "direct"` lists them as normal tools.
 - A woken turn told to answer in its final message may still call `comos_reply` (Claude did once).
-  comosd refuses `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the sender
-  gets one reply, and the wake prompt no longer shows the message id.
+  comosd refuses a plain `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the
+  sender gets one reply. Only a `declined` or `busy` reply may come that way (the wake prompt
+  gives the message id for it); then the turn's final text is not sent as well.
 - MCP requires `structuredContent` to be an object. Claude and Codex accepted an array; opencode
-  rejected it. Lists are now wrapped as `{"items": [...]}`.
+  rejected it. Lists were wrapped as `{"items": [...]}` until section 16.8 dropped
+  `structuredContent`: a result is now compact JSON in the text content only.
 - A woken turn gets `COMOS_ENDPOINT` (it registers under the name comosd gave it, so it is the same
   endpoint) and `COMOS_HOPS` (every send it makes carries the hop count, so wake chains stay bounded).
 
-`comos_ask` returns at once with the thread id. `comos_wait` blocks up to its timeout and can
-be called again. This keeps every tool call under MCP client timeouts (Claude Code defaults to
-60 s per tool call unless `MCP_TOOL_TIMEOUT` is raised).
+`comos_ask` returns at once with the thread id, or with `wait_s` (up to 50) blocks for the reply
+and returns it in the same call (`pending: true` with the thread when it did not come in time).
+`comos_wait` blocks up to its timeout and can be called again. This keeps every tool call under
+MCP client timeouts (Claude Code defaults to 60 s per tool call unless `MCP_TOOL_TIMEOUT` is
+raised).
 
 ## 7. MCP tools exposed by `comos mcp`
 
@@ -200,11 +258,13 @@ Message plane (the control tools are in section 9.4):
 |---|---|---|
 | `comos_whoami` | | own endpoint name, kind and project |
 | `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
-| `comos_send` | `to`, `text`, `tier?`, `model?` | message id (`tell`) |
-| `comos_ask` | `to`, `text`, `tier?`, `model?` | thread id |
-| `comos_wait` | `thread?`, `timeout_s` (max 50) | unread messages (on that thread), or `pending` |
+| `comos_send` | `to`, `text`, `refs?` | message id (`tell`) |
+| `comos_ask` | `to` (one or up to 5), `text`, `thread?`, `refs?`, `expects?`, `shape?`, `deadline_s?`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` with `state` |
+| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?` | unread messages (on that thread), or `pending`; on an ask thread `state`, `progress`, `waiting_on` |
 | `comos_inbox` | | unread messages, marked read |
-| `comos_reply` | `message_id`, `text` | message id |
+| `comos_reply` | `message_id`, `text`, `status?`, `data?`, `refs?` | message id |
+| `comos_progress` | `message_id?`, `text` | nothing; the asker's `comos_wait` shows it |
+| `comos_stats` | `since?` (`1h`, `24h`, `7d`) | the `stats` report as compact JSON (section 16.4) |
 
 ## 8. Live nudges
 
@@ -287,6 +347,7 @@ Findings from the real runs:
   them with `--permission-prompt-tool stdio`.
 - agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
   worker has the comos tools without any user config. pi still needs `pi mcp add` (phase 2).
+  agy starts the `comos` server of its own config instead when it has one (section 16).
 - Workers are stored and resumed with their sessions after a daemon restart (section 9.6).
 
 Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
@@ -364,7 +425,7 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_approve` | `request_id`, `allow`, `note?` | ok |
 | `comos_cancel` | `task`, `wrap_up?` | ok |
 | `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
-| `comos_kill` | `worker` | ok |
+| `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
 
 On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
 `approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
@@ -443,7 +504,8 @@ after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAG
 supervisor, session, worktree). On start the daemon spawns each one again, resuming its session
 (claude `--resume`, codex `thread/resume`, ACP `session/load`, pi its session file), and the
 supervisor gets a `tell` that it came back. A task that was running is `failed` ("daemon
-restarted"); queued tasks run again. `comos_kill` removes the row.
+restarted"); queued tasks run again. `comos_kill` removes the row. A worker that cannot be
+started again takes the workers under it with it (section 10).
 
 **Human approvals reach the human.** `[notify] command = ["..."]` in `config.toml` runs on every
 event for a `human` approval or a human-supervised task, with the event as JSON on stdin (a
@@ -460,9 +522,19 @@ Without the flag the host is refused with `control_not_allowed`.
 
 The receiving daemon names the caller `<endpoint>@<from-host>`, taking the host from the
 certificate the connection proved, never from the params. So a remote supervisor controls only
-its own workers, and cannot answer `human` approvals. `status`, `tasks` and `watch` show a
-remote host only what its own callers supervise. A control call is not queued: if the host is
-not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
+its own workers and those under them (section 10), and cannot answer `human` approvals.
+`status`, `tasks` and `watch` show a remote host the subtrees of its own callers (since
+2026-11-30; before, `status` and `tasks` listed only what they supervised directly). `status`
+lists every worker with one of those callers anywhere above it, with its `depth` and
+`supervisor`; a supervisor that is a worker there is named `<worker>@<host>` too, so the entries
+form a tree. `tasks` and `watch` cover a task that one of those callers dispatched, or that went
+to a worker under one. That is judged from the root stored with the task, as a caller on another
+host is always a root: the task stays visible when its worker is gone, and a later worker of the
+same name does not reveal an earlier one's tasks. Each entry of a remote `tasks` also has the
+worker's `depth` and `worker_supervisor` (`supervisor` stays who dispatched the task), except
+once the daemon has forgotten the worker (its name reused, or ended before a restart). A control
+call is not queued: if the host is not connected it fails with `host_unreachable`, and a call
+whose answer was lost may have run.
 
 ### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
 
@@ -471,7 +543,8 @@ Found while supervising the phase 6 workers with ComOS itself.
 **Kill the whole tree, gracefully.** A worker runs in its own process group (`process_group(0)`),
 so a kill reaches what it started (test daemons, `cargo test`, their own workers), not only the
 CLI. `comos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
-the group, and SIGKILL after 5 s more.
+the group, and SIGKILL after 5 s more. The workers a worker spawned run in groups of their own,
+so the daemon stops them itself, before it (section 10).
 
 **A cancel the CLI ignores escalates.** If a cancelled turn has not ended 30 s after the
 interrupt, the task fails with "cancel not honored" and the worker is killed as above.
@@ -495,7 +568,11 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
 `rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
-(decided 2026-11-28): workers keep test homes and notes there. Each automatic answer is an
+(decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
+commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
+(`edit_in_temp`) when the path, normalized and with its links resolved, stays in one of them,
+never under `~/.comos`; a link that leads out, or to nothing, is held. `[policy] allow_tools = [...]`
+names tools allowed without asking, matched exactly (section 16). Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
 **A remote human gets notified.** When a worker's supervisor is `human@<host>`, the `[notify]`
@@ -508,16 +585,29 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `comos top [--once]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+- `comos top [--once] [--view tree|graph|timeline|stats]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
   `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
   for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
   `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
   cross the mesh.
+- The time beside a worker's state in `comos top` (fixed 2026-11-30) counts from when it entered
+  that state: busy since its turn began, an answered approval included; checking since the
+  check began; waiting since the first of the requests it has waited on without a break. Before,
+  every state showed the task's age, so a 78 s done check read as 56 min. The task's age follows
+  as `· task 56m`, dimmed, when it differs and there is room: in the tree if the state column
+  can grow without shrinking names or models, in a graph card within its widest size, in a focus
+  card if the task's id still shows after it. The times come from the events; where those do not
+  say when a state began, no time is shown for it.
 - `comos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
   supervisor's subtree, as a card per worker and an activity card in the `comos events` line
   format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,
-  from their latest 50 on.
+  from their latest 50 on. The cards are the subtree depth first (since 2026-11-30; a flat grid
+  made a chain of workers look like siblings): siblings in spawn order with exited ones last and
+  dimmed, each card three columns in per worker above it, with the tree view's branch lines. A
+  nested card, or one with workers under it, has its own row; other direct workers pair up where
+  there is room, and up and down move by these rows. Where the screen is too narrow for every
+  step (a card keeps 24 columns), the outermost are left out and the title says `under <name>`.
 - Each event stores the model its worker ran when it was recorded (`events.model`, empty for
   none), so a reused or killed name keeps its history; only rows from before the column take the
   current worker's model (added 2026-11-29).
@@ -536,6 +626,54 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
   `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
   `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
+- An exited worker's name is freed before its `exited` event is recorded (2026-11-30), so whoever
+  sees that event can spawn the name again. Before, the state showed `exited` while the name was
+  still held, and a spawn right after it could get the next name.
+- A paired host's `status` and `tasks` list its callers' whole subtrees, not only their direct
+  workers (added 2026-11-30, section 9.6). This also closes a hole in `watch`, which looked up
+  who was above the worker now holding the task's worker name, so a host whose worker reused a
+  name could watch an earlier worker's tasks.
+
+- A prompt sent to a claude worker is acted on (fixed 2026-11-30; a task once sat 27 minutes
+  after `started`). When a command left in the background ends, Claude Code starts a turn of its
+  own. A permission request in it reached the daemon with no task running and was only logged, so
+  the CLI waited for good and the next prompt queued behind it until a steer interrupted. Now a
+  request that comes with no task, or while the done check runs, is denied at once with a note
+  saying why, for every kind. The same turn's `result` could also end a task the CLI had not yet
+  read: the driver passes `--replay-user-messages`, and a `task-notification` result that comes
+  before the echo of what was sent does not end the task.
+
+### 9.9 The MCP servers a worker starts (2026-11-30)
+
+A worker starts comos and none of the servers in the user's own MCP config, besides those
+`[workers] mcp = ["memoryos"]` names (default none). Every server costs
+its processes in each worker, and its tools in each turn's context.
+
+| Kind | How | Limits |
+|---|---|---|
+| claude | `--strict-mcp-config`, with comos as `--mcp-config`. Kept servers are looked up in `.claude.json` (user scope, and the local scope of the cwd or the nearest directory above it) and written to `$COMOS_HOME/worker-mcp/<worker>.json` (0600, as they may hold tokens that must not show in `ps`), removed when the worker exits | Also leaves out plugin servers and claude.ai connectors, which cannot be named here; project `.mcp.json` servers cannot either |
+| codex | `-c mcp_servers.<name>.enabled=false` for each other server of `config.toml` | Servers that plugins or codex itself add are not in `config.toml` and stay |
+| opencode | `OPENCODE_CONFIG_CONTENT` replaces each other server of its configs with a switched-off stand-in (it takes only whole entries) | Only configs in `$XDG_CONFIG_HOME/opencode` and the cwd are read for names |
+| pi | `--exclude-tools 'mcp__<server>__*'` for each other server of `mcp.json` | The servers still start: pi can only leave all out (`--no-mcp`, which would take comos too) or hide tools |
+| agy | nothing | `agy acp` has no per-run switch; `agy mcp disable` would change the user's config |
+
+A name the kind's config does not have is skipped, with a `note` event on the worker. A kept
+server's tools ask for approval as the user's own permission settings say. Woken turns (section
+7) are not workers and are as before.
+
+Measured 2026-11-30 on the Mac, Claude Code 2.1.332 on the fast tier, three runs each:
+
+| | all servers | none but comos | and memoryos |
+|---|---|---|---|
+| MCP servers / tools / of them MCP | 30 / 256 / 222 | 1 / 47 / 16 | not counted |
+| child processes of the worker | 7 | 1 | 2 |
+| input tokens of a one-word first turn | 54,259 to 59,811 | 52,016 to 52,023 | 52,357 |
+| spawn to idle | 1.33 to 1.63 s | 1.27 to 2.63 s | 1.26 to 1.97 s |
+| dispatch to done, that turn | 2.6 to 3.2 s | 2.2 to 2.5 s | 1.8 to 2.0 s |
+
+Spawn to idle did not change: claude is ready before its servers are. The token count with all
+servers varies with how many had connected by the turn; it was 59,785 with 25 s to connect,
+against 51,990 for comos alone.
 
 ## 10. Loop and cost safety
 
@@ -551,14 +689,29 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | worker depth (`max_depth`) | 3 | spawn refused with `depth_limit`, naming the chain |
 | live workers per supervisor (`max_workers_per_supervisor`) | 6 | spawn refused with `supervisor_limit` |
 | live workers per machine (`max_workers`) | 10 | spawn refused with `machine_limit` |
-| tokens per root supervisor (`subtree_token_budget`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage and the budget |
+| tokens a day per root supervisor (`subtree_token_budget`, `budget_window`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage, the budget and when it resets |
 
 All are keys of `[limits]` in `config.toml`. The last four bound supervision, as a worker has its
 own `comos mcp` and can spawn workers that spawn workers:
 
 - A worker's depth is 1 when its supervisor is not a worker (an agent session or `human`), else
-  its supervisor's depth plus 1. The chain is stored with the worker at its spawn, so a worker
-  above it that exits or is killed makes it no shallower.
+  its supervisor's depth plus 1. The chain is stored with the worker at its spawn.
+- Every supervisor in that chain controls the worker (since 2026-11-30; before, only its own
+  did, so the supervisor of a killed worker could not stop what that one had spawned):
+  `dispatch`, `watch`, `steer`, `approve`, `cancel`, `handover` and `kill`, besides `human`.
+  A worker controls neither its siblings, nor itself, nor anything above it. Mail still goes to
+  whoever dispatched the task, else to the worker's own supervisor.
+- No worker outlives a supervisor that is a worker (since 2026-11-30). Killing a worker stops
+  its whole subtree, deepest first, each with the graceful stop of 9.7: a depth is gone before
+  the one above is told to stop. The same follows when a worker exits on its own, when it is
+  killed for ignoring a cancel, when `kill_old` ends it after a handover, and when it cannot be
+  restored after a daemon restart. `kill` answers at once with `stopped`, naming who is being
+  stopped. Each exit is reported to that worker's own supervisor as any exit is, and each worker
+  stopped this way gets a `kill_requested` event naming `under`, the worker it was stopped with;
+  its stored row is removed, so a restart brings none back. While the stop is under way, nothing
+  in the subtree can spawn (`supervisor_stopping`), and a spawn that was already under way is
+  stopped too. `kill` of a worker that has already exited stops whatever is still under it. A
+  supervisor that is no worker, such as an agent session, takes nothing with it when it ends.
 - A worker is live until it has exited. Depth and both counts are checked in the locked step that
   reserves the new worker's name, and a spawn under way counts, so of two spawns only one can
   have the last place. A refused spawn reserves nothing and makes no worktree or branch.
@@ -567,16 +720,19 @@ own `comos mcp` and can spawn workers that spawn workers:
 - A subtree's usage is every token (input, output and cached) of the tasks of all the workers
   under a supervisor, as stored with the tasks, so exited and killed workers still count. A spawn,
   a dispatch or a handover is refused once it is over the budget for the root of the chain; the
-  subtrees below are parts of that one. A running turn is not stopped. The usage never resets:
-  it adds up over every task the store holds for a root of that name, `human` included. Tasks
-  from before this limit are not counted.
+  subtrees below are parts of that one. A running turn is not stopped. The budget is per day
+  (`budget_window = "day"`, the default): only turns that ended since local midnight count, for
+  a root of that name, `human` included, and the refusal says when it resets. With
+  `budget_window = "total"` the usage never resets: it adds up over every task the store holds.
+  Section 16 has the details.
 - A remote spawn is checked on the machine that runs the worker, where the caller
   (`<endpoint>@<host>`) is a root.
 - The CLI in a worker's shell is the worker too. comosd starts each worker process with
   `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
-  same (and `COMOS_MANAGED`), as a check may run code the worker wrote. Where it is set
+  same (and `COMOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
+  of a worktree a worker's spawn makes (section 16). Where it is set
   `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
-  worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
+  worker, not as `human`: the same limits, only the workers under it, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
   without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
   unchanged. This stops a worker that loops or oversteps, not a hostile one: it can unset the
@@ -603,7 +759,7 @@ own `comos mcp` and can spawn workers that spawn workers:
 - `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket. Each call
   names its caller in `as`. Methods: `ping`, `register` (its connection stays open while the
   endpoint is live), `peers`, `send`, `reply`, `wait`, `inbox`, `log`, `nudge`, `hosts`, `pair`,
-  `unpair`, `approvals`, `events`, and the control methods `spawn`, `dispatch`, `status`, `tasks`,
+  `unpair`, `approvals`, `events`, `limits`, `stats` (section 16.4), and the control methods `spawn`, `dispatch`, `status`, `tasks`,
   `watch`, `steer`, `approve`, `cancel`, `handover`, `kill`.
 - `comosd` to `comosd`: the same envelopes, one QUIC stream per request, JSON response back.
   See 12.1.
@@ -615,14 +771,15 @@ own `comos mcp` and can spawn workers that spawn workers:
 |---|---|
 | Identity | `$COMOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `comos hosts` shows its fingerprint |
 | Pairing | `comos pair <label> <fingerprint> [--addr ip:port] [--control]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
-| Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
+| Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s; pairing again drops a dial or backoff under way, so a corrected address is tried at once, where an attempt at a dead port took a minute to give up, since 2026-11-30); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
 | Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `control {method, params}` -> `{ok, result}` (section 9.6); `ping` |
 | Routing | An address with a host goes to the outbox. The receiver sets `from` to its own label for the sender, drops the host from `to`, then routes it as a local send (live, else wake for an ask). Only direct peers; no relaying |
 | Delivery | At-least-once: an envelope leaves the `outbox` table only when the peer answered for it; a dropped connection keeps it for the next one. The receiver dedupes by id. A refusal (no live endpoint for a tell, hop limit, expired) comes back to the local sender as an `error` message on the thread |
 | Remote wake | A bare kind (`pi@@vps`) wakes in `[mesh] workdir` (default `$COMOS_HOME/work`); `kind@project@host` wakes in that project's known cwd on the host |
 | Shutdown | SIGTERM or Ctrl-C closes the mesh connections, so peers see the host go at once rather than at the idle timeout |
 
-Not built yet: relaying through a third host, aliases, file attachments across hosts.
+Not built yet: relaying through a third host, aliases, file transfer across hosts (a file ref
+from there is marked `remote`).
 
 ## 13. Crates
 
@@ -673,3 +830,283 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
 | 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |
+
+## 16. Hardening
+
+Fixes and additions after phase 6, each with what was wrong.
+
+### 16.1 Fixes found while running ComOS on itself (built 2026-11-30)
+
+- **One endpoint per worker.** A worker's `comos mcp` registers under the worker's name. The
+  drivers name it with `COMOS_ENDPOINT` (claude in `--mcp-config`, codex in `-c mcp_servers`,
+  ACP in the session's `mcpServers`). An agent may start the server of its own config instead:
+  a real agy worker runs only that one, which gets no `COMOS_ENDPOINT` and so showed up as a
+  second, session endpoint named after the folder (`agy.<folder>.1`). `comos mcp` now falls
+  back to the `COMOS_WORKER` it inherits. When a worker's agent starts both servers, the second
+  registers with `share` and gets the live endpoint instead of a new name; the endpoint stays
+  live while the first is up, and the one left takes the name over with its next call.
+- **A read is a read.** The approval policy took every call that names a path for an edit, so
+  agy's `File` tool reading `/opt/homebrew/...` with `StartLine` and `EndLine` was held. A file
+  call whose fields carry nothing to put in the file (no content, replacement, edit or patch
+  field) is now a read, rule `read`: allowed inside the worker's directory, the read-only system
+  paths and the temp directories, and held elsewhere (`~/.ssh`, the real `~/.comos`). A tool
+  named as an edit, or a request that is not a whole JSON object, is never a read.
+- **`[policy] allow_tools`.** Tool names the policy allows without asking, matched exactly (for
+  example `"mcp__memoryos__commit_facts"`), default none. The policy otherwise answers only file
+  and shell calls, so every memory or search tool of a worker went to its supervisor. An allowed
+  tool is an `approval_auto` event with the rule `allowed_tool`. The name is all that is
+  matched: listing a shell tool (`Bash`) would allow every command, hold rules included.
+- **OpenCode shell events carry the command.** opencode announces a tool call as a `tool_call`
+  with `status: "pending"` before its input is whole: a shell call has only `{"cwd": ...}`
+  there, and the command arrives in a later `tool_call_update` (`rawInput.command`, sent twice,
+  then one with `status: "completed"` and no input; captured from a real run). The ACP driver
+  holds a `pending` call and records its `tool` event from the first update that has an input,
+  or as announced when the call or the turn ends without one. So `comos watch`, `comos events`
+  and `comos top` show what ran. agy sends its input with the `tool_call` and is unchanged.
+- **A Codex file change approval names its files.** `item/fileChange/requestApproval` carries
+  only `itemId`, `reason` and `grantRoot`, the last two usually null (captured from a real run),
+  so the request showed nothing. The files are in the `item/started` notification of that item
+  (`changes: [{path, kind: {type, move_path}, diff}]`). The driver keeps them per item and
+  passes `{"changes": [{"path", "kind"}], "reason"?, "grantRoot"?}` as the detail, with the
+  diffs in the whole request; a move's destination is a path of its own. The policy applies its
+  edit rule to every path: a change inside the worker's directory is `edit_in_cwd`, one outside
+  is held with the path named.
+- **A worktree hook is the worker that asked.** `git worktree add` runs the repository's
+  `post-checkout` hook in the new worktree. comosd ran it with its own environment, so the
+  `comos` CLI in a hook acted as `human` even when a worker asked for the spawn. That git
+  command now gets `COMOS_WORKER=<the spawning worker>` and `COMOS_MANAGED=1` when the caller
+  is a worker, like a worker's shell and its done check (section 10). A spawn by a session or
+  the human runs the hook as before.
+- **Code in a heredoc body is not a list of paths.** The policy scans a heredoc body for paths
+  a script could open, and took a lone `/` (a division, `'/'`) and comment markers (`//!`,
+  `///`, `/*`) for paths outside the worktree, holding harmless edits. In a body a token is now
+  a path only when it looks like one: `/`, `~/` or `$HOME/` followed by a segment that starts
+  with a name character (`/etc/hosts`, `~/.ssh/id_rsa`), which is still held. Two or more
+  slashes before a name are a path as well when the first segment is a top-level directory of
+  this machine (one metadata call on `/<segment>`): `//etc/hosts` is held as `/etc/hosts`,
+  while `//TODO` is a comment. On a shell line a lone `/` stays a path, so `cd / && rm -rf *`
+  is held.
+
+### 16.2 The token budget is per day (2026-11-30)
+
+`subtree_token_budget` summed all the usage ever stored under a root supervisor's name, so a
+name that lives long (`human`, or a session that keeps its name) was refused for good once it
+passed the budget.
+
+- `[limits] budget_window = "day" | "total"`, default `day`. `subtree_token_budget` is then
+  tokens per day: only the usage of turns that ended since local midnight counts. `total` is the
+  old meaning.
+- The end time of a turn is stored with its usage (`tasks.usage_at`, Unix milliseconds). Usage
+  stored before the column has no time: it counts under `total` and never under `day`.
+- Local midnight is that of the zone the daemon read when it started (`comos daemon` reads the
+  local offset before it starts threads, as it cannot be read safely after). A change of the
+  offset while the daemon runs, such as daylight saving time, moves the reset by that much
+  until the daemon restarts.
+- The refusal says when the budget resets: `budget_exceeded: the workers under <root> have
+  used <n> tokens today, over the subtree_token_budget of <budget> a day; it resets at local
+  midnight, in 2 h 30 min`. Under `total` it says that it does not reset.
+- `limits` answers `budget_window` and `budget_resets_at` too, and `subtree_tokens` is the usage
+  of the window. The `comos top` focus header shows `subtree budget 1.2k of 5.0k today`.
+- The daemon's clock is a field of its own, so the tests set the time and the zone and need no
+  sleep.
+
+### 16.3 Token totals survive a daemon restart (2026-11-30)
+
+`comos top` and `comos status` showed no tokens for a worker resumed after a daemon restart: the
+sum per worker lived only in the daemon's memory. On restart the daemon now sums the stored usage
+of the worker's tasks again (`tasks.usage`). Only the tasks created since the worker started
+count, so an earlier, killed worker of the same name adds nothing. The restored total is that of
+the tasks: a turn outside any task, which the live sum included, is not stored and is not in it.
+
+### 16.4 Telemetry (2026-11-30)
+
+Goal: answer "how fast and how costly is my mesh" from stored data, with no log reading.
+
+**What is measured.** One table, `metrics`, made by the same schema and migration as the others:
+`kind` (`message`, `wake`, `task`, `approval`, `refusal`), `id` (the message, ask, task or
+request it is of), `at` (when it began, Unix milliseconds, indexed) and `data` (JSON: what it
+was and its later times in Unix milliseconds). A time that has not come is absent, and the first
+value of a field stays, so a second read or reply changes nothing.
+
+| Kind | `at` | `data` |
+|---|---|---|
+| `message` | created (`created_at` of the envelope) | `kind` (ask, tell, reply, error), `delivered` (stored in the inbox), `read`, and for an ask `replied` and `error` (whether the answer was an error), `woken` when it woke an agent, `remote` when the inbox is on a paired host |
+| `wake` | queued (waiting for a wake slot) | `agent`, `started`, `ended`, `outcome` (ok, error, timeout), `first_output_ms`, `model` and `usage` (section 16.5) |
+| `task` | queued (dispatched) | `worker`, `agent`, `root`, `model`, `started`, `ended`, `outcome`, `check_started`, `check_ended`, `check_passed`, `usage` |
+| `approval` | asked | `task`, `worker`, `by` (policy, supervisor, human), `rule` of the policy, `allow`, `answered` |
+| `refusal` | refused | `limit` (hop_limit, depth_limit, supervisor_limit, machine_limit, budget_exceeded) |
+
+Where it is written:
+
+- Messages in the store itself: `insert` measures the message and, for a reply or an error,
+  the ask it answers; `take_unread` and `mark_read` set `read`.
+- Tasks and approvals from the worker events, in the one place every event is recorded
+  (`Daemon::event_of` calls `measure_event`): `dispatched`, `started`, `checking`, `check`,
+  `turn_ended`, `approval_auto`, `approval_needed`, `approval_answered`. Tasks that a daemon
+  restart fails have no event, so `fail_unfinished_tasks` ends their measures.
+- Wakes where a wake is planned, gets its slot and ends. The cold start is the time from the
+  start of the process to its first output, kept only for the kinds whose headless CLI prints
+  as it works (codex, opencode, pi); claude and agy print one document at the end of the turn,
+  where that time would be the whole turn.
+- Refusals where a call answers: the socket's dispatch and the mesh's control and deliver
+  requests.
+
+**The report.** The daemon method `stats { since? }` (default `24h`; a number and `s`, `m`, `h`
+or `d`) reads the rows in the window and counts them in Rust. Percentiles are by nearest rank
+over the window. A row belongs to the window it ended in, or while it has not ended to the one
+it began in (section 16.7). A row without the later time, as one still under way, is counted
+and is in no percentile.
+
+- `asks`: `count`, `answered`, `errors`, `p50_ms` and `p95_ms` from ask to reply, and the same
+  for `live` (a live session got it), `woken` and `remote`.
+- `wakes`: `count`, `failures`, `p50_ms` and `p95_ms` of the turn, `cold_start_p50_ms`, and
+  `by_kind`.
+- `tasks`: `count`, `by_outcome` (done, failed, cancelled, open), `p50_ms` and `p95_ms` from
+  start to end, `queue_p50_ms`, `checks`, `checks_passed`, `check_pass_rate`, `check_p50_ms`. A
+  cancelled check counts as neither.
+- `approvals`: `automatic` (the policy), `asked`, `allowed`, `denied`, `open`, `by_supervisor`,
+  `by_human`, `p50_ms` to the answer.
+- `tokens`: `input`, `output`, `cached`, `cost_usd`, `tasks` and `wakes`, in all, `by_model`
+  (agent kind and model), `by_supervisor` (the root supervisor) and `woken`. These are the
+  worker tasks' usage and, since section 16.5, the woken turns'; a woken turn is under no
+  supervisor, so it is in `woken` and not in `by_supervisor`.
+- `refusals`: a count per limit.
+
+Three readers use the one method: `comos stats [--since] [--json]` prints it to read or as JSON,
+`comos top` has a fourth view on `s` (also `--view stats`, for `--once` too) with a card for each
+part for the last hour, read only while that view shows, and the MCP tool `comos_stats` gives an
+agent the compact JSON, so a supervisor can check its own cost under `tokens.by_supervisor`.
+
+**Old databases** migrate in place: the table and its indexes are created on open and nothing
+else changes. What was stored before has no measures and is not in the report; reading or
+answering it later measures nothing. The report covers this machine's daemon only; it does not
+cross the mesh. Rows older than `[metrics] keep_days` are pruned (section 16.6).
+
+### 16.5 Woken turns report their tokens (2026-11-30)
+
+The wake adapters read only the final text and the session id, so `stats` covered worker tasks
+only. `comos_adapters::usage(kind, stdout)` now reads the usage each headless CLI prints, a
+failed run's too, counted as the workers count a task's (input without the cached tokens,
+output with reasoning, cached as cache reads plus writes). The shapes were read from a real
+fast tier run of each CLI on 2026-11-30 (claude 2.1.332, codex-cli 0.172.0, opencode 2.2.5,
+pi 1.4.0, agy 1.5.20); the fixtures keep only the fields read.
+
+| Kind | Where | Cost | Model |
+|---|---|---|---|
+| claude | `usage` of the result: `input_tokens`, `output_tokens`, cache read plus creation | `total_cost_usd` | the one key of `modelUsage` |
+| codex | each `turn.completed` `usage`; `cached_input_tokens` is inside `input_tokens` | none | none |
+| agy | `usage`: `input_tokens`, `output_tokens` (thinking inside), `cache_read_tokens` taken as inside input | none | none |
+| opencode | each `step_finish` `part.tokens`: output plus reasoning, cache read plus write | `part.cost` | none |
+| pi | each assistant `message_end` `usage`: input, output, `cacheRead` plus `cacheWrite` | `cost.total` | `provider/model` |
+
+comosd adds `usage` and `model` (the one it asked for, else the one the output names) to the
+wake's measure when the process has ended, before parsing its text. A wake that timed out was
+killed and printed no usage, so it adds none. The report counts them in `tokens` as described
+in section 16.4; `comos stats` prints a `woken turns` row when there are any.
+
+Not verified: whether agy's `input_tokens` includes its `cache_read_tokens`; both runs read no
+cache.
+
+### 16.6 Metrics retention (2026-11-30)
+
+`metrics` grew without end. `[metrics] keep_days` (default 30; 0 keeps every row) now bounds
+it: the daemon deletes the rows whose `at` (when the measure began) is more than that many days
+before its clock, when it starts and then once a day. It looks at its clock every hour and
+prunes when a day has passed since it last did, so a clock that jumps (a laptop that slept)
+prunes at the next look. Each `DELETE` takes at most 500 rows, oldest first, and lets go of the
+store lock before the next one, so a large first prune never holds up a call for long. Task
+events (`events`) are not touched, nor anything else; `comos stats` windows longer than
+`keep_days` report only what is kept.
+
+### 16.7 Window rule: finished by the end, unfinished by the start (2026-11-30)
+
+A report counted a row in the window it began in, so a task queued yesterday and done today
+was in no report of today, and its run time was missing from the percentiles of the window it
+finished in. Now `metrics_since(from)` returns what ended at `from` or later, and what has not
+ended and began at `from` or later. The end of a row is `replied` for a message (an ask's
+answer, an error too), `answered` for an approval, and `ended` for a wake or a task; tells,
+replies and refusals never end and count by their start. That end is one SQL expression
+(`METRIC_END` in the store), and an expression index `metrics_end` over it, created on open
+like the other indexes, serves the ended half of the query as `metrics_at` serves the other.
+
+Tests changed with the rule: the store test that read measures "from a time on" by their start
+now only checks that a measure begins once and takes what is added; a new store test covers
+the rule for each kind, the boundary and the index.
+
+### 16.8 Speed and token cost of an exchange (built 2026-11-30)
+
+`comos bench` measures it on a temp home with two real `comos mcp` processes: the ask to reply
+round trip (p50, p95 over 200 round trips), the bytes of each tool result and of `tools/list`.
+The byte counts are also checked by `crates/cli/tests/bench.rs`.
+
+- **One call instead of two.** `comos_ask` takes `wait_s` (0 to 50, default 0). The daemon's
+  `send` then waits on the new thread exactly as `wait` does (woken by the reply, no polling) and
+  returns the reply, or `pending: true` with the thread. A simple ask is one tool call.
+- **Lean tool results.** A result was pretty-printed JSON, sent twice (text content and
+  `structuredContent`). It is now sent once, as compact JSON in the text content, which is the
+  form every client reads: checked with this build on claude, codex and opencode (each read
+  `comos_whoami` and `comos_peers` back correctly); agy and pi load `comos mcp` from their user
+  config, so there the installed build was observed instead, and both hand the model the text
+  block. `comos mcp` also cuts each answer to what a model needs to act: null fields go; a
+  message keeps `id`, `thread`, `from`, `kind`, `text`, `created_at` to the second, and
+  `reply_to` only when set; `comos_wait` and `comos_inbox` answer `{"pending":true}` or the
+  messages; an ask answers `thread` and `to`, a tell `id` and `to`; peers lose their
+  timestamps; a worker loses `started_at`, `session`, `depth`, `root`, `project`, `kind` and
+  `effort`; `comos_watch` events lose `seq`, `task`, `worker` and `model`, and the task loses
+  its ids, timestamps and the final text when a `turn_ended` event in the same answer carries
+  it. The daemon's own answers are unchanged, so the CLI, `comos top` and paired hosts see
+  everything.
+- **Lean tool list.** `tools/list` is in every session's context. Its descriptions (tools and
+  parameters) went from 5073 to under 2600 characters and the answer from 8819 to about 6100
+  bytes: each description says what is needed to choose and call the tool, once; `host` is
+  explained once in the server instructions instead of in seven schemas; `comos_send` lost
+  `tier` and `model`, which a tell never used (it wakes nobody). The skill
+  (`integrations/skill/comos/SKILL.md`) says the rest and no longer repeats the schemas.
+- **Lean mail and nudges.** A supervisor mail carried a worker's whole final text and a nudge
+  each message whole. Both bodies are now at most 2000 characters. In a mail only the long part
+  is cut (the final text, a request's detail, an exit's stderr), and it ends with
+  `(cut, N more characters: comos_watch <task>)`; the state line, the `request_id`, the line
+  saying why the policy held a request and the line saying how to answer are never cut. The
+  whole text stays in the task (`comos_watch`, `comos tasks`). A nudge cuts a long message with
+  `(cut, N more characters: comos_inbox)` and the daemon keeps that message for the endpoint, so
+  its next `comos_inbox` or `comos_wait` returns it whole, once; a later nudge does not repeat
+  it. The kept list is in memory: after a daemon restart the text is still in the message store
+  (`comos log --thread`).
+
+### 16.9 Warm answerers (built 2026-11-30)
+
+An ask to a kind with no live session started a headless CLI per ask, and a second ask a few
+seconds later paid that cold start again. Now a woken claude runs in the claude worker driver
+(stream-json, one `Command` in, `Event` out) and is kept for `[wake] warm_s` seconds (default
+300, `0` turns it off) after its last turn. The next ask to that endpoint, by name or by the
+bare kind (its comos server holds the endpoint live), is one more prompt to that process.
+
+- One actor task per endpoint owns the process and takes its asks from a queue: one at a time,
+  in the order they were sent.
+- Permissions are those of the headless turn: the same flags (`--allowedTools mcp__comos`, the
+  comos server in `--mcp-config`), and every approval request, which `-p` would deny, is
+  answered `deny`, except for the comos tools.
+- It holds a `max_concurrent_wakes` slot only while it runs a turn. When more warm processes
+  are up than that limit, the one that just answered stops.
+- `answered_by_wake` holds as before (the ask is in `waking` for its turn). Its comos server
+  outlives one ask, so the daemon gives each send it makes during a turn that ask's hops plus
+  one, never fewer than the server's own floor of 1.
+- A tell to a warm endpoint finds nobody, as it would without the warm process: the endpoint
+  is live only as an answerer.
+- It runs in its own process group with no `COMOS_WORKER`. After `warm_s` idle seconds it is
+  stopped and its endpoint marked idle at once (so no send lands in a dying inbox); the next
+  ask wakes it again on its session. When the daemon stops, every warm process group is
+  ended (TERM, then KILL after 2 s).
+- A failure of the warm process (it cannot start, exits, or ends a turn without text) answers
+  that ask with the one-shot headless turn. A turn past `wake_wall_s` fails as before.
+- Only claude is kept warm. codex: its app-server driver runs `workspace-write` with approval
+  policy `untrusted`, where the headless turn is `-s read-only`; denying approvals does not make
+  a read-only sandbox. opencode runs tools by its own permission config without asking a host,
+  which is not shown to equal `opencode run`. agy takes the comos server from the user's config
+  and `agy acp` does not take the per-run `--settings` allow rule. pi in rpc mode passes no
+  endpoint name or hops to its comos server, so `answered_by_wake` and the hop limit would not
+  hold. These stay one-shot.
+
+`comos bench --wake claude` times three asks in a row that wake the real CLI (fast tier), with
+`warm_s = 0` and with the default. One run on 2026-11-30: one-shot 6654, 5949 and 8642 ms;
+warm 4808 ms for the first ask, then 2198 and 1866 ms.

@@ -7,13 +7,17 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
-use comos_proto::Limits;
+use comos_proto::{BudgetWindow, Limits};
 use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 
 use super::*;
+
+/// What a worker is told when it asks for approval and no turn of a task is running.
+const NO_TASK_TO_ASK_FOR: &str = "No task is running, so nobody can approve this. End your \
+    turn now; do it in your next task if that one still needs it.";
 
 /// The time limit of a done check on a task without `wall_s`.
 const CHECK_TIMEOUT_S: u64 = 600;
@@ -38,6 +42,8 @@ pub(super) struct WorkerSlot {
     choice: ModelChoice,
     /// The running task being cancelled with wrap-up.
     wrapping: Option<Uuid>,
+    /// Set once it is to be stopped, which may be after the workers under it.
+    stopping: bool,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -62,6 +68,13 @@ impl Workers {
         lineage: &[String],
         limits: &Limits,
     ) -> Result<bool, RpcError> {
+        if self.orphaned(lineage) {
+            let supervisor = lineage.last().map_or("", String::as_str);
+            return Err(refused(
+                "supervisor_stopping",
+                format!("{supervisor} or a worker above it is stopping or has exited"),
+            ));
+        }
         self.check_limits(lineage, limits)?;
         let held = self
             .slots
@@ -72,6 +85,15 @@ impl Workers {
         }
         self.reserved.insert(name.to_owned(), Some(lineage.to_vec()));
         Ok(true)
+    }
+
+    /// Whether a worker of `lineage` would be below one that is stopping or has exited.
+    fn orphaned(&self, lineage: &[String]) -> bool {
+        lineage.iter().any(|above| {
+            self.slots
+                .get(above)
+                .is_some_and(|w| w.stopping || w.info.state == "exited")
+        })
     }
 
     /// The lineage of a worker `supervisor` spawns. A supervisor that is no worker, as any on a
@@ -147,6 +169,16 @@ impl DerefMut for Workers {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.slots
     }
+}
+
+/// One worker of a subtree being stopped.
+struct Target {
+    depth: usize,
+    name: String,
+    /// Tells this process from a later one of its name.
+    commands: mpsc::UnboundedSender<Command>,
+    /// `None` when something else is stopping it already.
+    kill: Option<oneshot::Sender<()>>,
 }
 
 /// What an exiting worker leaves to record, read as it was marked exited.
@@ -393,14 +425,34 @@ pub(super) struct KillParams {
 
 /// The body of the supervisor mail for a worker event (DESIGN.md section 9.6): one line of
 /// state, then the detail. `None` for an event the supervisor is not mailed about.
+///
+/// The body stays within [`nudge::BODY_MAX`] characters (DESIGN.md 16.8): a long final text,
+/// request detail or stderr is cut, with a note saying where the whole of it is. Only that part
+/// is cut, never the lines around it: the state, the `request_id`, why the policy held the
+/// request and how to answer.
 fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Option<String> {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     let subject = match task {
         Some(id) => format!("task {id} on {worker}"),
         None => format!("worker {worker}"),
     };
-    let (state, detail) = match kind {
-        "turn_ended" => (field("outcome"), field("text").to_owned()),
+    // Where the whole text is: the task's events and result, or the worker's events.
+    let whole = match task {
+        Some(id) => format!("comos_watch {id}"),
+        None => format!("comos events --worker {worker}"),
+    };
+    // `long` between `before` and `after`, cut to what the other two leave of the cap.
+    let fit = |before: String, long: &str, after: String| {
+        let fixed = before.chars().count() + after.chars().count();
+        let long = nudge::capped(long, nudge::BODY_MAX.saturating_sub(fixed), &whole);
+        format!("{before}{long}{after}")
+    };
+    Some(match kind {
+        "turn_ended" => fit(
+            format!("{subject}: {}\n", field("outcome")),
+            field("text"),
+            String::new(),
+        ),
         "approval_needed" => {
             let id = field("request_id");
             let sup = field("supervisor");
@@ -410,26 +462,23 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
             } else {
                 format!("Answer with comos_approve: request_id {id}, allow true or false.")
             };
-            (
-                "needs approval",
-                format!(
-                    "tool: {}\ndetail: {}\nrequest_id: {id}\n{held}{answer}",
-                    field("tool"),
-                    field("detail"),
-                    held = match data["held_by_policy"].as_str() {
-                        Some(why) => format!("held by the worktree policy: {why}\n"),
-                        None => String::new(),
-                    },
-                ),
+            let held = match data["held_by_policy"].as_str() {
+                Some(why) => format!("held by the worktree policy: {why}\n"),
+                None => String::new(),
+            };
+            fit(
+                format!("{subject}: needs approval\ntool: {}\ndetail: ", field("tool")),
+                field("detail"),
+                format!("\nrequest_id: {id}\n{held}{answer}"),
             )
         }
-        "exited" => (
-            "exited",
-            format!("exit code {}: {}", data["code"], field("stderr")),
+        "exited" => fit(
+            format!("{subject}: exited\nexit code {}: ", data["code"]),
+            field("stderr"),
+            String::new(),
         ),
         _ => return None,
-    };
-    Some(format!("{subject}: {state}\n{detail}"))
+    })
 }
 
 /// Replace the prompt in a `dispatched` event's data with its length, `prompt_chars`.
@@ -544,7 +593,14 @@ fn worktree_free(root: &str, worker: &str) -> bool {
     !path.exists() && !branch_exists
 }
 
-fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcError> {
+/// Make the worktree and branch of `worker`. git runs the repository's `post-checkout` hook
+/// there, so when a worker asked for the spawn (`spawner`) the hook runs as that worker, like
+/// its shell and its done check (DESIGN.md section 10), and not as the human.
+fn create_worktree(
+    root: &str,
+    worker: &str,
+    spawner: Option<&str>,
+) -> Result<(String, String), RpcError> {
     let (path, branch) = worktree_place(root, worker);
     let parent = path.parent().ok_or_else(|| {
         RpcError::app("worktree_failed", "worktree path has no parent directory")
@@ -555,13 +611,17 @@ fn create_worktree(root: &str, worker: &str) -> Result<(String, String), RpcErro
             format!("cannot create worktree parent: {e}"),
         )
     })?;
-    let output = std::process::Command::new("git")
-        .args(["-C", root, "worktree", "add"])
+    let mut git = std::process::Command::new("git");
+    git.args(["-C", root, "worktree", "add"])
         .arg(&path)
         .args(["-b", &branch])
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_INDEX_FILE");
+    if let Some(spawner) = spawner {
+        git.env("COMOS_WORKER", spawner).env("COMOS_MANAGED", "1");
+    }
+    let output = git
         .output()
         .map_err(|e| {
             RpcError::app(
@@ -614,6 +674,7 @@ impl Daemon {
         if let Err(e) = added {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
+        self.measure_event(task, worker, kind, &data, now);
         self.report(task, worker, kind, &data);
         self.notify.notify_waiters();
     }
@@ -712,6 +773,14 @@ impl Daemon {
         });
     }
 
+    /// What the telemetry keeps of a worker with its tasks: its kind, its root supervisor and
+    /// its model, empty for none.
+    pub(super) fn measured_worker(&self, name: &str) -> Option<(AgentKind, String, String)> {
+        let workers = self.workers();
+        let info = &workers.get(name)?.info;
+        Some((info.kind, info.root.clone(), info.stamp()))
+    }
+
     /// Whether `name` is a worker of this daemon that is running or being launched.
     fn is_worker(&self, name: &str) -> bool {
         let workers = self.workers();
@@ -739,14 +808,105 @@ impl Daemon {
         self.store().endpoint(caller).map_err(store_err)
     }
 
-    fn check_supervisor(supervisor: &str, caller: &str, worker: &str) -> Result<(), RpcError> {
-        if caller == supervisor || caller == HUMAN {
+    /// The human and every supervisor above a worker may control it (DESIGN.md section 10):
+    /// its own, and theirs up to the root. Never the worker itself.
+    fn check_supervisor(slot: &WorkerSlot, caller: &str) -> Result<(), RpcError> {
+        let WorkerInfo {
+            name, supervisor, ..
+        } = &slot.info;
+        let above = caller == supervisor || slot.lineage.iter().any(|a| a == caller);
+        if caller == HUMAN || (above && caller != name) {
             Ok(())
         } else {
             Err(RpcError::app(
                 "not_supervisor",
-                format!("{worker} is supervised by {supervisor}"),
+                format!("{name} is supervised by {supervisor}"),
             ))
+        }
+    }
+
+    /// Whether a supervisor above `worker` is a caller on the paired host `host`.
+    pub(super) fn has_supervisor_from(&self, worker: &str, host: &str) -> bool {
+        let workers = self.workers();
+        let lineage = workers.get(worker).map(|w| &w.lineage);
+        lineage.is_some_and(|l| l.iter().any(|a| super::mesh::supervised_from(a, host)))
+    }
+
+    /// The depth and supervisor of the worker that a task made at `made` was given to, or
+    /// `None` once it is forgotten: a worker started after the task only has its name.
+    pub(super) fn place_of(&self, worker: &str, made: OffsetDateTime) -> Option<(usize, String)> {
+        let workers = self.workers();
+        let info = &workers.get(worker)?.info;
+        (info.started_at <= made).then(|| (info.depth, info.supervisor.clone()))
+    }
+
+    /// Stop the live workers under `name`, and `name` itself if it is one, deepest first: each
+    /// depth is gone before the one above is told to stop, so none is left without its
+    /// supervisor. Their stored rows go, so a restart brings none back; `name`'s own row is
+    /// the caller's to keep or drop. Returns who is being stopped, in that order.
+    fn stop_tree(self: &Arc<Self>, name: &str, by: &str) -> Vec<String> {
+        let mut targets: Vec<Target> = self
+            .workers()
+            .slots
+            .iter_mut()
+            .filter(|(n, w)| {
+                w.info.state != "exited" && (*n == name || w.lineage.iter().any(|a| a == name))
+            })
+            .map(|(n, w)| {
+                w.stopping = true;
+                Target {
+                    depth: w.lineage.len(),
+                    name: n.clone(),
+                    commands: w.commands.clone(),
+                    kill: w.kill.take(),
+                }
+            })
+            .collect();
+        targets.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| a.name.cmp(&b.name)));
+        for t in targets.iter().filter(|t| t.name != name) {
+            if let Err(e) = self.store().delete_worker(&t.name) {
+                eprintln!("comosd: could not forget worker {}: {e}", t.name);
+            }
+            if t.kill.is_some() {
+                let data = json!({ "by": by, "under": name });
+                self.event(None, &t.name, "kill_requested", data);
+            }
+        }
+        let stopped = targets.iter().map(|t| t.name.clone()).collect();
+        if !targets.is_empty() {
+            tokio::spawn(self.clone().stop_in_order(targets));
+        }
+        stopped
+    }
+
+    /// Kill `targets`, which are sorted deepest first, one depth at a time.
+    async fn stop_in_order(self: Arc<Self>, mut targets: Vec<Target>) {
+        while let Some(depth) = targets.first().map(|t| t.depth) {
+            let level = targets.iter().take_while(|t| t.depth == depth).count();
+            let mut waiting = Vec::with_capacity(level);
+            for t in targets.drain(..level) {
+                if let Some(kill) = t.kill {
+                    let _ = kill.send(());
+                }
+                waiting.push((t.name, t.commands));
+            }
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let down = {
+                    let workers = self.workers();
+                    waiting.iter().all(|(name, commands)| {
+                        workers.get(name).is_none_or(|w| {
+                            !w.commands.same_channel(commands) || w.info.state == "exited"
+                        })
+                    })
+                };
+                if down {
+                    break;
+                }
+                notified.await;
+            }
         }
     }
 
@@ -846,21 +1006,46 @@ impl Daemon {
         Ok(usable)
     }
 
+    /// Where the budget's window starts and when it starts anew: the local midnights before
+    /// and after now for a daily budget, neither for one of all time.
+    fn budget_window(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
+        match self.cfg.limits.budget_window {
+            BudgetWindow::Day => {
+                let start = (self.clock)().replace_time(time::Time::MIDNIGHT);
+                Some((start, start + time::Duration::days(1)))
+            }
+            BudgetWindow::Total => None,
+        }
+    }
+
     /// Refuse more work under `root` once its subtree is over `subtree_token_budget`. The
     /// subtrees below it are parts of its own, so none of them can be over while it is not.
     fn check_budget(&self, root: &str) -> Result<(), RpcError> {
         let Some(budget) = self.cfg.limits.subtree_token_budget else {
             return Ok(());
         };
-        let used = self.store().root_tokens(root).map_err(store_err)?;
+        let window = self.budget_window();
+        let since = window.map(|(start, _)| start);
+        let used = self.store().root_tokens(root, since).map_err(store_err)?;
         if used > budget {
-            return Err(refused(
-                "budget_exceeded",
-                format!(
+            let why = match window {
+                Some((_, resets)) => {
+                    let left = (resets - (self.clock)()).whole_minutes().max(0);
+                    format!(
+                        "the workers under {root} have used {used} tokens today, over the \
+                         subtree_token_budget of {budget} a day; it resets at local midnight, \
+                         in {} h {} min",
+                        left / 60,
+                        left % 60
+                    )
+                }
+                None => format!(
                     "the workers under {root} have used {used} tokens, over the \
-                     subtree_token_budget of {budget}"
+                     subtree_token_budget of {budget}; it does not reset \
+                     (budget_window = \"total\")"
                 ),
-            ));
+            };
+            return Err(refused("budget_exceeded", why));
         }
         Ok(())
     }
@@ -869,6 +1054,8 @@ impl Daemon {
     pub(super) fn limits(&self) -> RpcResult {
         let limits = &self.cfg.limits;
         let mut used = HashMap::new();
+        let window = self.budget_window();
+        let since = window.map(|(start, _)| start);
         if limits.subtree_token_budget.is_some() {
             let roots: HashSet<String> = self
                 .workers()
@@ -877,7 +1064,7 @@ impl Daemon {
                 .collect();
             let store = self.store();
             for root in roots {
-                let tokens = store.root_tokens(&root).map_err(store_err)?;
+                let tokens = store.root_tokens(&root, since).map_err(store_err)?;
                 used.insert(root, tokens);
             }
         }
@@ -886,6 +1073,10 @@ impl Daemon {
             "max_workers_per_supervisor": limits.max_workers_per_supervisor,
             "max_workers": limits.max_workers,
             "subtree_token_budget": limits.subtree_token_budget,
+            "budget_window": limits.budget_window,
+            "budget_resets_at": window.and_then(|(_, resets)| {
+                resets.format(&time::format_description::well_known::Rfc3339).ok()
+            }),
             "subtree_tokens": used,
         }))
     }
@@ -901,7 +1092,8 @@ impl Daemon {
         if let Some(root) = root {
             // git can fail after making both, as when the repository's checkout hook does.
             // Neither was there when the name was reserved, so what is there now is ours.
-            let (path, branch) = create_worktree(root, &row.name).inspect_err(|_| {
+            let spawner = Some(row.supervisor.as_str()).filter(|s| self.is_worker(s));
+            let (path, branch) = create_worktree(root, &row.name, spawner).inspect_err(|_| {
                 if !worktree_free(root, &row.name) {
                     remove_worktree(root, &row.name);
                 }
@@ -926,6 +1118,7 @@ impl Daemon {
 
     pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
         // Restored workers had their place already, so no limit is checked.
+        let mut lost = Vec::new();
         for mut row in rows.clone() {
             if row.exited {
                 continue;
@@ -942,10 +1135,47 @@ impl Daemon {
                 model: row.model.clone(),
             };
             match self.launch_worker(&row, row.session.clone(), choice) {
-                Ok(_) => self.resumed_notice(&row),
-                Err(e) => eprintln!("comosd: could not restore worker {}: {e:?}", row.name),
+                Ok(_) => {
+                    // Its total so far lived in the daemon that ended: sum it again.
+                    let usage = self.stored_usage(&row);
+                    if let Some(w) = self.workers().get_mut(&row.name) {
+                        w.info.usage = usage;
+                    }
+                    self.resumed_notice(&row)
+                }
+                Err(e) => {
+                    eprintln!("comosd: could not restore worker {}: {e:?}", row.name);
+                    lost.push(row.name);
+                }
             }
         }
+        // Once all are up: the workers under one that did not come back have no supervisor.
+        for name in lost {
+            self.stop_tree(&name, "comosd");
+        }
+    }
+
+    /// What the stored tasks of a worker say it has used. Only its own: an earlier worker of
+    /// the same name had its tasks before this one started.
+    fn stored_usage(&self, row: &comos_store::Worker) -> Option<Usage> {
+        let tasks = self
+            .store()
+            .tasks_with_usage(&row.name)
+            .inspect_err(|e| eprintln!("comosd: could not read the usage of {}: {e}", row.name))
+            .unwrap_or_default();
+        let mut sum = None;
+        for task in tasks.iter().filter(|t| t.created_at >= row.started_at) {
+            let Some(usage) = &task.usage else { continue };
+            let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let turn = Usage {
+                input_tokens: count("input_tokens"),
+                output_tokens: count("output_tokens"),
+                cached_tokens: count("cached_tokens"),
+                cost_usd: usage.get("cost_usd").and_then(Value::as_f64),
+            };
+            Usage::merge(&mut sum, Some(turn));
+        }
+        sum
     }
 
     /// Tell the supervisor its worker came back after a daemon restart, here or over the mesh.
@@ -989,7 +1219,17 @@ impl Daemon {
         // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
+        let var = |name: &str| std::env::var_os(name);
+        let (user_mcp, missing) = user_mcp::plan(
+            &user_mcp::Env { var: &var },
+            row.kind,
+            std::path::Path::new(&row.cwd),
+            &self.cfg.workers.mcp,
+            &Paths::new(&self.home).worker_mcp(&row.name),
+        )
+        .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
         let spec = Spec {
+            user_mcp,
             name: row.name.clone(),
             kind: row.kind,
             program: self.cfg.program(row.kind),
@@ -1050,12 +1290,27 @@ impl Daemon {
                 lineage: row.lineage.clone(),
                 choice,
                 wrapping: None,
+                stopping: false,
             },
         );
+        // A worker above may have been killed, or exited, while this one was launched.
+        let orphaned = workers.orphaned(&row.lineage);
         drop(workers);
         self.note_activity();
         eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
         self.event(None, &row.name, "spawned", to_value(&info)?);
+        if orphaned {
+            self.stop_tree(&row.name, "comosd");
+            self.store().delete_worker(&row.name).map_err(store_err)?;
+        }
+        if !missing.is_empty() {
+            let text = format!(
+                "[workers] mcp names servers {}'s MCP config does not have: {}",
+                row.kind.as_str(),
+                missing.join(", ")
+            );
+            self.event(None, &row.name, "note", json!({ "text": text }));
+        }
         let d = self.clone();
         let mut events = handle.events;
         let worker = row.name.clone();
@@ -1112,8 +1367,21 @@ impl Daemon {
                 detail,
                 full,
             } => {
-                let Some(task) = current else {
-                    eprintln!("comosd: {name} asked approval outside a task");
+                // A CLI can start a turn of its own, as claude does when a command it left in
+                // the background ends. With no task, or with the task's turn over and its
+                // check running, nobody will answer, and the CLI waits for good: the next
+                // prompt only queues behind that turn.
+                let running = self.workers().get(name).is_some_and(|w| w.check.is_none());
+                let Some(task) = current.filter(|_| running) else {
+                    if let Some(w) = self.workers().get(name) {
+                        let _ = w.commands.send(Command::Answer {
+                            request,
+                            allow: false,
+                            note: Some(NO_TASK_TO_ASK_FOR.into()),
+                        });
+                    }
+                    let text = format!("denied {tool}, asked while no task was running: {detail}");
+                    self.event(None, name, "note", json!({ "text": text }));
                     return;
                 };
                 let task_row = self.store().task(task).ok().flatten();
@@ -1135,6 +1403,7 @@ impl Daemon {
                             &tool,
                             &full,
                             &self.policy_hold,
+                            &self.cfg.policy.allow_tools,
                         ) {
                             policy::Decision::Allow(rule) => {
                                 let _ = commands.send(Command::Answer {
@@ -1212,7 +1481,7 @@ impl Daemon {
                     return;
                 }
                 if let Some(u) = &usage
-                    && let Err(e) = self.store().set_task_usage(task, &json!(u))
+                    && let Err(e) = self.store().set_task_usage(task, &json!(u), (self.clock)())
                 {
                     eprintln!("comosd: could not store the usage of {task}: {e}");
                 }
@@ -1235,6 +1504,8 @@ impl Daemon {
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
             Event::Exited { code, stderr } => {
                 let exiting = self.mark_exited(name);
+                // However it ended, the workers under it have lost their supervisor.
+                self.stop_tree(name, "comosd");
                 self.record_exit(name, exiting, code, &stderr);
             }
         }
@@ -1307,7 +1578,14 @@ impl Daemon {
             );
         }
         eprintln!("comosd: {why}");
+        // It may hold tokens, and the next start writes it again.
+        let _ = std::fs::remove_file(Paths::new(&self.home).worker_mcp(name));
         let _ = self.store().set_worker_exited(name, true);
+        // Only what `mark_exited` reserved, which with no worker of the name was nothing. Freed
+        // before the `exited` event, so whoever sees that event can have the name.
+        if model.is_some() {
+            self.workers().release(name);
+        }
         self.event_of(
             None,
             name,
@@ -1315,10 +1593,6 @@ impl Daemon {
             "exited",
             json!({ "code": code, "stderr": tail }),
         );
-        // Only what `mark_exited` reserved, which with no worker of the name was nothing.
-        if model.is_some() {
-            self.workers().release(name);
-        }
         self.activity_ended();
     }
 
@@ -1504,7 +1778,7 @@ impl Daemon {
             let w = workers.get(&p.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", p.worker))
             })?;
-            Self::check_supervisor(&w.info.supervisor, &p.caller, &p.worker)?;
+            Self::check_supervisor(w, &p.caller)?;
             if w.info.state == "exited" {
                 return Err(RpcError::app(
                     "worker_exited",
@@ -1694,7 +1968,7 @@ impl Daemon {
         let w = workers
             .get(worker)
             .ok_or_else(|| RpcError::app("unknown_worker", format!("no worker {worker}")))?;
-        Self::check_supervisor(&w.info.supervisor, caller, worker)?;
+        Self::check_supervisor(w, caller)?;
         Ok(w.commands.clone())
     }
 
@@ -1732,19 +2006,18 @@ impl Daemon {
                     name.clone(),
                     a.request.clone(),
                     a.task,
-                    w.info.supervisor.clone(),
                     w.commands.clone(),
                     json!({ "tool": a.tool, "detail": a.detail, "cwd": w.info.cwd }),
                 )
             })
         });
-        let (worker, request, task, supervisor, commands, asked) = found.ok_or_else(|| {
+        let (worker, request, task, commands, asked) = found.ok_or_else(|| {
             RpcError::app(
                 "unknown_request",
                 format!("no open approval {}", p.request_id),
             )
         })?;
-        Self::check_supervisor(&supervisor, &p.caller, &worker)?;
+        self.controlled(&worker, &p.caller)?;
         let row = self.task_row(task)?;
         if row.approvals == HUMAN && p.caller != HUMAN {
             return Err(RpcError::app(
@@ -1844,17 +2117,13 @@ impl Daemon {
         let worker = worker.to_owned();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(CANCEL_ESCALATE_S)).await;
-            let kill = {
-                let mut workers = d.workers();
-                match workers.get_mut(&worker) {
-                    Some(w) if w.info.current_task == Some(task_id) => {
-                        w.info.current_task = None;
-                        w.approvals.clear();
-                        w.kill.take()
-                    }
-                    _ => return,
+            match d.workers().get_mut(&worker) {
+                Some(w) if w.info.current_task == Some(task_id) => {
+                    w.info.current_task = None;
+                    w.approvals.clear();
                 }
-            };
+                _ => return,
+            }
             let why = "cancel not honored";
             let _ = d.store().set_task_state(
                 task_id,
@@ -1868,9 +2137,7 @@ impl Daemon {
                 "turn_ended",
                 json!({ "outcome": "failed", "text": why }),
             );
-            if let Some(k) = kill {
-                let _ = k.send(());
-            }
+            d.stop_tree(&worker, "comosd");
         });
     }
 
@@ -1972,7 +2239,12 @@ impl Daemon {
                     let w = workers.get(&p.to).ok_or_else(|| {
                         RpcError::app("unknown_worker", format!("no worker {}", p.to))
                     })?;
-                    Self::check_supervisor(&w.info.supervisor, &p.caller, &p.to)?;
+                    Self::check_supervisor(w, &p.caller)?;
+                    if p.kill_old && w.lineage.contains(&old.worker) {
+                        return Err(RpcError::invalid_params(
+                            "to is under the old worker, which kill_old would stop with it",
+                        ));
+                    }
                     if w.info.state == "exited" {
                         return Err(RpcError::app(
                             "worker_exited",
@@ -2059,14 +2331,13 @@ impl Daemon {
         );
         self.dispatch_successor(&h, &prompt);
         if h.kill_old {
-            let kill = self
+            let up = self
                 .workers()
-                .get_mut(&old.worker)
-                .filter(|w| w.commands.same_channel(&h.old_commands))
-                .and_then(|w| w.kill.take());
-            if let Some(k) = kill {
-                let _ = k.send(());
+                .get(&old.worker)
+                .is_some_and(|w| w.commands.same_channel(&h.old_commands) && w.kill.is_some());
+            if up {
                 self.event(None, &old.worker, "kill_requested", json!({ "by": h.by }));
+                self.stop_tree(&old.worker, &h.by);
             }
         }
     }
@@ -2110,16 +2381,11 @@ impl Daemon {
     pub(super) fn kill_worker(self: &Arc<Self>, p: KillParams) -> RpcResult {
         self.actor(&p.caller)?;
         self.controlled(&p.worker, &p.caller)?;
-        let kill = self
-            .workers()
-            .get_mut(&p.worker)
-            .and_then(|w| w.kill.take());
-        if let Some(k) = kill {
-            let _ = k.send(());
-        }
         self.store().delete_worker(&p.worker).map_err(store_err)?;
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
-        Ok(json!({ "ok": true }))
+        // Also for one that has exited, which stops whatever is still under it.
+        let stopped = self.stop_tree(&p.worker, &p.caller);
+        Ok(json!({ "ok": true, "stopped": stopped }))
     }
 }
 
@@ -2144,10 +2410,13 @@ mod tests {
             workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),
+            warm: warm::WarmState::default(),
+            expired: exchange::Expired::default(),
             policy_hold: Vec::new(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
+            clock: Box::new(OffsetDateTime::now_utc),
         })
     }
 
@@ -2245,7 +2514,127 @@ mod tests {
             lineage: vec![HUMAN.into()],
             choice: ModelChoice::default(),
             wrapping: None,
+            stopping: false,
         }
+    }
+
+    fn at(time: &str) -> OffsetDateTime {
+        let format = time::format_description::well_known::Rfc3339;
+        OffsetDateTime::parse(time, &format).expect("a time")
+    }
+
+    /// A daemon with `limits` whose clock is the returned time, and under the root supervisor
+    /// `claude.home.1` a worker whose turn of 1234 tokens ended at `ended`, as its CLI told it.
+    fn budgeted(
+        home: &std::path::Path,
+        limits: &str,
+        ended: &str,
+    ) -> (Arc<Daemon>, Arc<Mutex<OffsetDateTime>>) {
+        let config = format!("[limits]\nsubtree_token_budget = 1000\n{limits}");
+        std::fs::write(home.join("config.toml"), config).expect("write config");
+        let mut d = daemon(home);
+        let time = Arc::new(Mutex::new(at(ended)));
+        let read = time.clone();
+        let clock: Clock = Box::new(move || *read.lock().expect("clock"));
+        Arc::get_mut(&mut d).expect("the only holder").clock = clock;
+
+        let (current, queued) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut worker = slot("claude.p.w1", "m", current, queued);
+        worker.info.root = "claude.home.1".into();
+        d.workers().insert("claude.p.w1".into(), worker);
+        let task = comos_store::Task {
+            id: current,
+            worker: "claude.p.w1".into(),
+            supervisor: HUMAN.into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            policy: None,
+            state: "running".into(),
+            result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
+            created_at: at(ended),
+            updated_at: at(ended),
+        };
+        d.insert_task(&task, "claude.home.1").expect("insert task");
+        let usage = Usage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cached_tokens: 34,
+            cost_usd: None,
+        };
+        let ended = Event::TurnEnded {
+            outcome: Outcome::Done,
+            text: "done".into(),
+            usage: Some(usage),
+        };
+        d.clone().on_worker_event("claude.p.w1", ended);
+        (d, time)
+    }
+
+    #[test]
+    fn a_daily_budget_counts_from_local_midnight_and_says_when_it_resets() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let (d, time) = budgeted(home.path(), "", "2026-11-30T21:00:00+07:00");
+        let set = |to: &str| *time.lock().expect("clock") = at(to);
+        let root = "claude.home.1";
+        let used = |d: &Daemon| d.limits().expect("limits")["subtree_tokens"][root].clone();
+
+        set("2026-11-30T21:30:00+07:00");
+        let refusal = d.check_budget(root).expect_err("over the budget");
+        assert_eq!(refusal.reason(), Some("budget_exceeded"));
+        assert_eq!(
+            refusal.message,
+            "budget_exceeded: the workers under claude.home.1 have used 1234 tokens today, \
+             over the subtree_token_budget of 1000 a day; it resets at local midnight, in 2 h \
+             30 min"
+        );
+        let limits = d.limits().expect("limits");
+        assert_eq!(limits["budget_window"], json!("day"));
+        assert_eq!(limits["budget_resets_at"], json!("2026-12-01T00:00:00+07:00"));
+        assert_eq!(used(&d), json!(1234));
+        // Another root's day is empty.
+        d.check_budget(HUMAN).expect("another root");
+
+        // The last second of the day is still the day; midnight starts a new one.
+        set("2026-11-30T23:59:59+07:00");
+        let refusal = d.check_budget(root).expect_err("still today");
+        assert!(refusal.message.ends_with("in 0 h 0 min"), "{}", refusal.message);
+        set("2026-12-01T00:00:00+07:00");
+        d.check_budget(root).expect("a new day");
+        assert_eq!(used(&d), json!(0));
+        let limits = d.limits().expect("limits");
+        assert_eq!(limits["budget_resets_at"], json!("2026-12-02T00:00:00+07:00"));
+
+        // The midnight is the clock's zone's: the same moment is still the turn's day in UTC.
+        set("2026-11-30T17:00:00Z");
+        d.check_budget(root).expect_err("the same day in UTC");
+        set("2026-12-01T00:00:00Z");
+        d.check_budget(root).expect("the next day in UTC");
+    }
+
+    #[test]
+    fn a_total_budget_never_resets() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let limits = "budget_window = \"total\"\n";
+        let (d, time) = budgeted(home.path(), limits, "2026-11-30T21:00:00+07:00");
+        *time.lock().expect("clock") = at("2027-03-01T08:00:00+07:00");
+        let refusal = d.check_budget("claude.home.1").expect_err("over for good");
+        assert_eq!(
+            refusal.message,
+            "budget_exceeded: the workers under claude.home.1 have used 1234 tokens, over the \
+             subtree_token_budget of 1000; it does not reset (budget_window = \"total\")"
+        );
+        let limits = d.limits().expect("limits");
+        assert_eq!(limits["budget_window"], json!("total"));
+        assert_eq!(limits["budget_resets_at"], json!(null));
+        assert_eq!(limits["subtree_tokens"]["claude.home.1"], json!(1234));
     }
 
     #[test]
@@ -2537,6 +2926,41 @@ mod tests {
         assert_eq!(of(4), ["boss", "gone", "kept", "w4"]);
         // A circle ends.
         assert_eq!(of(5), ["b"]);
+    }
+
+    #[test]
+    fn a_long_final_text_is_cut_in_the_mail_with_a_pointer_to_the_task() {
+        let id = Uuid::now_v7();
+        let text = "x".repeat(6000);
+        let data = json!({ "outcome": "done", "text": text });
+        let mail = super::mail_text(Some(id), "claude.p.w1", "turn_ended", &data).expect("mail");
+        assert_eq!(mail.chars().count(), 2000);
+        let head = format!("task {id} on claude.p.w1: done\n");
+        assert!(mail.starts_with(&head), "{mail}");
+        let kept = mail.matches('x').count();
+        let note = format!("\n(cut, {} more characters: comos_watch {id})", 6000 - kept);
+        assert!(mail.ends_with(&note), "{mail}");
+        assert_eq!(mail.chars().count(), head.chars().count() + kept + note.chars().count());
+
+        // A short one is the mail it always was.
+        let data = json!({ "outcome": "done", "text": "all green" });
+        let mail = super::mail_text(Some(id), "claude.p.w1", "turn_ended", &data).expect("mail");
+        assert_eq!(mail, format!("{head}all green"));
+    }
+
+    #[test]
+    fn a_long_request_is_cut_in_the_mail_but_never_its_request_id_or_hold_reason() {
+        let id = Uuid::now_v7();
+        let data = json!({ "tool": "Bash", "detail": "#".repeat(9000), "request_id": "req-77",
+            "approvals": "supervisor", "held_by_policy": "matched hold rule: git push" });
+        let mail = super::mail_text(Some(id), "w", "approval_needed", &data).expect("mail");
+        assert!(mail.chars().count() <= 2000, "{}", mail.chars().count());
+        let tail = "\nrequest_id: req-77\nheld by the worktree policy: matched hold rule: git push\n\
+                    Answer with comos_approve: request_id req-77, allow true or false.";
+        assert!(mail.ends_with(tail), "{mail}");
+        let kept = mail.matches('#').count();
+        let note = format!("\n(cut, {} more characters: comos_watch {id})\nrequest_id", 9000 - kept);
+        assert!(mail.contains(&note), "{mail}");
     }
 
     #[test]

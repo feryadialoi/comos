@@ -54,7 +54,12 @@ pub struct Poller {
     watch: Option<(String, i64)>,
     /// The focused workers, each with the cursor in its tool calls; `None` before the first read.
     tools: HashMap<String, Option<i64>>,
+    /// Whether to read the stats, which only their view shows.
+    stats: bool,
 }
+
+/// The window of the stats view.
+pub const STATS_SINCE: &str = "1h";
 
 impl Poller {
     /// Watch another task from its beginning; the one already watched goes on where it was.
@@ -62,6 +67,11 @@ impl Poller {
         if self.watch.as_ref().map(|(t, _)| t) != task.as_ref() {
             self.watch = task.map(|t| (t, 0));
         }
+    }
+
+    /// Read the stats from now on, or no longer.
+    pub fn stats(&mut self, wanted: bool) {
+        self.stats = wanted;
     }
 
     /// Read the tool calls of these workers, and of no others.
@@ -156,6 +166,11 @@ impl Poller {
         // be watched only leaves its card without events.
         let watched = self.read_watch(client).await.ok().flatten();
         let tools = self.read_tools(client).await;
+        // A daemon older than `stats` still shows everything else.
+        let stats = match self.stats {
+            true => call(client, "stats", json!({ "since": STATS_SINCE })).await.ok(),
+            false => None,
+        };
         self.cursor = cursor;
         self.tasks_read = true;
         Ok(Update {
@@ -167,6 +182,7 @@ impl Poller {
             events,
             tools,
             watched,
+            stats,
         })
     }
 }

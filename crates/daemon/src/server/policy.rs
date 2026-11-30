@@ -25,7 +25,18 @@ pub fn compile_hold(patterns: &[String]) -> Result<Vec<Regex>, regex::Error> {
 }
 
 /// Decide whether a worker permission request may be allowed automatically under `worktree`.
-pub fn decide(cwd: &Path, tool: &str, detail: &str, hold: &[Regex]) -> Decision {
+/// A tool named in `allow_tools` (`[policy] allow_tools`, matched exactly) is allowed whatever
+/// it carries.
+pub fn decide(
+    cwd: &Path,
+    tool: &str,
+    detail: &str,
+    hold: &[Regex],
+    allow_tools: &[String],
+) -> Decision {
+    if allow_tools.iter().any(|allowed| allowed == tool) {
+        return Decision::Allow("allowed_tool".into());
+    }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
@@ -40,6 +51,9 @@ fn decide_with_home(
     home: Option<&Path>,
 ) -> Decision {
     if is_file_call(tool, detail) {
+        if is_read(tool, detail) {
+            return decide_read(cwd, detail, home);
+        }
         return decide_edit(cwd, detail, home);
     }
     if is_shell_call(tool, detail) {
@@ -130,6 +144,29 @@ fn is_file_call(tool: &str, detail: &str) -> bool {
             && !detail_has(detail, COMMAND_KEYS))
 }
 
+/// Parts of a field name that mark a file call as one that changes the file: agy's `Content`,
+/// `Replacement` and `ReplacementChunks`, claude's `new_string`, `content` and `edits`, a patch.
+const EDIT_FIELD_PARTS: &[&str] = &[
+    "content", "replace", "edit", "patch", "diff", "new", "old", "text", "chunk", "source",
+    "insert", "delete", "write", "change", "grant",
+];
+
+/// Whether a file call only reads: it names a path and carries nothing to put in the file
+/// (agy reads with `{"Path": ..., "StartLine": 1, "EndLine": 400}`). A tool named as an edit, or
+/// a detail that is not a whole JSON object, is never a read.
+fn is_read(tool: &str, detail: &str) -> bool {
+    if is_edit_tool(tool) {
+        return false;
+    }
+    let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(detail.trim()) else {
+        return false;
+    };
+    !fields.keys().any(|key| {
+        let key = key.to_lowercase();
+        EDIT_FIELD_PARTS.iter().any(|part| key.contains(part))
+    })
+}
+
 /// Meant for a call [`is_file_call`] has turned down.
 fn is_shell_call(tool: &str, detail: &str) -> bool {
     is_shell_tool(tool) || detail_has(detail, COMMAND_KEYS)
@@ -173,15 +210,63 @@ fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
     if paths.is_empty() {
         return Decision::Ask("no path found in file edit detail".into());
     }
+    let mut rule = "edit_in_cwd";
+    for raw in &paths {
+        // Joined, so that a relative path which climbs out of cwd is judged by where it lands.
+        let target = cwd.join(expand_home(raw, home));
+        if is_under_real_comos(&target.to_string_lossy(), home) {
+            return Decision::Ask(format!("path targets ~/.comos: {raw}"));
+        }
+        if path_inside_cwd(cwd, raw, home) {
+            continue;
+        }
+        if !is_in_temp_dir(&target) {
+            return Decision::Ask(format!("path outside cwd: {raw}"));
+        }
+        rule = "edit_in_temp";
+    }
+    Decision::Allow(rule.into())
+}
+
+/// Scratch space belongs to no project: workers keep test homes and notes there.
+const TEMP_DIRS: [&str; 4] = [
+    "/tmp",
+    "/private/tmp",
+    "/var/folders",
+    "/private/var/folders",
+];
+
+fn under_temp_dir(path: &Path) -> bool {
+    TEMP_DIRS.iter().any(|dir| path.starts_with(dir))
+}
+
+/// Whether a file edit of `path` lands in a temp directory. A write follows symlinks, so where
+/// the path leads has to be there too, not only how it is spelled. A link to nothing is refused,
+/// as writing through it creates a file wherever it points.
+fn is_in_temp_dir(path: &Path) -> bool {
+    let norm = lexical_normalize(path);
+    let dangling = norm.ancestors().any(|a| a.is_symlink() && !a.exists());
+    under_temp_dir(&norm)
+        && !dangling
+        && canonicalize_deepest(&norm).is_some_and(|real| under_temp_dir(&real))
+}
+
+/// A read is allowed where a shell command may reach: the worker's directory, the read-only
+/// system paths and the temp directories. Elsewhere (`~/.ssh`) it is the supervisor's call.
+fn decide_read(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
+    let paths = extract_edit_paths(detail);
+    if paths.is_empty() {
+        return Decision::Ask("no path found in file read detail".into());
+    }
     for raw in &paths {
         if is_under_real_comos(raw, home) {
             return Decision::Ask(format!("path targets ~/.comos: {raw}"));
         }
-        if !path_inside_cwd(cwd, raw, home) {
-            return Decision::Ask(format!("path outside cwd: {raw}"));
+        if !is_allowed_system_path(raw, home) && !path_inside_cwd(cwd, raw, home) {
+            return Decision::Ask(format!("read outside cwd: {raw}"));
         }
     }
-    Decision::Allow("edit_in_cwd".into())
+    Decision::Allow("read".into())
 }
 
 fn decide_shell(cwd: &Path, detail: &str, hold: &[Regex], home: Option<&Path>) -> Decision {
@@ -373,19 +458,61 @@ fn abs_path_regex() -> &'static Regex {
 
 /// Extract absolute paths (including `~/...`, `$HOME/...`, `${HOME}/...`) from a shell command.
 fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
+    extract_shell_absolute_paths_with(cmd, &top_level_exists)
+}
+
+/// Whether `/<name>` exists on this machine: one metadata call.
+fn top_level_exists(name: &str) -> bool {
+    std::fs::symlink_metadata(Path::new("/").join(name)).is_ok()
+}
+
+/// [`extract_shell_absolute_paths`], with `top_level` saying whether `/<name>` exists.
+fn extract_shell_absolute_paths_with(cmd: &str, top_level: &dyn Fn(&str) -> bool) -> Vec<String> {
     // Heredoc bodies are not shell: their quotes would throw the word split off for every line
     // after them. They are scanned for paths as plain text, since a script can open what it
     // names; only the shell lines lose their scripts and patterns.
     let (shell, bodies) = split_heredocs(cmd);
-    let cmd = format!("{}\n{}", without_scripts(&shell), bodies.join("\n"));
-    let without_urls = url_regex().replace_all(&cmd, " ");
-    abs_path_regex()
-        .captures_iter(&without_urls)
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let tokens = |text: &str| -> Vec<String> {
+        let without_urls = url_regex().replace_all(text, " ");
+        abs_path_regex()
+            .captures_iter(&without_urls)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+            .collect()
+    };
+    let mut paths: Vec<String> = tokens(&without_scripts(&shell))
+        .into_iter()
         // `//` or `///` alone is a comment marker in code, not a path. A single `/` stays a
         // path: `cd / && rm -rf *` must be held.
         .filter(|p| !(p.len() > 1 && p.chars().all(|c| c == '/')))
-        .collect()
+        .collect();
+    // A body is code, where `/` divides and `//!`, `///` and `/*` open comments: only what
+    // looks like a path counts there.
+    let in_bodies = tokens(&bodies.join("\n"));
+    paths.extend(in_bodies.iter().filter_map(|t| body_path(t, top_level)));
+    paths
+}
+
+/// The path a token of a heredoc body names, or `None` for an operator or a comment marker.
+/// A path is `/`, `~/`, `$HOME/` or `${HOME}/`, then a segment that starts with a name
+/// character (`/etc/hosts`, `~/.ssh/id_rsa`); `/`, `//!`, `///`, `/*` and `/=` are none.
+/// Two or more slashes before a name are a path too (`//etc/hosts` opens `/etc/hosts`) when
+/// the first segment is a top-level directory here, as `top_level` says, and a comment
+/// (`//TODO`) otherwise.
+fn body_path(token: &str, top_level: &dyn Fn(&str) -> bool) -> Option<String> {
+    let named = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if let Some(rest) = token.strip_prefix("//") {
+        let rest = rest.trim_start_matches('/');
+        let first = rest.split('/').next().unwrap_or("");
+        return (named(rest) && top_level(first)).then(|| format!("/{rest}"));
+    }
+    let rest = ["${HOME}/", "$HOME/", "~/", "/"]
+        .iter()
+        .find_map(|prefix| token.strip_prefix(prefix))?;
+    named(rest).then(|| token.to_owned())
 }
 
 /// The command with the words that are patterns rather than paths taken out: a sed or awk
@@ -677,18 +804,16 @@ fn is_allowed_system_path(raw: &str, home: Option<&Path>) -> bool {
     let home_base = home
         .map(lexical_normalize)
         .unwrap_or_else(|| PathBuf::from("/__home__"));
+    if under_temp_dir(&norm) {
+        // Dangerous commands there (rm -r of an absolute path) are still hold rules.
+        return true;
+    }
     let allowed = [
         PathBuf::from("/usr"),
         PathBuf::from("/bin"),
         PathBuf::from("/opt/homebrew"),
         home_base.join(".cargo"),
         home_base.join(".rustup"),
-        // Scratch space belongs to no project: workers keep test homes and notes there.
-        // Dangerous commands there (rm -r of an absolute path) are still hold rules.
-        PathBuf::from("/tmp"),
-        PathBuf::from("/private/tmp"),
-        PathBuf::from("/var/folders"),
-        PathBuf::from("/private/var/folders"),
     ];
     // The standard streams and the null device are where output goes, not files a command
     // reaches into.
@@ -795,6 +920,63 @@ mod tests {
         assert_allow(eval_bash("python3 - <<'EOF'\ns = s.replace('exec cat >/dev/null\\n', '')\nEOF"));
     }
 
+    /// Held for real on 2026-11-30: code in a heredoc body is not a list of paths.
+    #[test]
+    fn operators_and_comment_markers_in_a_heredoc_body_are_not_paths() {
+        let body = |code: &str| eval_bash(&format!("python3 - <<'EOF'\n{code}\nEOF"));
+        assert_allow(body("s = s.replace('fn x', '//! doc\\nfn x')"));
+        assert_allow(body("lines.append('//! Fixes found while running')\nlines.append('/// one')"));
+        assert_allow(body("// a comment\n/* a block */\nx = 1"));
+        assert_allow(body("ratio = a / b\nparts = name.split('/')\nsep = \"/\""));
+        assert_allow(body("total /= 2\nre.sub(r'/', '-', s)"));
+        assert_allow(eval_bash("cat > src/lib.rs <<EOF\n//! The crate.\n/// A value.\npub const X: u32 = 4 / 2;\nEOF"));
+        // A real path named in a body is still held.
+        assert_ask(body("open('/etc/hosts', 'w')"));
+        assert_ask(body("x = a / b\nopen(\"/etc/hosts\")"));
+        assert_ask(body("// see\nkey = open('~/.ssh/id_rsa').read()"));
+        assert_ask(body("p = '$HOME/.zshrc'"));
+        assert_ask(body("p = \"${HOME}/.zshrc\""));
+        assert_ask(body("open('/Users/tester/.comos/config.toml')"));
+        // And one in the directory, the system paths or the temp directories is allowed.
+        assert_allow(body("open('/tmp/notes.txt', 'w')\nopen('/usr/share/dict/words')"));
+        // On a shell line a lone `/` is still a path, after a body too.
+        assert_ask(eval_bash("cd / && rm -rf *"));
+        assert_ask(eval_bash("python3 - <<'EOF'\nx = a / b\nEOF\nls /"));
+        assert_ask(eval_bash("ls / <<'EOF'\n//! doc\nEOF"));
+    }
+
+    /// `//etc/hosts` opens `/etc/hosts`; `//TODO` is a comment. What tells them apart is
+    /// whether the first segment is a top-level directory, here a machine with `etc` and `usr`.
+    #[test]
+    fn doubled_slashes_in_a_heredoc_body_are_a_path_under_a_top_level_directory() {
+        let top_level = |name: &str| matches!(name, "etc" | "usr");
+        let path = |token: &str| body_path(token, &top_level);
+        assert_eq!(path("//etc/hosts").as_deref(), Some("/etc/hosts"));
+        assert_eq!(path("///usr/local/x").as_deref(), Some("/usr/local/x"));
+        assert_eq!(path("//etc").as_deref(), Some("/etc"));
+        for comment in ["//TODO", "//!", "///", "//", "//todo/later", "//etcetera", "//=", "//*"] {
+            assert_eq!(path(comment), None, "{comment}");
+        }
+        // One slash, or a home prefix, needs no lookup.
+        assert_eq!(path("/opt/x").as_deref(), Some("/opt/x"));
+        assert_eq!(path("~/.ssh/id_rsa").as_deref(), Some("~/.ssh/id_rsa"));
+        for code in ["/", "/=", "/*", "~", "$HOME"] {
+            assert_eq!(path(code), None, "{code}");
+        }
+
+        let paths = |cmd: &str| extract_shell_absolute_paths_with(cmd, &top_level);
+        let body = |code: &str| paths(&format!("python3 - <<'EOF'\n{code}\nEOF"));
+        assert_eq!(body("open('//etc/hosts', 'w')"), ["/etc/hosts"]);
+        assert_eq!(body("//TODO later\n//! doc\n/// text\nopen('///usr/local/x')"), ["/usr/local/x"]);
+        assert!(body("//TODO later\n//! doc\n/// text\nx = a / b").is_empty());
+        // The path it names is then judged like any other.
+        for (raw, held) in [("/etc/hosts", true), ("/usr/local/x", false)] {
+            let outside = !is_allowed_system_path(raw, Some(test_home()))
+                && !path_inside_cwd(test_cwd(), raw, Some(test_home()));
+            assert_eq!(outside, held, "{raw}");
+        }
+    }
+
     #[test]
     fn output_to_the_null_device_is_not_a_path_outside() {
         assert_allow(eval_bash("cargo tree -p comos 2>/dev/null | head"));
@@ -821,6 +1003,47 @@ mod tests {
         assert_ask(eval("Search the web", &json!({ "query": "x" }).to_string()));
     }
 
+    /// agy's `File` tool reads with a line range and edits with `Replacement` or `Content`
+    /// (shapes from real runs; the read of /opt/homebrew was held on 2026-11-30).
+    #[test]
+    fn a_file_call_without_content_is_a_read() {
+        let read = |path: &str| {
+            let detail = json!({ "Path": path, "StartLine": 1, "EndLine": 400 }).to_string();
+            eval("File", &detail)
+        };
+        let rule = |d: Decision| match d {
+            Decision::Allow(rule) => rule,
+            Decision::Ask(why) => panic!("held: {why}"),
+        };
+        let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/calc.py";
+        assert_eq!(rule(read("/opt/homebrew/lib/python3.13/site-packages/x/y.py")), "read");
+        assert_eq!(rule(read(inside)), "read");
+        assert_eq!(rule(read("/usr/include/stdio.h")), "read");
+        assert_eq!(rule(read("/tmp/notes.txt")), "read");
+        assert_eq!(rule(read("/Users/tester/.cargo/registry/src/x/lib.rs")), "read");
+        // Elsewhere a read is held, and so is the real ~/.comos.
+        assert_ask(read("/Users/tester/.ssh/id_rsa"));
+        assert_ask(read("~/.ssh/config"));
+        assert_ask(read("/etc/passwd"));
+        assert_ask(read("/Users/tester/Project/comos/src/lib.rs"));
+        assert_ask(read("/opt/homebrew/../../etc/passwd"));
+        assert_ask(read("/Users/tester/.comos/config.toml"));
+        // claude's Read asks the same way.
+        assert_allow(eval("Read", &json!({ "file_path": "/opt/homebrew/etc/x.conf" }).to_string()));
+        assert_ask(eval("Read", &json!({ "file_path": "/Users/tester/.zshrc" }).to_string()));
+
+        // With something to write it is an edit: allowed inside the directory only.
+        for field in ["Replacement", "Content", "ReplacementChunks", "new_string", "content"] {
+            let edit = |path: &str| eval("File", &json!({ "Path": path, field: "x" }).to_string());
+            assert_eq!(rule(edit(inside)), "edit_in_cwd", "{field}");
+            assert_ask(edit("/opt/homebrew/lib/x.py"));
+            assert_ask(edit("/Users/tester/notes.txt"));
+        }
+        // A tool named as an edit is one whatever it carries, and so is a detail cut short.
+        assert_ask(eval("Write", &json!({ "file_path": "/opt/homebrew/x" }).to_string()));
+        assert_ask(eval("File", r#"{"Path":"/opt/homebrew/x","Conte..."#));
+    }
+
     #[test]
     fn edit_tools_claude_allow_and_ask() {
         let inside = "/Users/tester/Project/comos/.comos/worktrees/w1/src/lib.rs";
@@ -838,7 +1061,7 @@ mod tests {
 
         // NotebookEdit uses notebook_path.
         let nb_in = "/Users/tester/Project/comos/.comos/worktrees/w1/nb.ipynb";
-        let nb_out = "/tmp/nb.ipynb";
+        let nb_out = "/Users/tester/nb.ipynb";
         assert_allow(eval(
             "NotebookEdit",
             &json!({ "notebook_path": nb_in }).to_string(),
@@ -868,6 +1091,25 @@ mod tests {
             &json!({ "changes": { outside: { "kind": "update" } } }).to_string(),
         ));
         assert_ask(eval("fileChange", "{}"));
+        // What the codex driver passes for a real file change request (2026-11-30): the files
+        // of the item, and where a move goes.
+        let files = |paths: &[&str]| {
+            let changes: Vec<Value> =
+                paths.iter().map(|p| json!({ "kind": "update", "path": p, "diff": "@@" })).collect();
+            json!({ "changes": changes }).to_string()
+        };
+        assert_allow(eval("fileChange", &files(&[inside])));
+        assert_allow(eval("fileChange", &files(&[inside, "/Users/tester/Project/comos/.comos/worktrees/w1/b.rs"])));
+        assert_ask(eval("fileChange", &files(&[inside, outside])));
+        assert_ask(eval("fileChange", &files(&[inside, "/Users/tester/outside/b.txt"])));
+        assert_ask(eval(
+            "fileChange",
+            &json!({ "changes": [{ "kind": "update", "path": inside }, { "kind": "move_target", "path": outside }] }).to_string(),
+        ));
+        assert_ask(eval(
+            "fileChange",
+            &json!({ "changes": [{ "kind": "update", "path": inside }], "grantRoot": "/etc" }).to_string(),
+        ));
 
         // ACP edit kinds
         assert_allow(eval("edit", &json!({ "path": inside }).to_string()));
@@ -883,14 +1125,76 @@ mod tests {
     }
 
     #[test]
+    fn edit_tools_may_write_in_the_temp_dirs() {
+        let write = |path: &str| eval("Write", &json!({ "file_path": path }).to_string());
+        for path in [
+            "/tmp/a/b.sh",
+            "/private/tmp/a/b.sh",
+            "/var/folders/x/T/y",
+            "/private/var/folders/x/T/y",
+        ] {
+            for tool in ["Write", "Edit"] {
+                let got = eval(tool, &json!({ "file_path": path }).to_string());
+                assert_eq!(got, Decision::Allow("edit_in_temp".into()), "{path}");
+            }
+        }
+        for path in [
+            "/etc/hosts",
+            "~/.ssh/config",
+            "/tmp/../etc/passwd",
+            "/var/folders/../../etc/passwd",
+            "/tmpfile",
+            "~/.comos/config.toml",
+        ] {
+            assert_ask(write(path));
+        }
+        // Every file of a change has to be allowed.
+        let both = json!({ "changes": { "/tmp/a": {}, "/etc/hosts": {} } });
+        assert_ask(eval("fileChange", &both.to_string()));
+        // A home in a temp directory still keeps its ~/.comos, by any spelling.
+        let home = Path::new("/tmp/home");
+        for path in ["~/.comos/x", "/tmp/home/.comos/x", "../home/.comos/x"] {
+            let detail = json!({ "file_path": path }).to_string();
+            let cwd = Path::new("/tmp/work");
+            let got = decide_with_home(cwd, "Write", &detail, &default_hold(), Some(home));
+            assert!(
+                matches!(&got, Decision::Ask(why) if why.contains("~/.comos")),
+                "{path}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_link_out_of_the_temp_dirs_is_held() {
+        let dir = tempfile::Builder::new()
+            .tempdir_in("/tmp")
+            .expect("tempdir");
+        let link = |name: &str, to: &str| {
+            let at = dir.path().join(name);
+            std::os::unix::fs::symlink(to, &at).expect("symlink");
+            at
+        };
+        for path in [
+            link("etc", "/etc").join("hosts"),
+            link("hosts", "/etc/hosts"),
+            // Writing through a link to nothing creates its target.
+            link("dangling", "/etc/comos-no-such-file"),
+        ] {
+            assert_ask(eval("Write", &json!({ "file_path": path }).to_string()));
+        }
+        let plain = dir.path().join("new/file");
+        assert_allow(eval("Write", &json!({ "file_path": plain }).to_string()));
+    }
+
+    #[test]
     fn edit_tool_symlink_escape_and_macos_canonical_cwd() {
         let dir = tempfile::tempdir().expect("tempdir");
         let work = dir.path().join("work");
-        let outside = dir.path().join("outside");
+        // Not a temp directory, which a link may lead to.
+        let outside = Path::new("/etc");
         std::fs::create_dir_all(&work).expect("work");
-        std::fs::create_dir_all(&outside).expect("outside");
         let link = work.join("escape");
-        std::os::unix::fs::symlink(&outside, &link).expect("symlink");
+        std::os::unix::fs::symlink(outside, &link).expect("symlink");
 
         let hold = default_hold();
         // Normal new file inside worktree is allowed.
@@ -909,6 +1213,26 @@ mod tests {
             &hold,
             Some(test_home()),
         ));
+    }
+
+    #[test]
+    fn a_tool_in_allow_tools_is_allowed_by_its_exact_name() {
+        let allow = vec!["mcp__memoryos__commit_facts".to_owned()];
+        let decide_tool = |tool: &str, allow: &[String]| {
+            let detail = json!({ "facts": ["x"] }).to_string();
+            decide(test_cwd(), tool, &detail, &default_hold(), allow)
+        };
+        assert_eq!(
+            decide_tool("mcp__memoryos__commit_facts", &allow),
+            Decision::Allow("allowed_tool".into())
+        );
+        // Exactly: no prefix, no other case, no other tool of the same server.
+        assert_ask(decide_tool("mcp__memoryos__commit_facts_now", &allow));
+        assert_ask(decide_tool("mcp__memoryos__commit", &allow));
+        assert_ask(decide_tool("MCP__memoryos__commit_facts", &allow));
+        assert_ask(decide_tool("mcp__memoryos__recall_candidates", &allow));
+        // By default nothing is allowed by name.
+        assert_ask(decide_tool("mcp__memoryos__commit_facts", &[]));
     }
 
     #[test]

@@ -26,6 +26,7 @@ pub struct Codex {
     resume: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
+    mcp_off: Vec<String>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     thread: Option<String>,
@@ -36,6 +37,9 @@ pub struct Codex {
     backlog: Vec<Command>,
     turn: Turn,
     perms: HashMap<String, Value>,
+    /// The files of each file change under way, by item id: an approval request names only
+    /// the item.
+    changes: HashMap<String, Vec<Value>>,
     /// The thread's token total at the last `thread/tokenUsage/updated`.
     thread_tokens: Option<Usage>,
 }
@@ -48,6 +52,7 @@ impl Codex {
             resume: spec.resume.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
+            mcp_off: spec.user_mcp.off.clone(),
             next_id: 0,
             pending: HashMap::new(),
             thread: None,
@@ -57,6 +62,7 @@ impl Codex {
             backlog: Vec::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            changes: HashMap::new(),
             thread_tokens: None,
         }
     }
@@ -143,6 +149,27 @@ fn minus(a: &Usage, b: &Usage) -> Usage {
     }
 }
 
+/// The files a `fileChange` item touches, as `{path, kind}` and with the diff when `diffs`:
+/// its `changes` are `{path, kind: {type, move_path}, diff}`. A move's destination is a file
+/// of its own, so whoever decides sees it as a path.
+fn changed_files(changes: &[Value], diffs: bool) -> Vec<Value> {
+    let mut files = Vec::new();
+    for change in changes {
+        let mut file = json!({
+            "path": change.get("path"),
+            "kind": change.pointer("/kind/type").or_else(|| change.get("kind")),
+        });
+        if diffs && let Some(diff) = change.get("diff") {
+            file["diff"] = diff.clone();
+        }
+        files.push(file);
+        if let Some(to) = str_at(change, "/kind/move_path") {
+            files.push(json!({ "path": to, "kind": "move_target" }));
+        }
+    }
+    files
+}
+
 fn toml_str(v: &str) -> String {
     serde_json::to_string(v).unwrap_or_else(|_| format!("\"{v}\""))
 }
@@ -173,6 +200,9 @@ impl Protocol for Codex {
                 "-c".to_owned(),
                 r#"mcp_servers.comos.default_tools_approval_mode="approve""#.to_owned(),
             ]);
+        }
+        for name in &self.mcp_off {
+            a.extend(["-c".to_owned(), format!("mcp_servers.{name}.enabled=false")]);
         }
         a.push("app-server".to_owned());
         a
@@ -260,8 +290,27 @@ impl Protocol for Codex {
             }
             (Some(m), Some(id)) if m.ends_with("requestApproval") => {
                 let p = msg.get("params").cloned().unwrap_or(Value::Null);
-                let asked = p.get("command").or_else(|| p.get("reason")).unwrap_or(&p);
-                let (detail, full) = (compact(asked), text_of(asked));
+                // A file change request names its item, with a reason and a grant root that
+                // are often null (real run, 2026-11-30); the paths came in `item/started`.
+                let files = str_at(&p, "/itemId").and_then(|item| self.changes.get(item));
+                let (detail, full) = match files {
+                    Some(changes) if m == "item/fileChange/requestApproval" => {
+                        let asked = |diffs| {
+                            let mut asked = json!({ "changes": changed_files(changes, diffs) });
+                            for key in ["reason", "grantRoot"] {
+                                if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                                    asked[key] = v.clone();
+                                }
+                            }
+                            asked
+                        };
+                        (compact(&asked(false)), text_of(&asked(true)))
+                    }
+                    _ => {
+                        let asked = p.get("command").or_else(|| p.get("reason")).unwrap_or(&p);
+                        (compact(asked), text_of(asked))
+                    }
+                };
                 let request = format!("codex-{}", compact(&id));
                 self.perms.insert(request.clone(), id);
                 let tool = m
@@ -286,10 +335,18 @@ impl Protocol for Codex {
                         name: "command".into(),
                         detail: item.get("command").map(compact).unwrap_or_default(),
                     }),
-                    Some("fileChange") => out.event(Event::Tool {
-                        name: "file_change".into(),
-                        detail: String::new(),
-                    }),
+                    Some("fileChange") => {
+                        if let (Some(id), Some(changes)) = (
+                            str_at(&item, "/id"),
+                            item.get("changes").and_then(Value::as_array),
+                        ) {
+                            self.changes.insert(id.to_owned(), changes.clone());
+                        }
+                        out.event(Event::Tool {
+                            name: "file_change".into(),
+                            detail: String::new(),
+                        });
+                    }
                     Some("mcpToolCall") => out.event(Event::Tool {
                         name: format!(
                             "{}/{}",
@@ -302,6 +359,9 @@ impl Protocol for Codex {
                 }
             }
             (Some("item/completed"), None) => {
+                if let Some(id) = str_at(&msg, "/params/item/id") {
+                    self.changes.remove(id);
+                }
                 if str_at(&msg, "/params/item/type") == Some("agentMessage")
                     && let Some(t) = str_at(&msg, "/params/item/text")
                 {
@@ -434,6 +494,58 @@ mod tests {
                 (Outcome::Cancelled, String::new())
             ]
         );
+    }
+
+    /// `item/started` and the approval request of a real codex file change (2026-11-30): the
+    /// request has only the item id, a null reason and a null grant root.
+    #[test]
+    fn a_file_change_approval_names_the_files_of_its_item() {
+        let lines = captured(include_str!("../tests/fixtures/codex-file-change.jsonl"));
+        let [started, request] = &lines[..] else {
+            panic!("two lines");
+        };
+        assert_eq!(request["params"]["reason"], json!(null));
+        let approval = |steps: Vec<Step>| {
+            let mut p = Codex::new(&spec(AgentKind::Codex));
+            let mut all = ready();
+            all.push(Step::Cmd(Command::Prompt("edit".into())));
+            all.extend(steps);
+            let (_, events) = run(&mut p, all);
+            events
+                .into_iter()
+                .find_map(|e| match e {
+                    Event::ApprovalNeeded { tool, detail, full, .. } => Some((tool, detail, full)),
+                    _ => None,
+                })
+                .expect("an approval")
+        };
+        let (tool, detail, full) =
+            approval(vec![Step::Line(started.clone()), Step::Line(request.clone())]);
+        assert_eq!(tool, "fileChange");
+        assert_eq!(
+            detail,
+            r#"{"changes":[{"kind":"update","path":"/tmp/comos-w1/cx/cxproj/a.txt"},{"kind":"update","path":"/tmp/comos-w1/cx/outside/b.txt"}]}"#
+        );
+        // The whole request has the diffs as well.
+        let full: Value = serde_json::from_str(&full).expect("json");
+        assert_eq!(full["changes"][0]["path"], json!("/tmp/comos-w1/cx/cxproj/a.txt"));
+        assert_eq!(full["changes"][0]["diff"], json!("@@ -1 +1 @@\n-hello\n+goodbye\n"));
+        assert_eq!(full["changes"][1]["path"], json!("/tmp/comos-w1/cx/outside/b.txt"));
+
+        // A move names where the file goes, and a reason or grant root that is given stays.
+        let moved = json!({ "method": "item/started", "params": { "item": { "type": "fileChange", "id": "i1",
+            "changes": [{ "path": "/w/a", "kind": { "type": "update", "move_path": "/etc/b" }, "diff": "" }] } } });
+        let asks = json!({ "id": 5, "method": "item/fileChange/requestApproval",
+            "params": { "itemId": "i1", "reason": "outside the workspace", "grantRoot": "/etc" } });
+        let (_, detail, _) = approval(vec![Step::Line(moved), Step::Line(asks.clone())]);
+        assert_eq!(
+            detail,
+            r#"{"changes":[{"kind":"update","path":"/w/a"},{"kind":"move_target","path":"/etc/b"}],"grantRoot":"/etc","reason":"outside the workspace"}"#
+        );
+
+        // Without the item, the request is shown as before: its reason.
+        let (_, detail, full) = approval(vec![Step::Line(asks)]);
+        assert_eq!((detail.as_str(), full.as_str()), ("outside the workspace", "outside the workspace"));
     }
 
     #[test]

@@ -23,6 +23,23 @@ impl Mcp {
         Self::spawn(cmd, home, cwd)
     }
 
+    /// The `comos mcp` an agent running as `worker` starts: from its own config, which names
+    /// no project and passes only the worker's inherited environment, or with `endpoint` as
+    /// well, as the driver's own MCP config does.
+    pub fn start_in_worker(
+        home: &Path,
+        kind: &str,
+        cwd: &Path,
+        worker: &str,
+        endpoint: Option<&str>,
+    ) -> Mcp {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        cmd.args(["mcp", "--kind", kind]);
+        let mut env = vec![("COMOS_WORKER", worker), ("COMOS_MANAGED", "1")];
+        env.extend(endpoint.map(|e| ("COMOS_ENDPOINT", e)));
+        Self::spawn_with(cmd, home, cwd, &env)
+    }
+
     /// Like `start`, but with a shell between this process and `comos mcp`, as an agent that
     /// runs its MCP servers through a shell would have.
     pub fn start_under_shell(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {
@@ -33,12 +50,19 @@ impl Mcp {
         Self::spawn(cmd, home, cwd)
     }
 
-    fn spawn(mut cmd: Command, home: &Path, cwd: &Path) -> Mcp {
+    fn spawn(cmd: Command, home: &Path, cwd: &Path) -> Mcp {
+        Self::spawn_with(cmd, home, cwd, &[])
+    }
+
+    fn spawn_with(mut cmd: Command, home: &Path, cwd: &Path, env: &[(&str, &str)]) -> Mcp {
         let mut child = cmd
             .current_dir(cwd)
             .env("COMOS_HOME", home)
             .env_remove("COMOS_ENDPOINT")
             .env_remove("COMOS_HOPS")
+            // A session's server is no worker's, even when the tests run in a worker's shell.
+            .env_remove("COMOS_WORKER")
+            .envs(env.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -97,11 +121,14 @@ impl Mcp {
         }
     }
 
-    /// Call a tool and return its structured result, failing the test on a tool error.
+    /// Call a tool and return its result (the JSON in its text content), failing the test on a
+    /// tool error.
     pub fn tool(&mut self, name: &str, args: Value) -> Value {
         let r = self.request("tools/call", json!({ "name": name, "arguments": args }));
         assert_ne!(r["isError"], json!(true), "{name}: {r}");
-        r["structuredContent"].clone()
+        assert!(r.get("structuredContent").is_none(), "{name}: sent twice: {r}");
+        let text = r["content"][0]["text"].as_str().expect("text content");
+        serde_json::from_str(text).unwrap_or_else(|e| panic!("{name}: not json ({e}): {text}"))
     }
 }
 
@@ -157,4 +184,11 @@ fn process_alive(pid: &str) -> bool {
         .args(["-0", pid])
         .status()
         .is_ok_and(|s| s.success())
+}
+
+/// Write an executable script, such as a stand-in agent CLI for `[programs]`.
+pub fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 }

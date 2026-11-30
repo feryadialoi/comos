@@ -81,7 +81,11 @@ pub struct LimitsRow {
     pub max_workers_per_supervisor: usize,
     pub max_workers: usize,
     pub subtree_token_budget: Option<u64>,
-    /// With a budget, root supervisor -> the tokens its subtree has used.
+    /// `day` when the budget is of the tokens since local midnight. A daemon from before the
+    /// daily budget says nothing, and counts all of them.
+    #[serde(default)]
+    pub budget_window: Option<String>,
+    /// With a budget, root supervisor -> the tokens its subtree has used in that window.
     #[serde(default)]
     pub subtree_tokens: HashMap<String, u64>,
 }
@@ -161,6 +165,8 @@ pub struct History {
     open: HashSet<String>,
     /// When the current task started.
     pub task_started: Option<i64>,
+    /// When the current task's done check began.
+    check_started: Option<i64>,
     /// Tokens of the latest turns, oldest first.
     pub turns: VecDeque<u64>,
     /// The latest done check: its task, and its result once it has ended.
@@ -205,6 +211,7 @@ impl History {
             "started" => {
                 self.current = event.task.clone();
                 self.task_started = Some(at);
+                self.check_started = None;
                 self.open.clear();
                 self.enter(at, Phase::Busy);
             }
@@ -213,6 +220,7 @@ impl History {
             }
             "checking" => {
                 self.check = event.task.clone().map(|t| (t, None));
+                self.check_started = Some(at);
                 self.open.clear();
                 self.enter(at, Phase::Busy);
             }
@@ -435,11 +443,13 @@ impl Shown {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum View {
     Tree,
     Graph,
     Timeline,
+    /// The `stats` report of the last hour.
+    Stats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -506,6 +516,9 @@ pub struct Update {
     pub tools: Vec<FeedEvent>,
     /// New events of the watched task: its id, whether they start over, and the events.
     pub watched: Option<(String, bool, Vec<FeedEvent>)>,
+    /// The `stats` report of the last hour, when the stats view asked for it and the daemon
+    /// has it.
+    pub stats: Option<serde_json::Value>,
 }
 
 pub struct App {
@@ -528,6 +541,8 @@ pub struct App {
     /// The task whose events were read last, and those events.
     watched: Option<(String, VecDeque<FeedEvent>)>,
     pub view: View,
+    /// The `stats` report last read, for the stats view.
+    pub stats: Option<serde_json::Value>,
     pub selected: Option<NodeId>,
     pub collapsed: HashSet<NodeId>,
     pub detail_open: bool,
@@ -567,6 +582,7 @@ impl App {
             held: HashMap::new(),
             watched: None,
             view: View::Tree,
+            stats: None,
             selected: None,
             collapsed: HashSet::new(),
             detail_open: true,
@@ -588,6 +604,9 @@ impl App {
         self.link = Link::Online;
         self.workers = update.workers;
         self.limits = update.limits;
+        if update.stats.is_some() {
+            self.stats = update.stats;
+        }
         self.peer_models = update
             .peers
             .into_iter()
@@ -702,12 +721,14 @@ impl App {
 
     /// With a budget, what the focused subtree has used and may use. The daemon counts it from
     /// the root of the chain, which is the focused supervisor unless its own record is gone.
-    pub fn focus_budget(&self) -> Option<(u64, u64)> {
+    /// The last says whether both are of today only.
+    pub fn focus_budget(&self) -> Option<(u64, u64, bool)> {
         let limits = self.limits.as_ref()?;
         let budget = limits.subtree_token_budget?;
         let (worker, _) = *self.focus_cards().first()?;
         let used = limits.subtree_tokens.get(&worker.root).copied();
-        Some((used.unwrap_or(0), budget))
+        let daily = limits.budget_window.as_deref() == Some("day");
+        Some((used.unwrap_or(0), budget, daily))
     }
 
     pub fn selected_worker(&self) -> Option<&WorkerRow> {
@@ -774,6 +795,28 @@ impl App {
                 millis(&task.created_at)
             })?;
         Some((now - started).max(0))
+    }
+
+    /// How long the worker has been in the state it shows, in milliseconds: busy since its
+    /// turn began, checking since the check began, waiting since it began to wait. `None` in
+    /// any other state, and where the events do not say.
+    pub fn state_age(&self, w: &WorkerRow, now: i64) -> Option<i64> {
+        let current = w.current_task.as_ref()?;
+        let history = self.history.get(&w.name)?;
+        if history.current.as_ref() != Some(current) {
+            return None;
+        }
+        let since = match self.shown(w) {
+            Shown::Busy => history.task_started,
+            Shown::Checking => history.check_started,
+            Shown::Waiting => history
+                .segments
+                .last()
+                .filter(|(_, phase)| *phase == Phase::Waiting)
+                .map(|(at, _)| *at),
+            _ => None,
+        }?;
+        Some((now - since).max(0))
     }
 
     /// The worker whose task this worker's newest handed-over task came from.
@@ -868,14 +911,28 @@ impl App {
         self.tree.find(&NodeId::Supervisor(supervisor))
     }
 
-    /// The focused workers, parents before their children, each with the worker above it.
+    /// The focused workers, each with the worker above it: depth first, parents before their
+    /// children, siblings in spawn order with the exited ones last.
     pub fn focus_cards(&self) -> Vec<(&WorkerRow, Option<&str>)> {
         let Some(root) = self.focus_root() else {
             return Vec::new();
         };
-        self.tree
-            .descendants(root)
-            .into_iter()
+        let exited = |at: &usize| {
+            let worker = self.worker(self.tree.nodes[*at].id.name());
+            worker.is_some_and(|w| w.state == "exited")
+        };
+        let under = |at: usize| {
+            let mut children = self.tree.nodes[at].children.clone();
+            children.sort_by_key(exited);
+            children.into_iter().rev()
+        };
+        let mut stack: Vec<usize> = under(root).collect();
+        let order = std::iter::from_fn(|| {
+            let next = stack.pop()?;
+            stack.extend(under(next));
+            Some(next)
+        });
+        order
             .filter_map(|at| {
                 let node = &self.tree.nodes[at];
                 let parent = match &self.tree.nodes[node.parent?].id {
@@ -883,6 +940,20 @@ impl App {
                     NodeId::Supervisor(_) => None,
                 };
                 Some((self.worker(node.id.name())?, parent))
+            })
+            .collect()
+    }
+
+    /// How many workers are above each of the focused cards, in their order.
+    pub fn focus_depths(&self) -> Vec<usize> {
+        let mut depths: HashMap<&str, usize> = HashMap::new();
+        self.focus_cards()
+            .into_iter()
+            .map(|(worker, parent)| {
+                let above = parent.and_then(|p| depths.get(p));
+                let depth = above.map_or(0, |d| d + 1);
+                depths.insert(&worker.name, depth);
+                depth
             })
             .collect()
     }
@@ -1005,7 +1076,7 @@ impl App {
                 .map(id)
                 .filter(|n| matches!(n, NodeId::Worker(_)))
                 .collect(),
-            View::Tree | View::Graph => layout::visible(&self.tree, &self.collapsed)
+            View::Tree | View::Graph | View::Stats => layout::visible(&self.tree, &self.collapsed)
                 .into_iter()
                 .map(id)
                 .collect(),
@@ -1126,7 +1197,8 @@ impl App {
                 let at = listed.iter().position(|id| Some(id) == self.selected.as_ref());
                 if let Some(at) = at {
                     let down = key == KeyCode::Down;
-                    let next = layout::grid_step(at, listed.len(), self.per_row, down);
+                    let slots = layout::focus_slots(&self.focus_depths(), self.per_row);
+                    let next = layout::focus_step(&slots, at, down);
                     self.selected = listed.get(next).cloned();
                 }
             }
@@ -1280,10 +1352,11 @@ impl App {
         }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Char(view @ ('g' | 'w' | 't')) if self.focus.is_none() => {
+            KeyCode::Char(view @ ('g' | 'w' | 't' | 's')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
                     't' => View::Timeline,
+                    's' => View::Stats,
                     _ => View::Tree,
                 };
                 self.keep_selection();
@@ -1310,7 +1383,9 @@ impl App {
                 self.keep_selection();
             }
             // The graph needs the arrows to move, so it folds with the space bar.
-            KeyCode::Char(' ') if self.focus.is_none() && self.view != View::Timeline => {
+            KeyCode::Char(' ')
+                if self.focus.is_none() && matches!(self.view, View::Tree | View::Graph) =>
+            {
                 if let Some(at) = self.selected_node() {
                     let node = &self.tree.nodes[at];
                     if !self.collapsed.remove(&node.id) && !node.children.is_empty() {
@@ -1653,6 +1728,40 @@ pub mod tests {
         // The change in force when the window opens stays.
         h.prune(ms(65));
         assert_eq!(h.segments, [(ms(60), Phase::Gone), (ms(70), Phase::Idle)]);
+    }
+
+    #[test]
+    fn a_state_is_timed_from_when_the_worker_entered_it() {
+        let mut app = app(
+            vec![running(worker("w", "human", 0), "t1", "busy")],
+            vec![],
+        );
+        // Without the events nothing says when the state began.
+        assert_eq!(app.state_age(&app.workers[0], ms(100)), None);
+
+        let mut history = History::default();
+        let mut after = |app: &mut App, secs: i64, state: &str, kind: &str, data: Value| {
+            history.apply(&event(secs, secs, "w", "t1", kind, data));
+            app.history.insert("w".into(), std::mem::take(&mut history));
+            app.workers[0].state = state.into();
+            let age = app.state_age(&app.workers[0], ms(100));
+            history = app.history.remove("w").expect("history");
+            age.map(|ms| ms / 1000)
+        };
+        let ask = |id: &str| json!({ "request_id": id });
+        let waits = "awaiting_approval";
+        let mut at_step = |secs, state, kind, data| after(&mut app, secs, state, kind, data);
+        assert_eq!(at_step(10, "busy", "started", json!({})), Some(90));
+        assert_eq!(at_step(20, waits, "approval_needed", ask("r1")), Some(80));
+        // A second request does not start the wait again, nor does one of two answers.
+        assert_eq!(at_step(30, waits, "approval_needed", ask("r2")), Some(80));
+        assert_eq!(at_step(40, waits, "approval_answered", ask("r1")), Some(80));
+        // Busy counts from the start of the turn, not from the last answer.
+        assert_eq!(at_step(50, "busy", "approval_answered", ask("r2")), Some(90));
+        assert_eq!(at_step(60, waits, "approval_needed", ask("r3")), Some(40));
+        assert_eq!(at_step(70, "busy", "approval_answered", ask("r3")), Some(90));
+        assert_eq!(at_step(78, "checking", "checking", json!({})), Some(22));
+        assert_eq!(at_step(90, "idle", "turn_ended", json!({})), None);
     }
 
     #[test]
@@ -2014,12 +2123,14 @@ pub mod tests {
         app.selected = Some(NodeId::Worker("claude.p.w1".into()));
         press(&mut app, KeyCode::Char('f'), 0);
         app.per_row = 2;
-        // claude codex / pi agy
+        // claude / codex / pi / agy, each on a row of its own as they are one subtree
         for (key, on) in [
             (KeyCode::Right, "codex.p.w1"),
+            (KeyCode::Down, "pi.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
             (KeyCode::Left, "pi.p.w1"),
+            (KeyCode::Up, "codex.p.w1"),
             (KeyCode::Up, "claude.p.w1"),
             (KeyCode::Up, "claude.p.w1"),
             (KeyCode::Left, "claude.p.w1"),
@@ -2050,6 +2161,7 @@ pub mod tests {
                 to: "pi".into()
             })
         );
+        press(&mut app, KeyCode::Down, 0);
         press(&mut app, KeyCode::Down, 0);
         assert_eq!(
             press(&mut app, KeyCode::Char('d'), 10_000),

@@ -6,6 +6,12 @@
 //! `--permission-prompt-tool stdio` a gated tool call arrives as a `can_use_tool` control request
 //! (`--permission-prompts host` alone denied it without asking). A user message sent mid-turn is
 //! queued until the turn ends, so steering interrupts first.
+//!
+//! Checked on 2026-11-30 (2.1.332): when a command left in the background ends, the CLI starts
+//! a turn of its own, whose `result` has `origin.kind` `task-notification`. A user message sent
+//! meanwhile is either taken into that turn, at its next tool result, or run after it. With
+//! `--replay-user-messages` each is echoed (`isReplay`) when it is taken up, so such a `result`
+//! that comes before the echo is not the answer to it.
 
 use std::collections::HashMap;
 
@@ -17,6 +23,7 @@ pub struct Claude {
     model: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
+    user_mcp: Option<std::path::PathBuf>,
     resume: Option<String>,
     session: Option<String>,
     ready: bool,
@@ -27,6 +34,8 @@ pub struct Claude {
     perms: HashMap<String, Value>,
     /// `total_cost_usd` of the last `result`: it sums the whole session.
     session_cost: f64,
+    /// Messages written that the CLI has not echoed as taken up.
+    unseen: Vec<String>,
 }
 
 impl Claude {
@@ -35,6 +44,7 @@ impl Claude {
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
+            user_mcp: spec.user_mcp.config.clone(),
             resume: spec.resume.clone(),
             session: None,
             ready: false,
@@ -43,11 +53,17 @@ impl Claude {
             next: 0,
             perms: HashMap::new(),
             session_cost: 0.0,
+            unseen: Vec::new(),
         }
     }
 
     fn user(&mut self, text: String, out: &mut Out) {
         self.turn.start();
+        self.send(text, out);
+    }
+
+    fn send(&mut self, text: String, out: &mut Out) {
+        self.unseen.push(text.clone());
         out.write(json!({
             "type": "user",
             "message": { "role": "user", "content": text },
@@ -131,8 +147,11 @@ impl Protocol for Claude {
             "--output-format",
             "stream-json",
             "--verbose",
+            "--replay-user-messages",
             "--permission-prompt-tool",
             "stdio",
+            // None of the user's, plugins' or claude.ai's servers: only those given here.
+            "--strict-mcp-config",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -156,6 +175,9 @@ impl Protocol for Claude {
             }}});
             a.extend(["--mcp-config".into(), cfg.to_string()]);
             a.extend(["--allowedTools".into(), "mcp__comos".into()]);
+        }
+        if let Some(file) = &self.user_mcp {
+            a.extend(["--mcp-config".into(), file.display().to_string()]);
         }
         a
     }
@@ -229,6 +251,17 @@ impl Protocol for Claude {
                     });
                 }
             }
+            Some("user") if msg.get("isReplay") == Some(&Value::Bool(true)) => {
+                let content = msg.pointer("/message/content").and_then(Value::as_str);
+                let seen = self.unseen.iter().position(|m| Some(m.as_str()) == content);
+                if let Some(seen) = seen {
+                    self.unseen.remove(seen);
+                    // The interrupt that came before this ended another turn.
+                    if self.turn.cancelling && self.turn.after.is_none() {
+                        self.interrupt(out);
+                    }
+                }
+            }
             Some("result") => {
                 let failed = msg
                     .get("is_error")
@@ -236,6 +269,19 @@ impl Protocol for Claude {
                     .unwrap_or(false);
                 let text = str_at(&msg, "/result").unwrap_or("").to_owned();
                 let usage = self.turn_usage(&msg);
+                let own = str_at(&msg, "/origin/kind") == Some("task-notification");
+                if own && !self.unseen.is_empty() {
+                    // The CLI's own turn ended with our message still to be answered.
+                    Usage::merge(&mut self.turn.usage, usage);
+                    // A steer interrupted that turn: it goes after the message it steers.
+                    if let Some(steer) = self.turn.after.take() {
+                        self.turn.cancelling = false;
+                        self.send(steer, out);
+                    }
+                    return;
+                }
+                // Nothing written is still to come once the turn it was for has ended.
+                self.unseen.clear();
                 // An interrupted turn ends with is_error: true; it was cancelled, not failed.
                 let outcome = match (self.turn.cancelling, failed) {
                     (true, _) => Outcome::Cancelled,
@@ -385,6 +431,111 @@ mod tests {
             })
             .collect();
         assert_eq!(ends, vec![Outcome::Done, Outcome::Cancelled]);
+    }
+
+    fn ready() -> Step {
+        Step::Line(
+            json!({ "type": "control_response", "response": { "subtype": "success", "request_id": "comos-init", "response": {} } }),
+        )
+    }
+
+    /// The echo of a message the CLI has taken up, as a real run sends it.
+    fn taken_up(text: &str) -> Step {
+        Step::Line(
+            json!({ "type": "user", "isReplay": true, "message": { "role": "user", "content": text } }),
+        )
+    }
+
+    /// The end of a turn the CLI started itself, or of one our message was taken into.
+    fn own_result(text: &str) -> Step {
+        Step::Line(
+            json!({ "type": "result", "subtype": "success", "is_error": false, "result": text,
+            "origin": { "kind": "task-notification", "producer": "session-task" } }),
+        )
+    }
+
+    fn result(text: &str) -> Step {
+        Step::Line(
+            json!({ "type": "result", "subtype": "success", "is_error": false, "result": text }),
+        )
+    }
+
+    fn ends(events: &[Event]) -> Vec<(Outcome, &str)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::TurnEnded { outcome, text, .. } => Some((*outcome, text.as_str())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Both orders seen in real runs.
+    #[test]
+    fn the_end_of_the_clis_own_turn_does_not_end_a_prompt_it_has_not_taken_up() {
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let prompt = || Step::Cmd(Command::Prompt("next".into()));
+        // Run after the CLI's own turn.
+        let (_, events) = run(
+            &mut p,
+            vec![
+                ready(),
+                prompt(),
+                own_result("a poem"),
+                taken_up("next"),
+                result("SECOND"),
+            ],
+        );
+        assert_eq!(ends(&events), [(Outcome::Done, "SECOND")]);
+        // Taken into it: its one result is the answer.
+        let (_, events) = run(&mut p, vec![prompt(), taken_up("next"), own_result("both")]);
+        assert_eq!(ends(&events), [(Outcome::Done, "both")]);
+    }
+
+    #[test]
+    fn a_cancel_or_steer_that_hits_the_clis_own_turn_still_reaches_the_prompt() {
+        let interrupts = |writes: &[Value]| {
+            let sent = writes
+                .iter()
+                .filter(|w| w["request"]["subtype"] == json!("interrupt"));
+            sent.count()
+        };
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let (writes, events) = run(
+            &mut p,
+            vec![
+                ready(),
+                Step::Cmd(Command::Prompt("next".into())),
+                Step::Cmd(Command::Cancel),
+                own_result(""),
+                taken_up("next"),
+                result(""),
+            ],
+        );
+        assert_eq!(interrupts(&writes), 2, "{writes:?}");
+        assert_eq!(ends(&events), [(Outcome::Cancelled, "")]);
+
+        let mut p = Claude::new(&spec(AgentKind::Claude));
+        let (writes, events) = run(
+            &mut p,
+            vec![
+                ready(),
+                Step::Cmd(Command::Prompt("next".into())),
+                Step::Cmd(Command::Steer("faster".into())),
+                own_result(""),
+                taken_up("next"),
+                taken_up("faster"),
+                result("done"),
+            ],
+        );
+        assert_eq!(interrupts(&writes), 1, "{writes:?}");
+        let said: Vec<_> = writes
+            .iter()
+            .filter(|w| w["type"] == json!("user"))
+            .map(|w| w["message"]["content"].clone())
+            .collect();
+        assert_eq!(said, [json!("next"), json!("faster")]);
+        assert_eq!(ends(&events), [(Outcome::Done, "done")]);
     }
 
     #[test]

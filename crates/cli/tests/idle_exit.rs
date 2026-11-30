@@ -203,7 +203,8 @@ async fn idle_daemon_stays_up_for_live_worker_and_running_wake() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[programs]\npi = \"{s}\"\nclaude = \"{s}\"\n",
+            // warm_s = 0: the script is a headless CLI only, and this is about a one-shot wake.
+            "[wake]\nwarm_s = 0\n[programs]\npi = \"{s}\"\nclaude = \"{s}\"\n",
             s = script.display()
         ),
     )

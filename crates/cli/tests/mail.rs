@@ -130,3 +130,69 @@ fn task_mail_arrives_on_the_task_thread() {
         "{text}"
     );
 }
+
+/// A final text over the mail cap is cut in the mail, with a pointer; the task keeps all of it.
+/// The worker is a script that speaks Claude's stream-json: it answers the `initialize`
+/// request, ends every turn with 6000 characters, and stays up until its stdin closes.
+#[test]
+fn a_long_final_text_is_cut_in_the_mail_and_whole_in_the_task() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let worker_cli = dir.path().join("long.sh");
+    common::write_script(
+        &worker_cli,
+        r#"#!/bin/sh
+long=$(head -c 6000 /dev/zero | tr '\0' 'x')
+while IFS= read -r line; do
+  case "$line" in
+    *comos-init*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init","response":{}}}' ;;
+    *'"type":"user"'*) echo "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"$long\"}" ;;
+  esac
+done
+"#,
+    );
+    let (home, mut sup) = supervisor(
+        dir.path(),
+        &format!(
+            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            worker_cli.display()
+        ),
+    );
+    let _guard = DaemonGuard::new(&home);
+    let worker = sup.tool("comos_spawn", json!({ "kind": "claude" }))["name"]
+        .as_str()
+        .expect("worker name")
+        .to_owned();
+    let task = sup.tool(
+        "comos_dispatch",
+        json!({ "worker": worker, "prompt": "write a lot" }),
+    )["task"]
+        .clone();
+    let id = task.as_str().expect("task id");
+
+    let text = mail(&mut sup, &task, &worker);
+    assert_eq!(text.chars().count(), 2000, "{text}");
+    assert!(
+        text.starts_with(&format!("task {id} on {worker}: done\nxxx")),
+        "{text}"
+    );
+    // The body only: the worker's name comes from a random temp dir and may hold an x.
+    let body = text.split_once('\n').map_or("", |(_, b)| b);
+    let kept = body.matches('x').count();
+    assert!(
+        text.ends_with(&format!(
+            "x\n(cut, {} more characters: comos_watch {id})",
+            6000 - kept
+        )),
+        "{text}"
+    );
+
+    // The pointer holds: comos_watch has the whole final text.
+    let watched = sup.tool("comos_watch", json!({ "task": task, "since": 0 }));
+    let ended = watched["events"]
+        .as_array()
+        .and_then(|e| e.iter().find(|e| e["kind"] == "turn_ended"))
+        .expect("turn_ended event");
+    assert_eq!(ended["data"]["text"], json!("x".repeat(6000)));
+    assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
+    sup.tool("comos_kill", json!({ "worker": worker }));
+}

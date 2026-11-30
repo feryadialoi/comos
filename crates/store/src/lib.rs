@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use comos_proto::{AgentKind, Envelope};
+use comos_proto::{AgentKind, AskState, Envelope, MessageKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -50,6 +50,12 @@ pub struct StoredMessage {
     pub envelope: Envelope,
     pub to_endpoint: String,
     pub read: bool,
+    /// An ask's delivery state (DESIGN.md section 5.1); none for other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<AskState>,
+    /// The answerer's latest progress line on an open ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
 }
 
 /// One unit of work dispatched to a worker. DESIGN.md section 9.3.
@@ -173,6 +179,26 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     })
 }
 
+/// When a measure ended, as SQL over a `metrics` row, NULL while it has not: an ask when it was
+/// answered, an approval when it was answered, a wake or task when it ended. A tell, a reply
+/// and a refusal never end, so they count by their start. The same text as the expression of
+/// the `metrics_end` index, so that index serves it.
+const METRIC_END: &str = "CASE kind WHEN 'message' THEN json_extract(data, '$.replied') WHEN 'approval' THEN json_extract(data, '$.answered') ELSE json_extract(data, '$.ended') END";
+
+/// One measured thing, for `comos stats` (DESIGN.md section 16.4): a message, a wake, a task,
+/// an approval or a refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metric {
+    pub kind: String,
+    /// The message, ask, task or request it is of.
+    pub id: String,
+    /// When it began (created, queued, asked), in Unix milliseconds.
+    pub at: i64,
+    /// What it was and its later times, in Unix milliseconds. A time that has not come is
+    /// absent.
+    pub data: serde_json::Value,
+}
+
 pub struct NewEndpoint<'a> {
     pub kind: AgentKind,
     pub project: &'a str,
@@ -222,7 +248,9 @@ CREATE TABLE IF NOT EXISTS messages (
     thread      TEXT NOT NULL,
     to_endpoint TEXT NOT NULL,
     read_at     TEXT,
-    envelope    TEXT NOT NULL
+    envelope    TEXT NOT NULL,
+    state       TEXT,
+    progress    TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_endpoint, read_at);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread);
@@ -241,7 +269,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL,
     handoff     TEXT,
     handed_from TEXT,
-    root        TEXT
+    root        TEXT,
+    usage_at    INTEGER
 );
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -265,6 +294,16 @@ CREATE TABLE IF NOT EXISTS hosts (
     paired_at   TEXT NOT NULL,
     control     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS metrics (
+    seq  INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    id   TEXT NOT NULL,
+    at   INTEGER NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS metrics_id ON metrics (kind, id);
+CREATE INDEX IF NOT EXISTS metrics_at ON metrics (at);
+CREATE INDEX IF NOT EXISTS metrics_end ON metrics ((CASE kind WHEN 'message' THEN json_extract(data, '$.replied') WHEN 'approval' THEN json_extract(data, '$.answered') ELSE json_extract(data, '$.ended') END));
 CREATE TABLE IF NOT EXISTS outbox (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     id       TEXT NOT NULL UNIQUE,
@@ -298,12 +337,20 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "lineage", "TEXT")?;
     add("tasks", "root", "TEXT")?;
     add("endpoints", "model", "TEXT")?;
+    add("tasks", "usage_at", "INTEGER")?;
+    add("messages", "state", "TEXT")?;
+    add("messages", "progress", "TEXT")?;
     Ok(())
 }
 
 fn ts(t: OffsetDateTime) -> Result<String> {
     t.format(&Rfc3339)
         .map_err(|e| StoreError::Invalid(e.to_string()))
+}
+
+/// A time as the integer columns keep it: milliseconds since the Unix epoch.
+pub fn unix_ms(t: OffsetDateTime) -> i64 {
+    (t.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 fn parse_ts(s: &str) -> rusqlite::Result<OffsetDateTime> {
@@ -619,10 +666,16 @@ impl Store {
         Ok(n == 1)
     }
 
-    pub fn set_task_usage(&self, id: Uuid, usage: &serde_json::Value) -> Result<()> {
+    /// Store the usage of a task's turn, which ended at `at`.
+    pub fn set_task_usage(
+        &self,
+        id: Uuid,
+        usage: &serde_json::Value,
+        at: OffsetDateTime,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE tasks SET usage = ?2 WHERE id = ?1",
-            params![id.to_string(), usage.to_string()],
+            "UPDATE tasks SET usage = ?2, usage_at = ?3 WHERE id = ?1",
+            params![id.to_string(), usage.to_string(), unix_ms(at)],
         )?;
         Ok(())
     }
@@ -637,15 +690,28 @@ impl Store {
         Ok(())
     }
 
-    /// Every token of the tasks under the root supervisor `root`, the cached ones too.
-    pub fn root_tokens(&self, root: &str) -> Result<u64> {
+    /// The root recorded by [`Store::set_task_root`], if the task has one.
+    pub fn task_root(&self, id: Uuid) -> Result<Option<String>> {
+        let root = self.conn.query_row(
+            "SELECT root FROM tasks WHERE id = ?1",
+            params![id.to_string()],
+            |r| r.get(0),
+        );
+        Ok(root.optional()?.flatten())
+    }
+
+    /// Every token of the tasks under the root supervisor `root`, the cached ones too: of the
+    /// turns that ended at `since` or later, or of all with no `since`. A turn stored before
+    /// usage kept its end time counts only with no `since`.
+    pub fn root_tokens(&self, root: &str, since: Option<OffsetDateTime>) -> Result<u64> {
         let total: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(
                 COALESCE(json_extract(usage, '$.input_tokens'), 0)
                 + COALESCE(json_extract(usage, '$.output_tokens'), 0)
                 + COALESCE(json_extract(usage, '$.cached_tokens'), 0)), 0)
-             FROM tasks WHERE root = ?1 AND usage IS NOT NULL",
-            params![root],
+             FROM tasks WHERE root = ?1 AND usage IS NOT NULL
+               AND (?2 IS NULL OR usage_at >= ?2)",
+            params![root, since.map(unix_ms)],
             |r| r.get(0),
         )?;
         Ok(u64::try_from(total).unwrap_or(0))
@@ -674,8 +740,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// The tasks given to a worker named `worker` that have usage stored, oldest first.
+    pub fn tasks_with_usage(&self, worker: &str) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM tasks WHERE worker = ?1 AND usage IS NOT NULL ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![worker], task_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
+        // No event records these ends, so their measures are ended here.
+        self.conn.execute(
+            "UPDATE metrics SET data = json_patch(?1, data) WHERE kind = 'task' AND id IN
+                (SELECT id FROM tasks WHERE state IN ('running', 'awaiting_approval'))",
+            params![serde_json::json!({ "ended": unix_ms(now), "outcome": "failed" }).to_string()],
+        )?;
         Ok(self.conn.execute(
             "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
              WHERE state IN ('running', 'awaiting_approval')",
@@ -749,12 +832,166 @@ impl Store {
         Ok(rows)
     }
 
-    pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
+    /// Begin measuring `id` of `kind` at `at`. Does nothing when it is measured already.
+    pub fn metric_start(
+        &self,
+        kind: &str,
+        id: &str,
+        at: OffsetDateTime,
+        data: &serde_json::Value,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL",
+            "INSERT OR IGNORE INTO metrics (kind, id, at, data) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, id, unix_ms(at), data.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Add the fields of `more` to what is measured of `id`. A field that is there stays, so
+    /// the first of two times is kept. Does nothing when `id` is not measured.
+    pub fn metric_add(&self, kind: &str, id: &str, more: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE metrics SET data = json_patch(?3, data) WHERE kind = ?1 AND id = ?2",
+            params![kind, id, more.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// What is in the window from `since` on, oldest first: what ended at `since` or later
+    /// (see [`METRIC_END`]), and what has not ended and began at `since` or later.
+    pub fn metrics_since(&self, since: OffsetDateTime) -> Result<Vec<Metric>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT kind, id, at, data, seq FROM metrics WHERE at >= ?1 AND ({METRIC_END}) IS NULL
+             UNION ALL
+             SELECT kind, id, at, data, seq FROM metrics WHERE ({METRIC_END}) >= ?1
+             ORDER BY at, seq"
+        ))?;
+        let rows = stmt
+            .query_map(params![unix_ms(since)], |r| {
+                let data: String = r.get(3)?;
+                Ok(Metric {
+                    kind: r.get(0)?,
+                    id: r.get(1)?,
+                    at: r.get(2)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// Delete at most `batch` of the measures that began before `before`, oldest first, and
+    /// say how many went. Nothing else is touched: task events are kept.
+    pub fn prune_metrics(&self, before: OffsetDateTime, batch: u32) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM metrics WHERE seq IN
+                (SELECT seq FROM metrics WHERE at < ?1 ORDER BY at, seq LIMIT ?2)",
+            params![unix_ms(before), batch],
+        )?)
+    }
+
+    pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
+        self.metric_add(
+            "message",
+            &id.to_string(),
+            &serde_json::json!({ "read": unix_ms(now) }),
+        )?;
+        self.conn.execute(
+            &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1 AND read_at IS NULL"),
             params![id.to_string(), ts(now)?],
         )?;
         Ok(())
+    }
+
+    /// Move an ask to `next` if that is a step forward (DESIGN.md section 5.1). Returns whether
+    /// it moved: false for an unknown id, a message that is no ask, or a step back.
+    pub fn set_state(&self, id: Uuid, next: AskState) -> Result<bool> {
+        let current: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT state FROM messages WHERE id = ?1",
+                params![id.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(Some(current)) = current else {
+            return Ok(false);
+        };
+        let current: AskState = current
+            .parse()
+            .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?;
+        if !current.advances_to(next) {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "UPDATE messages SET state = ?2 WHERE id = ?1",
+            params![id.to_string(), next.as_str()],
+        )?;
+        Ok(true)
+    }
+
+    /// Set the progress line of an open ask. Returns false for an unknown id, a message that
+    /// is no ask, or an ask that has ended.
+    pub fn set_progress(&self, id: Uuid, text: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE messages SET progress = ?2
+             WHERE id = ?1 AND state IN ('queued', 'delivered', 'read')",
+            params![id.to_string(), text],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// End an open ask at its deadline: `failed`, and its unread copy withdrawn (marked read,
+    /// so no inbox, wait or nudge hands it over). Returns false if it had ended already.
+    pub fn withdraw(&self, id: Uuid, now: OffsetDateTime) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE messages SET state = 'failed', read_at = COALESCE(read_at, ?2)
+             WHERE id = ?1 AND state IN ('queued', 'delivered', 'read')",
+            params![id.to_string(), ts(now)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Every ask still open, oldest first: their deadlines are armed again at start.
+    pub fn open_asks(&self) -> Result<Vec<StoredMessage>> {
+        self.query_messages(
+            &format!(
+                "SELECT {COLUMNS} FROM messages
+                 WHERE state IN ('queued', 'delivered', 'read') ORDER BY seq"
+            ),
+            [],
+        )
+    }
+
+    /// The ask `to` is answering: the latest one sent to it that it has read and not answered.
+    pub fn answering(&self, to: &str) -> Result<Option<Uuid>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE to_endpoint = ?1 AND state = 'read'
+                 ORDER BY seq DESC LIMIT 1",
+                params![to],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map(|s| {
+            s.parse()
+                .map_err(|e: uuid::Error| StoreError::Invalid(e.to_string()))
+        })
+        .transpose()
+    }
+
+    /// The asks `from` sent on `thread`, oldest first.
+    pub fn asks_from(&self, thread: Uuid, from: &str) -> Result<Vec<StoredMessage>> {
+        Ok(self
+            .log(Some(thread), u32::MAX)?
+            .into_iter()
+            .filter(|m| {
+                m.envelope.kind == MessageKind::Ask
+                    && matches!(&m.envelope.from,
+                        comos_proto::Address::Endpoint { name, host: None } if name == from)
+            })
+            .collect())
     }
 
     pub fn set_live(&self, name: &str, live: bool, now: OffsetDateTime) -> Result<()> {
@@ -907,29 +1144,66 @@ impl Store {
         Ok(())
     }
 
-    /// Store a routed message. Returns false when this id was already stored (dedupe).
+    /// Store a routed message. Returns false when this id was already stored (dedupe). An ask
+    /// starts `queued`; a reply or error to an ask ends it, `answered` or `failed`.
     pub fn insert(&self, env: &Envelope, to_endpoint: &str) -> Result<bool> {
+        let state = (env.kind == MessageKind::Ask).then_some(AskState::Queued.as_str());
         let n = self.conn.execute(
-            "INSERT OR IGNORE INTO messages (id, thread, to_endpoint, envelope) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR IGNORE INTO messages (id, thread, to_endpoint, envelope, state)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
             params![
                 env.id.to_string(),
                 env.thread.to_string(),
                 to_endpoint,
-                serde_json::to_string(env)?
+                serde_json::to_string(env)?,
+                state,
             ],
         )?;
+        if n == 1 {
+            self.measure_message(env, to_endpoint)?;
+        }
+        let ends = match env.kind {
+            MessageKind::Reply => Some(AskState::Answered),
+            MessageKind::Error => Some(AskState::Failed),
+            _ => None,
+        };
+        if n == 1
+            && let (Some(next), Some(ask)) = (ends, env.reply_to)
+        {
+            self.set_state(ask, next)?;
+        }
         Ok(n == 1)
+    }
+
+    /// Measure a message that has just reached an inbox: when it was created and delivered,
+    /// and for a reply or an error, when the ask it answers got it.
+    fn measure_message(&self, env: &Envelope, to_endpoint: &str) -> Result<()> {
+        let now = unix_ms(OffsetDateTime::now_utc());
+        let mut data = serde_json::json!({ "kind": env.kind, "delivered": now });
+        // Kept for the log only: the inbox is on the paired host.
+        if to_endpoint.contains('@') {
+            data["remote"] = true.into();
+        }
+        self.metric_start("message", &env.id.to_string(), env.created_at, &data)?;
+        let answer = matches!(env.kind, MessageKind::Reply | MessageKind::Error);
+        if let (true, Some(ask)) = (answer, env.reply_to) {
+            let error = env.kind == MessageKind::Error;
+            let replied = serde_json::json!({ "replied": now, "error": error });
+            self.metric_add("message", &ask.to_string(), &replied)?;
+        }
+        Ok(())
     }
 
     pub fn message(&self, id: Uuid) -> Result<Option<StoredMessage>> {
         self.query_messages(
-            "SELECT envelope, to_endpoint, read_at FROM messages WHERE id = ?1",
+            &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
             params![id.to_string()],
         )
         .map(|mut v| v.pop())
     }
 
-    /// Unread messages for `to` (only on `thread` if given), marked read before returning.
+    /// Unread messages for `to` (only on `thread` if given), marked read before returning. An
+    /// ask taken this way is `read`.
     pub fn take_unread(
         &mut self,
         to: &str,
@@ -938,39 +1212,46 @@ impl Store {
     ) -> Result<Vec<StoredMessage>> {
         let thread = thread.map(|t| t.to_string());
         let tx = self.conn.transaction()?;
-        let mut out = {
+        let ids = {
             let mut stmt = tx.prepare(
-                "SELECT envelope, to_endpoint, read_at FROM messages
+                "SELECT id FROM messages
                  WHERE to_endpoint = ?1 AND read_at IS NULL AND (?2 IS NULL OR thread = ?2)
                  ORDER BY seq",
             )?;
-            stmt.query_map(params![to, thread], message_row)?
+            stmt.query_map(params![to, thread], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
-        tx.execute(
-            "UPDATE messages SET read_at = ?3
-             WHERE to_endpoint = ?1 AND read_at IS NULL AND (?2 IS NULL OR thread = ?2)",
-            params![to, thread, ts(now)?],
-        )?;
-        tx.commit()?;
-        let mut decoded = Vec::with_capacity(out.len());
-        for (json, to_endpoint, _) in out.drain(..) {
-            decoded.push(StoredMessage {
-                envelope: serde_json::from_str(&json)?,
-                to_endpoint,
-                read: true,
-            });
+        let mut out = Vec::with_capacity(ids.len());
+        let read = serde_json::json!({ "read": unix_ms(now) }).to_string();
+        for id in ids {
+            // The first read is the one measured (json_patch keeps what data already has).
+            tx.execute(
+                "UPDATE metrics SET data = json_patch(?2, data) WHERE kind = 'message' AND id = ?1",
+                params![id, read],
+            )?;
+            tx.execute(
+                &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1"),
+                params![id, ts(now)?],
+            )?;
+            out.push(tx.query_row(
+                &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
+                params![id],
+                message_row,
+            )?);
         }
-        Ok(decoded)
+        tx.commit()?;
+        out.into_iter().map(decode).collect()
     }
 
     /// All messages on a thread, or the most recent `limit` messages overall, oldest first.
     pub fn log(&self, thread: Option<Uuid>, limit: u32) -> Result<Vec<StoredMessage>> {
         self.query_messages(
-            "SELECT envelope, to_endpoint, read_at FROM (
-                SELECT seq, envelope, to_endpoint, read_at FROM messages
-                WHERE (?1 IS NULL OR thread = ?1) ORDER BY seq DESC LIMIT ?2
-             ) ORDER BY seq",
+            &format!(
+                "SELECT {COLUMNS} FROM (
+                    SELECT * FROM messages
+                    WHERE (?1 IS NULL OR thread = ?1) ORDER BY seq DESC LIMIT ?2
+                 ) ORDER BY seq"
+            ),
             params![thread.map(|t| t.to_string()), limit],
         )
     }
@@ -980,15 +1261,7 @@ impl Store {
         let rows = stmt
             .query_map(args, message_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter()
-            .map(|(json, to_endpoint, read_at)| {
-                Ok(StoredMessage {
-                    envelope: serde_json::from_str(&json)?,
-                    to_endpoint,
-                    read: read_at.is_some(),
-                })
-            })
-            .collect()
+        rows.into_iter().map(decode).collect()
     }
 }
 
@@ -999,8 +1272,42 @@ fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<Strin
         .ok_or_else(|| StoreError::Invalid("no free endpoint name".into()))
 }
 
-fn message_row(row: &Row<'_>) -> rusqlite::Result<(String, String, Option<String>)> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+/// The columns [`message_row`] reads, in its order.
+const COLUMNS: &str = "envelope, to_endpoint, read_at, state, progress";
+
+/// The SET clause that moves an ask still before `read` to `read` (DESIGN.md section 5.1).
+const READ_STATE: &str = "state = CASE WHEN state IN ('queued', 'delivered') THEN 'read' ELSE state END";
+
+struct MessageRow {
+    envelope: String,
+    to_endpoint: String,
+    read_at: Option<String>,
+    state: Option<String>,
+    progress: Option<String>,
+}
+
+fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        envelope: row.get(0)?,
+        to_endpoint: row.get(1)?,
+        read_at: row.get(2)?,
+        state: row.get(3)?,
+        progress: row.get(4)?,
+    })
+}
+
+fn decode(r: MessageRow) -> Result<StoredMessage> {
+    Ok(StoredMessage {
+        envelope: serde_json::from_str(&r.envelope)?,
+        to_endpoint: r.to_endpoint,
+        read: r.read_at.is_some(),
+        state: r
+            .state
+            .map(|s| s.parse())
+            .transpose()
+            .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?,
+        progress: r.progress,
+    })
 }
 
 #[cfg(test)]
@@ -1133,7 +1440,7 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
-    use comos_proto::{Address, MessageKind};
+    use comos_proto::Address;
 
     fn now() -> OffsetDateTime {
         OffsetDateTime::now_utc()
@@ -1239,6 +1546,126 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].envelope.body.text, "b");
         assert_eq!(s.take_unread("y.p.1", None, now()).expect("take").len(), 1);
+    }
+
+    #[test]
+    fn an_ask_moves_from_queued_to_read_to_answered_and_never_back() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ask = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        let tell = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Tell, "t");
+        s.insert(&ask, "y.p.1").expect("insert");
+        s.insert(&tell, "y.p.1").expect("insert");
+        let state = |s: &Store, id| s.message(id).expect("q").expect("stored").state;
+        assert_eq!(state(&s, ask.id), Some(AskState::Queued));
+        assert_eq!(state(&s, tell.id), None, "only an ask has a state");
+        assert!(!s.set_state(tell.id, AskState::Read).expect("set"));
+
+        assert!(s.set_state(ask.id, AskState::Delivered).expect("set"));
+        assert!(!s.set_state(ask.id, AskState::Queued).expect("back"));
+        let taken = s.take_unread("y.p.1", None, now()).expect("take");
+        assert_eq!(taken[0].state, Some(AskState::Read));
+        assert_eq!(taken[1].state, None);
+        assert_eq!(state(&s, ask.id), Some(AskState::Read));
+
+        s.insert(&ask.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        assert_eq!(state(&s, ask.id), Some(AskState::Answered));
+        // An error after the answer does not turn it into a failure.
+        s.insert(&ask.error(ep("y.p.1"), "timeout", "late"), "x.p.1")
+            .expect("error");
+        assert_eq!(state(&s, ask.id), Some(AskState::Answered));
+
+        let other = Envelope::new(ep("x.p.1"), ep("z.p.1"), MessageKind::Ask, "q2");
+        s.insert(&other, "z.p.1").expect("insert");
+        s.mark_read(other.id, now()).expect("read");
+        assert_eq!(state(&s, other.id), Some(AskState::Read));
+        s.insert(&other.error(ep("z.p.1"), "wake_failed", "no"), "x.p.1")
+            .expect("error");
+        assert_eq!(state(&s, other.id), Some(AskState::Failed));
+    }
+
+    #[test]
+    fn progress_is_kept_on_an_open_ask_and_answering_finds_the_ask_being_worked_on() {
+        let mut s = Store::open_in_memory().expect("open");
+        let older = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q1");
+        let newer = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q2");
+        let tell = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Tell, "t");
+        for e in [&older, &newer, &tell] {
+            s.insert(e, "y.p.1").expect("insert");
+        }
+        assert_eq!(s.answering("y.p.1").expect("q"), None, "nothing read yet");
+        s.take_unread("y.p.1", None, now()).expect("take");
+        assert_eq!(s.answering("y.p.1").expect("q"), Some(newer.id));
+
+        assert!(s.set_progress(newer.id, "half way").expect("set"));
+        assert!(!s.set_progress(tell.id, "x").expect("a tell has none"));
+        let m = s.message(newer.id).expect("q").expect("stored");
+        assert_eq!(m.progress.as_deref(), Some("half way"));
+
+        s.insert(&newer.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        assert!(!s.set_progress(newer.id, "late").expect("ended"));
+        assert_eq!(s.answering("y.p.1").expect("q"), Some(older.id));
+    }
+
+    #[test]
+    fn a_withdrawn_ask_has_failed_and_no_longer_reaches_its_target() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ask = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        let answered = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q2");
+        s.insert(&ask, "y.p.1").expect("insert");
+        s.insert(&answered, "y.p.1").expect("insert");
+        s.insert(&answered.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        assert_eq!(
+            s.open_asks().expect("open").iter().map(|m| m.envelope.id).collect::<Vec<_>>(),
+            [ask.id]
+        );
+        assert!(s.withdraw(ask.id, now()).expect("withdraw"));
+        assert!(!s.withdraw(ask.id, now()).expect("once"));
+        assert!(!s.withdraw(answered.id, now()).expect("ended"));
+        let m = s.message(ask.id).expect("q").expect("stored");
+        assert_eq!(m.state, Some(AskState::Failed));
+        let taken = s.take_unread("y.p.1", None, now()).expect("take");
+        assert!(taken.iter().all(|m| m.envelope.id != ask.id), "withdrawn");
+        assert!(s.open_asks().expect("open").is_empty());
+    }
+
+    #[test]
+    fn asks_from_lists_one_senders_asks_on_a_thread() {
+        let s = Store::open_in_memory().expect("open");
+        let first = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        let mut second = Envelope::new(ep("x.p.1"), ep("z.p.1"), MessageKind::Ask, "q");
+        second.thread = first.thread;
+        let mut theirs = Envelope::new(ep("w.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        theirs.thread = first.thread;
+        for (e, to) in [(&first, "y.p.1"), (&second, "z.p.1"), (&theirs, "y.p.1")] {
+            s.insert(e, to).expect("insert");
+        }
+        s.insert(&first.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        let asks = s.asks_from(first.thread, "x.p.1").expect("asks");
+        let ids: Vec<Uuid> = asks.iter().map(|m| m.envelope.id).collect();
+        assert_eq!(ids, [first.id, second.id]);
+    }
+
+    #[test]
+    fn migrates_messages_without_a_state_column() {
+        let conn = Connection::open_in_memory().expect("open");
+        conn.execute_batch(
+            "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE,
+             thread TEXT NOT NULL, to_endpoint TEXT NOT NULL, read_at TEXT, envelope TEXT NOT NULL);",
+        )
+        .expect("old table");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        let s = Store { conn };
+        let ask = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        s.insert(&ask, "y.p.1").expect("insert");
+        assert_eq!(
+            s.message(ask.id).expect("q").expect("stored").state,
+            Some(AskState::Queued)
+        );
     }
 
     #[test]
@@ -1381,7 +1808,7 @@ mod tests {
         }
         let s = Store::open(&path).expect("open");
         let usage = serde_json::json!({ "input_tokens": 1 });
-        s.set_task_usage(id, &usage).expect("usage");
+        s.set_task_usage(id, &usage, now()).expect("usage");
         assert_eq!(s.task(id).expect("task").expect("row").usage, Some(usage));
         let mut t = s.task(id).expect("task").expect("row");
         t.id = Uuid::now_v7();
@@ -1391,6 +1818,256 @@ mod tests {
             s.task(t.id).expect("task").expect("row").check.as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn a_roots_tokens_count_from_a_time_on_and_old_usage_has_no_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let old_id = Uuid::now_v7();
+        {
+            // A task as comosd stored it before usage kept the time its turn ended.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 policy TEXT, state TEXT NOT NULL, result TEXT, usage TEXT, \"check\" TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, handoff TEXT,
+                 handed_from TEXT, root TEXT);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, usage,
+                    created_at, updated_at, root)
+                 VALUES (?1, 'w', 's', 'p', 'human', 'done', '{\"input_tokens\":7}', ?2, ?2, 'r')",
+                params![old_id.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        let s = Store::open(&path).expect("migrate");
+        let noon = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        let second = time::Duration::seconds(1);
+        let mut t = s.task(old_id).expect("task").expect("row");
+        for (ended, tokens) in [(noon - second, 100), (noon, 20), (noon + second, 3)] {
+            t.id = Uuid::now_v7();
+            s.insert_task(&t).expect("insert");
+            s.set_task_root(t.id, "r").expect("root");
+            let usage = serde_json::json!({ "input_tokens": tokens });
+            s.set_task_usage(t.id, &usage, ended).expect("usage");
+        }
+        let tokens = |since| s.root_tokens("r", since).expect("tokens");
+        assert_eq!(tokens(None), 130);
+        // From a time on: the turn that ended at it counts, and the old row never does.
+        assert_eq!(tokens(Some(noon)), 23);
+        assert_eq!(tokens(Some(noon + second + second)), 0);
+        let of_worker = s.tasks_with_usage("w").expect("tasks");
+        assert_eq!(of_worker.len(), 4);
+        assert!(s.tasks_with_usage("other").expect("tasks").is_empty());
+        assert_eq!(s.root_tokens("other", None).expect("tokens"), 0);
+    }
+
+    #[test]
+    fn an_old_database_gains_the_metrics_in_place_and_its_rows_stay_unmeasured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let old_ask = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "old");
+        let old_task = Uuid::now_v7();
+        {
+            // The messages and tasks as comosd made them before it measured anything.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL, to_endpoint TEXT NOT NULL,
+                 read_at TEXT, envelope TEXT NOT NULL);
+                 CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 policy TEXT, state TEXT NOT NULL, result TEXT, usage TEXT, \"check\" TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, handoff TEXT,
+                 handed_from TEXT, root TEXT);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO messages (id, thread, to_endpoint, envelope) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    old_ask.id.to_string(),
+                    old_ask.thread.to_string(),
+                    "b.p.1",
+                    serde_json::to_string(&old_ask).expect("json")
+                ],
+            )
+            .expect("old message");
+            old.execute(
+                "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state,
+                    created_at, updated_at)
+                 VALUES (?1, 'w', 's', 'p', 'human', 'running', ?2, ?2)",
+                params![old_task.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old task");
+        }
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        // Opening twice migrates once. What was there is kept and has no measures.
+        for _ in 0..2 {
+            let s = Store::open(&path).expect("migrate");
+            assert!(s.metrics_since(epoch).expect("metrics").is_empty());
+            assert!(s.message(old_ask.id).expect("q").is_some());
+            assert!(s.task(old_task).expect("q").is_some());
+        }
+        let mut s = Store::open(&path).expect("open");
+        // Reading, answering and ending what is unmeasured measures nothing, and fails nothing.
+        assert_eq!(s.take_unread("b.p.1", None, now()).expect("take").len(), 1);
+        let reply = old_ask.reply(ep("b.p.1"), "late");
+        s.insert(&reply, "a.p.1").expect("reply");
+        assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        let measured = s.metrics_since(epoch).expect("metrics");
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].id, reply.id.to_string());
+    }
+
+    #[test]
+    fn a_message_is_measured_from_created_to_replied() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ask = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "q");
+        s.insert(&ask, "b.p.1").expect("insert");
+        let of = |s: &Store, id: Uuid| -> Metric {
+            let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+            let found = all.into_iter().find(|m| m.id == id.to_string());
+            found.expect("measured")
+        };
+        let m = of(&s, ask.id);
+        assert_eq!((m.kind.as_str(), m.at), ("message", unix_ms(ask.created_at)));
+        assert_eq!(m.data["kind"], "ask");
+        assert!(m.data["delivered"].is_i64());
+        assert!(m.data.get("read").is_none() && m.data.get("replied").is_none());
+
+        let read_at = ask.created_at + time::Duration::seconds(2);
+        s.take_unread("b.p.1", None, read_at).expect("take");
+        assert_eq!(of(&s, ask.id).data["read"], unix_ms(read_at));
+        // The first time stays: a second read or reply changes nothing.
+        s.mark_read(ask.id, read_at + time::Duration::seconds(5)).expect("read again");
+        assert_eq!(of(&s, ask.id).data["read"], unix_ms(read_at));
+
+        let reply = ask.reply(ep("b.p.1"), "a");
+        s.insert(&reply, "a.p.1").expect("reply");
+        let m = of(&s, ask.id);
+        let replied = m.data["replied"].as_i64().expect("replied");
+        assert_eq!(m.data["error"], false);
+        let mut error = ask.reply(ep("b.p.1"), "late failure");
+        error.kind = MessageKind::Error;
+        s.insert(&error, "a.p.1").expect("error");
+        let m = of(&s, ask.id);
+        assert_eq!((m.data["replied"].as_i64(), &m.data["error"]), (Some(replied), &false.into()));
+        assert_eq!(of(&s, reply.id).data["kind"], "reply");
+
+        // A message kept only for the log of one sent to a paired host is marked so.
+        let far = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "far");
+        s.insert(&far, "b.p.1@vps").expect("insert");
+        assert_eq!(of(&s, far.id).data["remote"], true);
+
+        // Measures begin once and take what is added.
+        s.metric_start("task", "t1", ask.created_at, &serde_json::json!({ "worker": "w" }))
+            .expect("start");
+        s.metric_start("task", "t1", read_at, &serde_json::json!({ "worker": "other" }))
+            .expect("start again");
+        s.metric_add("task", "t1", &serde_json::json!({ "started": 5, "worker": "x" }))
+            .expect("add");
+        s.metric_add("task", "none", &serde_json::json!({ "started": 5 })).expect("add to none");
+        let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+        let task = all.iter().find(|m| m.kind == "task").expect("task");
+        assert_eq!(task.data, serde_json::json!({ "worker": "w", "started": 5 }));
+    }
+
+    #[test]
+    fn a_finished_measure_is_in_the_window_of_its_end_and_an_open_one_of_its_start() {
+        let s = Store::open_in_memory().expect("open");
+        let from = OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let (before, after) = (
+            from - time::Duration::hours(1),
+            from + time::Duration::hours(1),
+        );
+        let (ms_before, ms_after) = (unix_ms(before), unix_ms(after));
+        let rows = [
+            // Began before the window and ended in it: in.
+            ("task", "ended_in", before, serde_json::json!({ "ended": ms_after })),
+            ("wake", "woke_in", before, serde_json::json!({ "ended": ms_after })),
+            ("message", "replied_in", before, serde_json::json!({ "kind": "ask", "replied": ms_after })),
+            ("approval", "answered_in", before, serde_json::json!({ "answered": ms_after })),
+            // Ended at the window's first moment: in. Ended before it: out.
+            ("task", "ended_at_from", before, serde_json::json!({ "ended": unix_ms(from) })),
+            ("task", "ended_before", before, serde_json::json!({ "ended": ms_before })),
+            // Open: by its start.
+            ("task", "open_before", before, serde_json::json!({ "started": ms_before })),
+            ("task", "open_in", after, serde_json::json!({})),
+            ("approval", "asked_before", before, serde_json::json!({})),
+            // These never end: by their start.
+            ("message", "tell_before", before, serde_json::json!({ "kind": "tell" })),
+            ("message", "tell_in", after, serde_json::json!({ "kind": "tell" })),
+            ("refusal", "refused_in", after, serde_json::json!({})),
+            // A message's end is its reply, not an `ended` field.
+            ("message", "ask_open", before, serde_json::json!({ "kind": "ask", "ended": ms_after })),
+        ];
+        for (kind, id, at, data) in &rows {
+            s.metric_start(kind, id, *at, data).expect("measure");
+        }
+        let mut ids: Vec<String> = s
+            .metrics_since(from)
+            .expect("metrics")
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        ids.sort();
+        let want = [
+            "answered_in",
+            "ended_at_from",
+            "ended_in",
+            "open_in",
+            "refused_in",
+            "replied_in",
+            "tell_in",
+            "woke_in",
+        ];
+        assert_eq!(ids, want);
+
+        // Both halves are served by an index, the ended ones by the end's.
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN SELECT seq FROM metrics WHERE ({METRIC_END}) >= 0"
+            ))
+            .expect("plan")
+            .query_map([], |r| r.get::<_, String>(3))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan rows");
+        assert!(plan.iter().any(|p| p.contains("metrics_end")), "{plan:?}");
+    }
+
+    #[test]
+    fn old_measures_are_pruned_in_batches_and_events_are_kept() {
+        let s = Store::open_in_memory().expect("open");
+        let day = OffsetDateTime::UNIX_EPOCH + time::Duration::days(100);
+        for n in 0..5 {
+            let at = day - time::Duration::days(10 - n);
+            let id = format!("old{n}");
+            s.metric_start("task", &id, at, &serde_json::json!({})).expect("old");
+        }
+        s.metric_start("task", "new", day, &serde_json::json!({})).expect("new");
+        let task = Uuid::now_v7();
+        let old = day - time::Duration::days(50);
+        s.add_event(Some(task), "w", "note", &serde_json::json!({}), None, old)
+            .expect("event");
+
+        // Two at a time, the oldest first; what began at `before` stays.
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 2);
+        let left = |s: &Store| -> Vec<String> {
+            let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+            all.into_iter().map(|m| m.id).collect()
+        };
+        assert_eq!(left(&s), ["old2", "old3", "old4", "new"]);
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 2);
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 1);
+        assert_eq!(s.prune_metrics(day, 2).expect("prune"), 0);
+        assert_eq!(left(&s), ["new"]);
+        assert_eq!(s.events(task, 0, 10).expect("events").len(), 1);
     }
 
     #[test]
