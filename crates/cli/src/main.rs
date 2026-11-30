@@ -108,6 +108,9 @@ enum Cmd {
         /// Create this worker in a separate git worktree.
         #[arg(long)]
         worktree: bool,
+        /// With --worktree: where its branch starts, such as origin/dev (fetched first).
+        #[arg(long, requires = "worktree")]
+        base: Option<String>,
     },
     /// Give a worker (<worker>@<host> on a paired host) a task.
     Dispatch {
@@ -124,6 +127,12 @@ enum Cmd {
         /// Shell command to verify the task after a successful turn.
         #[arg(long)]
         check: Option<String>,
+        /// With --policy worktree: a directory outside the worker's own it may read (repeat).
+        #[arg(long = "allow-read", value_name = "PATH")]
+        allow_read: Vec<String>,
+        /// With --policy worktree: a directory outside the worker's own it may write (repeat).
+        #[arg(long = "allow-write", value_name = "PATH")]
+        allow_write: Vec<String>,
     },
     /// Workers and their state.
     Status {
@@ -427,6 +436,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             tier,
             model,
             worktree,
+            base,
         } => {
             // This machine's current directory means nothing on another host.
             let cwd = cwd.or_else(|| {
@@ -435,7 +445,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base });
             print(Client::new(paths).call("spawn", p).await)
         }
         Cmd::Dispatch {
@@ -445,8 +455,10 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             policy,
             wall_s,
             check,
+            allow_read,
+            allow_write,
         } => {
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(

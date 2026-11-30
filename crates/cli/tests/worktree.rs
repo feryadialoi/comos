@@ -292,3 +292,67 @@ fn spawn_worktree_creates_directory_and_branch() {
     );
     assert_eq!(rev, rev_after, "kill must leave branch in place");
 }
+
+/// A worktree can start from a remote's branch the repository has not fetched: the daemon
+/// fetches it first. No agent runs; the worker is a script that waits on its input.
+#[test]
+fn spawn_worktree_starts_from_a_fetched_base() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("create home");
+    let stay = dir.path().join("stay.sh");
+    common::write_script(&stay, "#!/bin/sh\nwhile read -r line; do :; done\n");
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            stay.display()
+        ),
+    )
+    .expect("write config");
+    let _guard = DaemonGuard::new(&home);
+
+    // origin has main; the repo is a clone of it; then dev lands on origin from elsewhere.
+    let seed = dir.path().join("seed");
+    init_git_repo(&seed);
+    let origin = dir.path().join("origin.git");
+    git(dir.path(), &["clone", "--bare", "-q", seed.to_str().expect("utf8"), origin.to_str().expect("utf8")]);
+    let repo = dir.path().join("repo");
+    git(dir.path(), &["clone", "-q", origin.to_str().expect("utf8"), repo.to_str().expect("utf8")]);
+    git(&seed, &["remote", "add", "origin", origin.to_str().expect("utf8")]);
+    git(&seed, &["checkout", "-q", "-b", "dev"]);
+    std::fs::write(seed.join("dev.txt"), "dev\n").expect("write dev.txt");
+    git(&seed, &["add", "dev.txt"]);
+    git(&seed, &["commit", "-q", "-m", "on dev"]);
+    git(&seed, &["push", "-q", "origin", "dev"]);
+    let dev = git(&seed, &["rev-parse", "HEAD"]);
+
+    let paths = Paths::new(&home);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let exe = Path::new(env!("CARGO_BIN_EXE_comos"));
+    rt.block_on(comos_daemon::ensure_running(&paths, exe))
+        .expect("start daemon");
+    let client = Client::new(paths.clone());
+    let spawn = |extra: serde_json::Value| {
+        let mut p = json!({ "as": "human", "kind": "claude", "cwd": repo, "tier": "fast" });
+        for (k, v) in extra.as_object().expect("object") {
+            p[k] = v.clone();
+        }
+        rt.block_on(client.call("spawn", p))
+    };
+    let refused = |extra: serde_json::Value, why: &str| match spawn(extra.clone()) {
+        Err(ClientError::Rpc(rpc)) => assert!(rpc.message.contains(why), "{extra}: {}", rpc.message),
+        other => panic!("{extra}: expected a refusal, got {other:?}"),
+    };
+    refused(json!({ "base": "origin/dev" }), "base goes with worktree");
+    refused(json!({ "worktree": true, "base": "-q" }), "is not a branch");
+    refused(json!({ "worktree": true, "base": "origin/nope" }), "cannot fetch origin/nope");
+    refused(json!({ "worktree": true, "base": "nope" }), "is not a branch, tag or commit");
+
+    let spawned = spawn(json!({ "worktree": true, "base": "origin/dev" })).expect("spawn");
+    let cwd = PathBuf::from(spawned["cwd"].as_str().expect("cwd"));
+    assert_eq!(git(&cwd, &["rev-parse", "HEAD"]), dev, "{spawned}");
+    assert!(cwd.join("dev.txt").is_file());
+    let name = spawned["name"].as_str().expect("name");
+    let _ = rt.block_on(client.call("kill", json!({ "as": "human", "worker": name })));
+}

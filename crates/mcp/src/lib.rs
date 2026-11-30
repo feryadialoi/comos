@@ -542,7 +542,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_ask",
-            "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, or pending: then comos_wait on it.",
+            "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, else comos_wait on it.",
             json!({
                 "to": text("claude.comos.1, codex@comos, pi, pi@@vps (host vps); up to 5, comma-separated."),
                 "text": s(),
@@ -559,7 +559,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Wait up to timeout_s (max 50, default 30) for your mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
+            "Wait up to timeout_s (max 50, default 30) for mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
             json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end.") }),
             &[],
         ),
@@ -578,7 +578,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_progress",
-            "On a long answer: one line on how far you are, for the waiting asker. Not mail.",
+            "On a long answer: one line on how far you are, for the asker. Not mail.",
             json!({ "message_id": text("Default: the ask you are answering."), "text": s() }),
             &["text"],
         ),
@@ -592,19 +592,22 @@ fn tools() -> Value {
                 "cwd": text("Default yours; with host, a dir there."),
                 "host": s(),
                 "worktree": flag("In a new git worktree."),
+                "base": text("Branch from (origin/dev: fetched)."),
             }),
             &["kind"],
         ),
         tool(
             "comos_dispatch",
-            "Give a worker a task (queued if busy); returns its id. Its mail (ended, needs approval) comes on thread = task id.",
+            "Give a worker a task (queued if busy); returns its id. Its mail (ended, approval) comes on thread = task id.",
             json!({
                 "worker": text("<worker>, or <worker>@<host>."),
                 "prompt": s(),
-                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests: supervisor (you, default) or human." },
-                "policy": { "type": "string", "enum": ["worktree"], "description": "The daemon allows edits in its dir and safe shell commands." },
+                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests (default supervisor: you)." },
+                "policy": { "type": "string", "enum": ["worktree"], "description": "Daemon allows edits in its dir and safe shell commands." },
                 "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
-                "check": text("Shell command run in its dir after a done turn; failing fails the task."),
+                "check": text("Shell run in its dir after a done turn; failing fails the task."),
+                "allow_read": text("worktree: other dirs it may read (a,b)."),
+                "allow_write": text("worktree: and write."),
             }),
             &["worker", "prompt"],
         ),
@@ -616,13 +619,13 @@ fn tools() -> Value {
         ),
         tool(
             "comos_watch",
-            "A task's events after cursor since (tool calls, approvals, turn_ended with final text); blocks up to timeout_s (max 50). Pass back the cursor.",
+            "A task's events after cursor since (tools, approvals, turn_ended with final text); waits up to timeout_s (max 50). Pass the cursor back.",
             json!({ "task": s(), "since": int(), "timeout_s": secs(), "host": s() }),
             &["task"],
         ),
         tool(
             "comos_steer",
-            "Redirect a running task with new instructions.",
+            "Redirect a running task.",
             json!({ "task": s(), "text": s(), "host": s() }),
             &["task", "text"],
         ),
@@ -649,7 +652,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_handover",
-            "Move an unfinished task to another worker; the old one commits and leaves a handoff note. Keep answering the old task's approvals.",
+            "Move an unfinished task to another worker; the old one commits and leaves a handoff note. Answer its approvals meanwhile.",
             json!({
                 "task": s(),
                 "to": text("A kind (spawned in the same directory) or a worker."),
@@ -666,7 +669,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_stats",
-            "Speed and cost here: asks, wakes, tasks, approvals (p50/p95 ms), tokens and cost by model and top supervisor, refusals.",
+            "Speed and cost: asks, wakes, tasks, approvals (p50/p95 ms), tokens and cost by model and supervisor, refusals.",
             json!({ "since": text("1h, 24h (default), 7d.") }),
             &[],
         ),

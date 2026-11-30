@@ -92,85 +92,128 @@ fn cli_dispatch_validates_policy_flag() {
         .expect("task row");
     assert_eq!(row["policy"], json!("worktree"), "{row}");
 
+    // Allowed paths: absolute or under ~, with the worktree policy, and kept on the task.
+    for (args, why) in [
+        (&["--policy", "worktree", "--allow-read", "rel/dir"][..], "must be an absolute path"),
+        (&["--policy", "worktree", "--allow-write", "/"][..], "must be an absolute path"),
+        (&["--policy", "worktree", "--allow-read", "/a/../b"][..], "must not climb"),
+        (&["--allow-read", "/shared"][..], "go with policy worktree"),
+    ] {
+        let mut all = vec!["dispatch", worker.as_str(), "hi"];
+        all.extend_from_slice(args);
+        let bad = comos_output(&home, &all);
+        assert!(!bad.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&bad.stderr).contains(why), "{args:?}: {bad:?}");
+    }
+    let ok = comos_output(
+        &home,
+        &[
+            "dispatch", &worker, "hi", "--policy", "worktree", "--allow-read", "/shared/app/",
+            "--allow-read", "~/notes", "--allow-write", "/shared/.lock",
+        ],
+    );
+    assert!(ok.status.success(), "{ok:?}");
+    let task_id = serde_json::from_slice::<Value>(&ok.stdout).expect("json")["task"]
+        .as_str()
+        .expect("task")
+        .to_owned();
+    let list: Vec<Value> =
+        serde_json::from_slice(&comos_output(&home, &["tasks"]).stdout).expect("tasks json");
+    let row = list
+        .iter()
+        .find(|t| t["id"].as_str() == Some(task_id.as_str()))
+        .expect("task row");
+    assert_eq!(
+        row["allow"],
+        json!({ "read": ["/shared/app", "~/notes"], "write": ["/shared/.lock"] }),
+        "{row}"
+    );
+
     let _ = comos_output(&home, &["kill", &worker]);
 }
 
+/// A stand-in claude: on its prompt it asks to run `cat <dir>/.env`, as Claude does with
+/// `--permission-prompt-tool stdio`, writes the answer it got to `answer`, and ends its turn.
+const ASKS_TO_READ: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+read -r init
+say '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init"}}'
+while read -r prompt; do
+  say '{"type":"system","subtype":"init","session_id":"s1","model":"stand-in"}'
+  say "{\"type\":\"control_request\",\"request_id\":\"a1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"Bash\",\"input\":{\"command\":\"cat $SHARED/.env\"}}}"
+  read -r answer
+  printf '%s\n' "$answer" >> "$ANSWERS"
+  say '{"type":"result","subtype":"success","is_error":false,"result":"read it"}'
+done
+"#;
+
 #[test]
-#[ignore = "runs a real claude worker on the fast tier and spends tokens"]
-fn worktree_policy_auto_approves_safe_shell_command_and_records_event() {
-    let dir = tempfile::tempdir().expect("tempdir");
+fn a_path_the_supervisor_allowed_is_answered_by_the_policy() {
+    // Not under a temp dir, which the policy counts as scratch space anyone may use.
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).expect("tempdir");
     let home = dir.path().join("h");
     let work = dir.path().join("work");
-    std::fs::create_dir_all(&home).expect("home");
-    std::fs::create_dir_all(&work).expect("work");
-    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let shared = dir.path().join("shared");
+    for d in [&home, &work, &shared] {
+        std::fs::create_dir_all(d).expect("dir");
+    }
+    let answers = dir.path().join("answers");
+    let script = dir.path().join("claude.sh");
+    common::write_script(&script, ASKS_TO_READ);
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            script.display()
+        ),
+    )
+    .expect("config");
     let _guard = DaemonGuard::new(&home);
-
-    let mut sup = Mcp::start(&home, "claude", "policy-test", &work);
+    // The first comos mcp starts the daemon, which passes these on to the worker.
+    let (shared_s, answers_s) = (shared.display().to_string(), answers.display().to_string());
+    let mut sup = Mcp::start_with_env(
+        &home,
+        "pi",
+        "p",
+        &work,
+        &[("SHARED", &shared_s), ("ANSWERS", &answers_s)],
+    );
     let worker = sup.tool(
         "comos_spawn",
-        json!({ "kind": "claude", "tier": "fast", "cwd": work }),
+        json!({ "kind": "claude", "cwd": work.to_str().expect("utf8") }),
     )["name"]
-        .clone();
-    let task = sup.tool(
-        "comos_dispatch",
-        json!({
-            "worker": worker,
-            "policy": "worktree",
-            "prompt": "Use your Bash tool to run exactly this command: touch policy-auto ; then reply DONE.",
-        }),
-    )["task"]
-        .clone();
-
-    let mut since = json!(0);
-    let mut events = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(180);
-    let final_task = loop {
-        assert!(Instant::now() < deadline, "task did not finish: {events:?}");
-        let r = sup.tool(
-            "comos_watch",
-            json!({ "task": task, "since": since, "timeout_s": 50 }),
-        );
-        for ev in r["events"].as_array().expect("events") {
-            eprintln!("event: {ev}");
-            events.push(ev.clone());
-        }
-        since = r["cursor"].clone();
-        let state = r["task"]["state"].as_str().unwrap_or("");
-        if matches!(state, "done" | "cancelled" | "failed")
-            && events.iter().any(|e| e["kind"] == json!("turn_ended"))
-        {
-            break r["task"].clone();
+        .as_str()
+        .expect("name")
+        .to_owned();
+    let task_state = |sup: &mut Mcp, task: &Value| {
+        let got = sup.tool("comos_watch", json!({ "task": task, "timeout_s": 0 }));
+        got["task"]["state"].as_str().unwrap_or("").to_owned()
+    };
+    let until = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < end, "{what} did not happen");
+            std::thread::sleep(Duration::from_millis(100));
         }
     };
 
-    assert_eq!(final_task["state"], json!("done"), "{final_task}");
-    assert_eq!(final_task["policy"], json!("worktree"), "{final_task}");
-    assert!(work.join("policy-auto").exists(), "touch should have run");
+    // Allowed for reading: the daemon answers it, and the task ends.
+    let task = sup.tool(
+        "comos_dispatch",
+        json!({ "worker": worker, "prompt": "read", "policy": "worktree", "allow_read": format!("{shared_s}, /elsewhere") }),
+    )["task"]
+        .clone();
+    until("the allowed read", &mut || {
+        std::fs::read_to_string(&answers).is_ok_and(|a| a.contains("\"behavior\":\"allow\""))
+    });
+    until("the task's end", &mut || task_state(&mut sup, &task) == "done");
 
-    let auto = events
-        .iter()
-        .find(|e| e["kind"] == json!("approval_auto"))
-        .expect("expected an approval_auto event");
-    assert_eq!(auto["data"]["tool"], json!("Bash"), "{auto}");
-    assert_eq!(auto["data"]["rule"], json!("shell_in_cwd"), "{auto}");
-    assert!(
-        !events.iter().any(|e| e["kind"] == json!("approval_needed")),
-        "no manual approval_needed expected: {events:?}"
-    );
-
-    // No approval mail should have been sent to the supervisor; only the turn_ended mail.
-    let inbox = sup.tool("comos_inbox", json!({}));
-    let msgs = inbox["messages"].as_array().expect("messages");
-    assert!(
-        !msgs.iter().any(|m| {
-            m["text"]
-                .as_str()
-                .is_some_and(|t| t.contains("needs approval"))
-        }),
-        "supervisor should not get approval mail: {inbox}"
-    );
-
+    // Without it, the same request waits for the supervisor.
+    let held = sup.tool(
+        "comos_dispatch",
+        json!({ "worker": worker, "prompt": "read", "policy": "worktree" }),
+    )["task"]
+        .clone();
+    until("the hold", &mut || task_state(&mut sup, &held) == "awaiting_approval");
     sup.tool("comos_kill", json!({ "worker": worker }));
-    drop(sup);
 }
