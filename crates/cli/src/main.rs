@@ -1,5 +1,6 @@
 //! The `comos` binary: daemon, MCP server, and inspection commands. DESIGN.md section 3.
 
+mod bench;
 mod events;
 mod hook;
 mod top;
@@ -222,6 +223,15 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Developer measurement on a temp home: ask to reply round trip between two `comos mcp`
+    /// processes, and the bytes of each tool result and of tools/list.
+    Bench {
+        #[arg(long, default_value_t = 200)]
+        rounds: u32,
+        /// Print the report as one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
     /// List the agent kinds ComOS knows.
     Kinds,
     /// Parse an address and print how it resolves.
@@ -246,6 +256,11 @@ fn main() -> ExitCode {
         },
         // Reads the local time offset and then builds its own runtime.
         Cmd::Top { once, focus } => top::run(once, focus),
+        // Uses its own temp home, never $COMOS_HOME.
+        Cmd::Bench { rounds, json } => match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt.block_on(bench::run(rounds, json)),
+            Err(e) => fail(e),
+        },
         cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd)),
             Err(e) => fail(e),
@@ -490,7 +505,9 @@ async fn run(cmd: Cmd) -> ExitCode {
             )
             .await
         }
-        Cmd::Kinds | Cmd::Parse { .. } | Cmd::Top { .. } => ExitCode::SUCCESS,
+        Cmd::Kinds | Cmd::Parse { .. } | Cmd::Top { .. } | Cmd::Bench { .. } => {
+            ExitCode::SUCCESS
+        }
     }
 }
 
