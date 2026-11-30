@@ -189,3 +189,59 @@ fn a_tool_in_allow_tools_is_approved_and_recorded_as_allowed_tool() {
     assert_eq!(answer["response"]["request_id"], json!("a1"), "{answer}");
     assert_eq!(answer["response"]["response"]["behavior"], json!("allow"), "{answer}");
 }
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .output()
+        .expect("run git");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// `git worktree add` runs the repository's post-checkout hook. For a spawn a worker asked
+/// for, the hook is that worker, so the `comos` CLI in it cannot act as the human.
+#[test]
+fn a_worktree_hook_runs_as_the_worker_that_asked_for_the_spawn() {
+    let d = Daemon::start(&[("pi", WORKER)], "");
+    let repo = d.cwd.clone();
+    git(&repo, &["init", "-q", "-b", "scratch"]);
+    for (key, value) in [
+        ("user.name", "comos test"),
+        ("user.email", "test@example.invalid"),
+        ("commit.gpgsign", "false"),
+    ] {
+        git(&repo, &["config", key, value]);
+    }
+    git(&repo, &["commit", "-q", "--allow-empty", "-m", "start"]);
+    // The hook records its environment, in a file named after the worktree it runs in.
+    let seen = d.home.parent().expect("base").join("seen");
+    std::fs::create_dir_all(&seen).expect("seen");
+    let hook = repo.join(".git/hooks/post-checkout");
+    let body = format!(
+        "#!/bin/sh\nprintf '%s|%s' \"${{COMOS_WORKER-unset}}\" \"${{COMOS_MANAGED-unset}}\" \\\n  > '{}'/\"$(basename \"$PWD\")\"\n",
+        seen.display()
+    );
+    std::fs::write(&hook, body).expect("write the hook");
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let spawn = |caller: &str| {
+        let params = json!({ "as": caller, "kind": "pi", "cwd": repo, "worktree": true });
+        name_of(&d.call("spawn", params)["name"])
+    };
+    let env_of = |worker: &str| std::fs::read_to_string(seen.join(worker)).expect("the hook ran");
+
+    // The human's spawn: the hook is no worker. (`COMOS_MANAGED` is whatever the daemon's own
+    // environment has, as when these tests run in a worker's shell.)
+    let lead = spawn("human");
+    assert!(env_of(&lead).starts_with("unset|"), "{}", env_of(&lead));
+    // A worker's spawn: the hook is that worker, and managed.
+    let child = spawn(&lead);
+    assert_ne!(child, lead);
+    assert_eq!(env_of(&child), format!("{lead}|1"));
+    let status = d.call("status", json!({ "worker": child }));
+    assert_eq!(status[0]["supervisor"], json!(lead), "{status}");
+}

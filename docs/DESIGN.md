@@ -576,7 +576,8 @@ own `comos mcp` and can spawn workers that spawn workers:
   (`<endpoint>@<host>`) is a root.
 - The CLI in a worker's shell is the worker too. comosd starts each worker process with
   `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
-  same (and `COMOS_MANAGED`), as a check may run code the worker wrote. Where it is set
+  same (and `COMOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
+  of a worktree a worker's spawn makes (section 16). Where it is set
   `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
   worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
@@ -714,3 +715,9 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   diffs in the whole request; a move's destination is a path of its own. The policy applies its
   edit rule to every path: a change inside the worker's directory is `edit_in_cwd`, one outside
   is held with the path named.
+- **A worktree hook is the worker that asked.** `git worktree add` runs the repository's
+  `post-checkout` hook in the new worktree. comosd ran it with its own environment, so the
+  `comos` CLI in a hook acted as `human` even when a worker asked for the spawn. That git
+  command now gets `COMOS_WORKER=<the spawning worker>` and `COMOS_MANAGED=1` when the caller
+  is a worker, like a worker's shell and its done check (section 10). A spawn by a session or
+  the human runs the hook as before.
