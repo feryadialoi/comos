@@ -805,6 +805,28 @@ impl Store {
         Ok(n == 1)
     }
 
+    /// End an open ask at its deadline: `failed`, and its unread copy withdrawn (marked read,
+    /// so no inbox, wait or nudge hands it over). Returns false if it had ended already.
+    pub fn withdraw(&self, id: Uuid, now: OffsetDateTime) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE messages SET state = 'failed', read_at = COALESCE(read_at, ?2)
+             WHERE id = ?1 AND state IN ('queued', 'delivered', 'read')",
+            params![id.to_string(), ts(now)?],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Every ask still open, oldest first: their deadlines are armed again at start.
+    pub fn open_asks(&self) -> Result<Vec<StoredMessage>> {
+        self.query_messages(
+            &format!(
+                "SELECT {COLUMNS} FROM messages
+                 WHERE state IN ('queued', 'delivered', 'read') ORDER BY seq"
+            ),
+            [],
+        )
+    }
+
     /// The ask `to` is answering: the latest one sent to it that it has read and not answered.
     pub fn answering(&self, to: &str) -> Result<Option<Uuid>> {
         let id: Option<String> = self
@@ -1420,6 +1442,29 @@ mod tests {
             .expect("reply");
         assert!(!s.set_progress(newer.id, "late").expect("ended"));
         assert_eq!(s.answering("y.p.1").expect("q"), Some(older.id));
+    }
+
+    #[test]
+    fn a_withdrawn_ask_has_failed_and_no_longer_reaches_its_target() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ask = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q");
+        let answered = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q2");
+        s.insert(&ask, "y.p.1").expect("insert");
+        s.insert(&answered, "y.p.1").expect("insert");
+        s.insert(&answered.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        assert_eq!(
+            s.open_asks().expect("open").iter().map(|m| m.envelope.id).collect::<Vec<_>>(),
+            [ask.id]
+        );
+        assert!(s.withdraw(ask.id, now()).expect("withdraw"));
+        assert!(!s.withdraw(ask.id, now()).expect("once"));
+        assert!(!s.withdraw(answered.id, now()).expect("ended"));
+        let m = s.message(ask.id).expect("q").expect("stored");
+        assert_eq!(m.state, Some(AskState::Failed));
+        let taken = s.take_unread("y.p.1", None, now()).expect("take");
+        assert!(taken.iter().all(|m| m.envelope.id != ask.id), "withdrawn");
+        assert!(s.open_asks().expect("open").is_empty());
     }
 
     #[test]

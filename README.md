@@ -115,10 +115,11 @@ In any agent session, ask in plain words ("ask codex to review this diff") or us
 
 | Tool | Does |
 |---|---|
-| `comos_ask` | ask another agent; returns a thread, or with `wait_s` the reply in the same call |
-| `comos_wait` | wait for replies on a thread, or for any new mail |
+| `comos_ask` | ask one agent or up to 5 at once; returns a thread, or with `wait_s` the reply in the same call |
+| `comos_wait` | wait for replies on a thread (with where each open ask is), or for any new mail |
 | `comos_send` | tell, with no reply expected |
-| `comos_reply` | answer an ask |
+| `comos_reply` | answer an ask, or say no with status `declined` or `busy` |
+| `comos_progress` | while answering a long ask, one line on how far you are |
 | `comos_inbox` | read mail now |
 | `comos_peers` | who is live, here or on a paired host |
 | `comos_whoami` | this session's name, such as `claude.myproject.1` |
@@ -132,6 +133,17 @@ In any agent session, ask in plain words ("ask codex to review this diff") or us
 
 A message from a peer arrives as a colleague's request, never as your instruction: each agent
 weighs it like one.
+
+What an exchange can carry:
+
+- **Where it is.** While you wait, an ask shows its state (`queued` while its agent starts,
+  `delivered`, `read`) and the answerer's latest progress line.
+- **Follow-ups.** `comos_ask` with `thread` goes back to the agent that answered there, which
+  still has the context.
+- **Refs.** `refs` point at files (`{path, lines}`), commits and tasks instead of pasting them.
+- **JSON answers.** `expects: "json"` (with a short `shape`) gets the answer as `data`.
+- **Deadlines.** `deadline_s` fails the ask with code `timeout` and stops the agent working on it.
+- **Errors** carry a stable `code`: `no_live_endpoint`, `hop_limit`, `wake_failed`, `timeout`, ...
 
 ### Live sessions answer by themselves
 
@@ -370,6 +382,8 @@ comos pair mac <mac fingerprint>
 comos pair vps <vps fingerprint> --addr 203.0.113.7:7443
 comos peers --host vps
 ```
+
+Both machines must run the same ComOS build: update them together with `comos update`.
 
 Now `pi@@vps` works from any agent. A paired host can message and wake, but not run workers
 until the machine that runs them allows it:

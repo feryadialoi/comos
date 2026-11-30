@@ -52,6 +52,9 @@ When you need an answer your code can read, add `expects: "json"` (and a short `
 still arrives, with `data: null` and a `note`. When an ask you get wants JSON, pass it as
 `comos_reply` `data` (JSON text) with a short `text`.
 
+When an answer is only useful until some time, give `deadline_s`: after it the ask fails with
+an `error` of code `timeout` and the other agent stops working on it.
+
 To ask several agents the same thing, give `to` up to 5 addresses, comma-separated: one
 thread, one ask each. `comos_wait` there returns replies as they come plus `waiting_on` (who is
 still open, and where); `all: true` waits until every ask has ended. `comos_ask` with `wait_s`

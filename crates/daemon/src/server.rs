@@ -67,6 +67,8 @@ struct Daemon {
     nudges: nudge::NudgeState,
     /// Woken agents kept up between asks (DESIGN.md section 16.2).
     warm: warm::WarmState,
+    /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
+    expired: exchange::Expired,
     /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
     policy_hold: Vec<regex::Regex>,
     /// Open client connections on the unix socket.
@@ -183,6 +185,7 @@ pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), Serv
         mesh,
         nudges: nudge::NudgeState::default(),
         warm: warm::WarmState::default(),
+        expired: exchange::Expired::default(),
         policy_hold,
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
@@ -190,6 +193,7 @@ pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), Serv
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
+    daemon.rearm_deadlines();
     daemon.restore_queued(queued_tasks);
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
@@ -302,6 +306,8 @@ struct SendParams {
     /// An ask: the answer as JSON `data`, optionally of this `shape` (DESIGN.md section 5.2).
     expects: Option<comos_proto::Expects>,
     shape: Option<String>,
+    /// An ask: fail it with code `timeout` this many seconds after it is sent.
+    deadline_s: Option<u32>,
     tier: Option<Tier>,
     model: Option<String>,
     /// Hops inherited by a woken turn (COMOS_HOPS), so a chain of wakes stays bounded.
@@ -628,6 +634,15 @@ impl Daemon {
                 .shape
                 .filter(|_| p.expects.is_some())
                 .map(|s| s.chars().take(exchange::SHAPE_MAX).collect());
+            if let Some(d) = p.deadline_s {
+                if d == 0 || d > env.ttl_s {
+                    return Err(RpcError::invalid_params(format!(
+                        "deadline_s is 1 to {}",
+                        env.ttl_s
+                    )));
+                }
+                env.deadline_s = Some(d);
+            }
         }
         if let Some((thread, follows)) = follows {
             env.thread = thread;
@@ -651,6 +666,7 @@ impl Daemon {
                 store.insert(&env, &to.to_string()).map_err(store_err)?;
             }
             self.forward(host, &env)?;
+            self.arm_deadline(&env);
             return Ok(json!({
                 "id": env.id, "thread": env.thread, "to_endpoint": to.to_string(),
                 "woken": false, "host": host,
@@ -709,6 +725,7 @@ impl Daemon {
             }
             (to_endpoint, wake)
         };
+        self.arm_deadline(env);
         let woken = wake.is_some();
         if let Some(job) = wake {
             self.waking
@@ -846,7 +863,11 @@ impl Daemon {
 
     /// Run one headless turn of the woken agent and post its final text as the reply.
     async fn run_wake(self: Arc<Self>, job: WakeJob, ask: Envelope) {
-        let outcome = self.wake_turn(&job, &ask).await;
+        let outcome = tokio::select! {
+            outcome = self.wake_turn(&job, &ask) => outcome,
+            // Its deadline passed: dropping the turn kills it (kill_on_drop).
+            _ = self.expired.of(ask.id) => return,
+        };
         self.finish_wake(&job, &ask, outcome);
     }
 
@@ -861,17 +882,18 @@ impl Daemon {
             name: job.endpoint.clone(),
             host: None,
         };
+        if let Ok(out) = &outcome
+            && let Some(sid) = &out.session
+            && let Err(e) = self.store().set_session(&job.endpoint, sid)
+        {
+            eprintln!("comosd: could not save session for {}: {e}", job.endpoint);
+        }
+        // Answered already (a decline or busy with comos_reply), or failed at its deadline.
+        if self.ask_ended(ask.id) {
+            return;
+        }
         let env = match outcome {
             Ok(out) => {
-                if let Some(sid) = &out.session
-                    && let Err(e) = self.store().set_session(&job.endpoint, sid)
-                {
-                    eprintln!("comosd: could not save session for {}: {e}", job.endpoint);
-                }
-                // It declined or was busy with comos_reply: that is its answer, sent already.
-                if self.ask_ended(ask.id) {
-                    return;
-                }
                 let mut reply = ask.reply(from, out.text);
                 exchange::settle(ask, &mut reply);
                 reply
@@ -912,6 +934,9 @@ impl Daemon {
         ask: &Envelope,
     ) -> Result<adapters::Outcome, String> {
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
+        if self.ask_ended(ask.id) {
+            return Err("the ask ended while it waited for a wake slot".into());
+        }
         // The turn's own MCP server would otherwise see this ask in its inbox and reply twice.
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
@@ -1004,6 +1029,12 @@ impl Daemon {
                 return Err(RpcError::app(
                     "not_addressed_to_you",
                     format!("message {} was sent to {}", p.message_id, orig.to_endpoint),
+                ));
+            }
+            if orig.state == Some(comos_proto::AskState::Failed) {
+                return Err(RpcError::app(
+                    "expired",
+                    format!("ask {} has failed (its deadline passed)", p.message_id),
                 ));
             }
             let status = exchange::reply_status(p.status.as_deref())?;

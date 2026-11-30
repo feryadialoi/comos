@@ -6,6 +6,37 @@ use comos_store::StoredMessage;
 
 use super::*;
 
+/// Asks whose deadline passed while a turn may still answer them (DESIGN.md section 5.2).
+#[derive(Default)]
+pub(super) struct Expired {
+    ids: Mutex<HashSet<Uuid>>,
+    notify: Notify,
+}
+
+impl Expired {
+    fn mark(&self, id: Uuid) {
+        self.ids.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        self.notify.notify_waiters();
+    }
+
+    fn forget(&self, id: Uuid) {
+        self.ids.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+    }
+
+    /// Resolves once `id` has expired: race a turn against it.
+    pub(super) async fn of(&self, id: Uuid) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ids.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
 /// Most targets one fan-out ask has (DESIGN.md section 5.2).
 pub(super) const MAX_TARGETS: usize = 5;
 
@@ -307,6 +338,65 @@ impl Daemon {
         };
         self.receipt(&ask, None, Some(&text));
         Ok(json!({ "id": ask.id }))
+    }
+
+    /// Fail `ask` at its deadline if it is still open then (DESIGN.md section 5.2).
+    pub(super) fn arm_deadline(self: &Arc<Self>, ask: &Envelope) {
+        let Some(at) = ask.deadline() else {
+            return;
+        };
+        let wait = (at - OffsetDateTime::now_utc()).max(time::Duration::ZERO);
+        let wait = Duration::try_from(wait).unwrap_or(Duration::ZERO);
+        let d = self.clone();
+        let ask = ask.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            d.expire(&ask);
+        });
+    }
+
+    /// The deadline of `ask` passed: withdraw it, stop a turn answering it, and (for a local
+    /// sender) post the `timeout` error. A sender on another host gets it from its own daemon,
+    /// which ran the same timer.
+    fn expire(self: &Arc<Self>, ask: &Envelope) {
+        let withdrawn = match self.store().withdraw(ask.id, OffsetDateTime::now_utc()) {
+            Ok(w) => w,
+            Err(e) => {
+                eprintln!("comosd: could not withdraw {}: {e}", ask.id);
+                return;
+            }
+        };
+        if !withdrawn {
+            return; // answered or failed in time
+        }
+        self.expired.mark(ask.id);
+        if let Address::Endpoint { name, host: None } = &ask.from {
+            let secs = ask.deadline_s.unwrap_or(0);
+            let err = ask.error(
+                ask.to.clone(),
+                "timeout",
+                format!("no answer within its deadline of {secs}s"),
+            );
+            if let Err(e) = self.store().insert(&err, name) {
+                eprintln!("comosd: could not store timeout: {e}");
+            }
+        }
+        self.notify.notify_waiters();
+        // A turn still racing it sees the mark; one that has not started finds it ended.
+        let d = self.clone();
+        let id = ask.id;
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            d.expired.forget(id);
+        });
+    }
+
+    /// After a restart: the deadlines of the asks still open.
+    pub(super) fn rearm_deadlines(self: &Arc<Self>) {
+        match self.store().open_asks() {
+            Ok(asks) => asks.iter().for_each(|m| self.arm_deadline(&m.envelope)),
+            Err(e) => eprintln!("comosd: open asks: {e}"),
+        }
     }
 
     /// The working directory an endpoint registered with.

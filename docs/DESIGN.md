@@ -169,8 +169,10 @@ connected, and applied only to an ask that host was sent.
   a `note`.
 - **Deadline.** `deadline_s` on an ask: when it passes with the ask open, the sender gets an
   `error` with code `timeout`, a woken or warm turn answering it is cancelled, and the target's
-  unread copy is withdrawn (a late `comos_reply` is refused with `expired`). The timer is in
-  memory: a daemon restart drops it, and the ask then ends by its `ttl_s` as before.
+  unread copy is withdrawn (a late `comos_reply` is refused with `expired`). A warm turn is
+  cancelled and its process stays warm; a headless turn is killed. Between hosts each daemon
+  runs the timer: the sender's posts the error, the target's withdraws and cancels. Timers are
+  armed again for the open asks when a daemon starts.
 
 ### 5.3 One protocol
 

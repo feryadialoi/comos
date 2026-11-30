@@ -42,6 +42,22 @@ pub(super) fn warm_kind(kind: AgentKind) -> bool {
     kind == AgentKind::Claude
 }
 
+/// Cancel the running turn and wait (10 s at most) for it to end. Returns whether it ended, so
+/// the process can take the next ask.
+async fn cancel_turn(handle: &mut comos_workers::Handle) -> bool {
+    if handle.commands.send(Command::Cancel).is_err() {
+        return false;
+    }
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        match tokio::time::timeout_at(until, handle.events.recv()).await {
+            Ok(Some(Event::TurnEnded { .. })) => return true,
+            Ok(Some(Event::Exited { .. }) | None) | Err(_) => return false,
+            Ok(Some(_)) => {}
+        }
+    }
+}
+
 /// Whether an approval request is for a comos tool, by the names the CLIs use: claude
 /// `mcp__comos__comos_ask`, agy `mcp_comos_comos_ask`.
 fn is_comos_tool(tool: &str) -> bool {
@@ -111,6 +127,9 @@ enum Failed {
     TimedOut(String),
     /// Anything else: the one-shot turn answers this ask.
     Warm(String),
+    /// The ask's deadline passed and its turn was cancelled; `clean`: the turn ended, so the
+    /// process stays warm for the next ask.
+    Expired { clean: bool },
 }
 
 impl Daemon {
@@ -214,6 +233,10 @@ impl Daemon {
     ) -> Result<adapters::Outcome, String> {
         // Counted in max_concurrent_wakes for the turn only, not while the process idles.
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
+        // Its deadline passed while it was queued here: nothing to answer.
+        if self.ask_ended(ask.id) {
+            return Err("the ask ended while it was queued".into());
+        }
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
             .map_err(|e| e.to_string())?;
@@ -224,10 +247,14 @@ impl Daemon {
         let outcome = match tried {
             Ok(out) => Ok(out),
             Err(failed) => {
-                if let Some(p) = proc.take() {
+                // A turn cancelled cleanly at its deadline leaves the process warm.
+                if !matches!(failed, Failed::Expired { clean: true })
+                    && let Some(p) = proc.take()
+                {
                     p.stop(&self.warm, &job.endpoint);
                 }
                 match failed {
+                    Failed::Expired { .. } => Err("cancelled at its deadline".into()),
                     Failed::TimedOut(msg) => Err(msg),
                     Failed::Warm(why) => {
                         eprintln!(
@@ -300,7 +327,13 @@ impl Daemon {
         let wall = Duration::from_secs(u64::from(self.cfg.limits.wake_wall_s));
         let deadline = Instant::now() + wall;
         loop {
-            let ev = match tokio::time::timeout_at(deadline, p.handle.events.recv()).await {
+            let next = tokio::select! {
+                next = tokio::time::timeout_at(deadline, p.handle.events.recv()) => next,
+                _ = self.expired.of(ask.id) => {
+                    return Err(Failed::Expired { clean: cancel_turn(&mut p.handle).await });
+                }
+            };
+            let ev = match next {
                 Err(_) => {
                     return Err(Failed::TimedOut(format!(
                         "timed out after {}s",

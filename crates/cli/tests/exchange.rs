@@ -21,6 +21,7 @@ prompt="$*"
 gate=$(printf '%s' "$prompt" | sed -n 's/.*gate:\([a-z0-9]*\).*/\1/p' | head -1)
 case "$prompt" in *fail-now*) echo "no such model" >&2; exit 1 ;; esac
 if [ -n "$gate" ]; then
+  echo $$ > "$DIR/pid-$gate"
   until [ -e "$DIR/$gate" ]; do sleep 0.05; done
 fi
 answer=$(printf '%s' "$prompt" | sed -n 's/.*answer:\([^ ]*\).*/\1/p' | head -1)
@@ -550,4 +551,65 @@ fn an_ask_that_expects_json_gets_data_or_data_null_with_a_note() {
     );
     assert_eq!(woken["messages"][0]["data"], json!({ "ok": true }), "{woken}");
     assert!(woken["messages"][0].get("note").is_none(), "{woken}");
+}
+
+#[test]
+fn an_ask_past_its_deadline_fails_with_timeout_and_is_withdrawn() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+
+    // Never read: the sender gets a timeout error and the target never sees the ask.
+    let r = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "codex.w.1", "text": "q", "deadline_s": 1, "wait_s": 50 }),
+    );
+    let err = &r["messages"][0];
+    assert_eq!(err["kind"], json!("error"), "{r}");
+    assert_eq!(err["code"], json!("timeout"), "{r}");
+    assert_eq!(b.tool("comos_inbox", json!({})), json!({ "pending": true }));
+
+    // Read but not answered in time: a late reply is refused.
+    let sent = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "codex.w.1", "text": "q2", "deadline_s": 1 }),
+    );
+    let id = b.tool("comos_inbox", json!({}))["messages"][0]["id"].clone();
+    let err = common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("timeout");
+    assert_eq!(err["code"], json!("timeout"));
+    let why = refused(&mut b, "comos_reply", json!({ "message_id": id, "text": "late" }));
+    assert!(why.starts_with("expired: "), "{why}");
+
+    let why = refused(
+        &mut s.asker,
+        "comos_ask",
+        json!({ "to": "codex.w.1", "text": "q", "deadline_s": 0 }),
+    );
+    assert!(why.contains("deadline_s is 1 to"), "{why}");
+}
+
+#[test]
+fn a_woken_turn_past_the_deadline_is_stopped() {
+    let mut s = Setup::new("");
+    let r = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "gate:never", "deadline_s": 1, "wait_s": 50 }),
+    );
+    assert_eq!(r["messages"][0]["code"], json!("timeout"), "{r}");
+    // The headless CLI that was answering it is gone.
+    let pid = std::fs::read_to_string(s.root().join("pid-never")).expect("pid file");
+    let end = Instant::now() + Duration::from_secs(30);
+    while std::process::Command::new("kill")
+        .args(["-0", pid.trim()])
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        assert!(Instant::now() < end, "turn {pid} still runs");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // And only the timeout came back: no second answer when the turn was stopped.
+    assert_eq!(
+        s.asker
+            .tool("comos_wait", json!({ "thread": r["thread"], "timeout_s": 0 })),
+        json!({ "pending": true })
+    );
 }

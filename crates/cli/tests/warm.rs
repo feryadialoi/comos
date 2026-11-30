@@ -36,6 +36,9 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
   while IFS= read -r line; do
     case "$line" in
       *comos-init*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"comos-init","response":{}}}' ;;
+      *'"subtype":"interrupt"'*)
+        echo "interrupted" >> "$LOG"
+        echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":""}' ;;
       *'"type":"user"'*)
         n=$((n+1))
         case "$line" in *relay*)
@@ -43,6 +46,8 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_send\",\"arguments\":{\"to\":\"pi.w.1\",\"text\":\"relayed\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done ;;
         esac
+        # A turn that runs until it is interrupted.
+        case "$line" in *hold-turn*) continue ;; esac
         case "$line" in *decline-it*)
           id=$((n+300))
           mid=$(printf '%s' "$line" | sed -n 's/.*message_id \([0-9a-f-]*\).*/\1/p')
@@ -337,6 +342,22 @@ fn a_woken_answerer_declines_with_comos_reply_and_its_final_text_is_not_sent_too
         .filter(|m| m["kind"] != json!("ask"))
         .count();
     assert_eq!(replies, 1, "{log}");
+}
+
+#[test]
+fn a_warm_turn_past_its_deadline_is_cancelled_and_the_process_stays_warm() {
+    let mut s = setup("serve", "");
+    let first = ask(&mut s.asker, "claude", "one");
+    let (pid, _) = warm(&first);
+    let endpoint = first["from"].as_str().expect("from").to_owned();
+    let r = s.asker.tool(
+        "comos_ask",
+        json!({ "to": endpoint, "text": "hold-turn", "deadline_s": 1, "wait_s": 50 }),
+    );
+    assert_eq!(r["messages"][0]["code"], json!("timeout"), "{r}");
+    let next = ask(&mut s.asker, &endpoint, "three");
+    assert_eq!(warm(&next), (pid, 3), "the same process took the next ask");
+    assert!(log_lines(&s.log).contains(&"interrupted".to_owned()));
 }
 
 #[test]
