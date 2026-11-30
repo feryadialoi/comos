@@ -699,3 +699,10 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   and shell calls, so every memory or search tool of a worker went to its supervisor. An allowed
   tool is an `approval_auto` event with the rule `allowed_tool`. The name is all that is
   matched: listing a shell tool (`Bash`) would allow every command, hold rules included.
+- **OpenCode shell events carry the command.** opencode announces a tool call as a `tool_call`
+  with `status: "pending"` before its input is whole: a shell call has only `{"cwd": ...}`
+  there, and the command arrives in a later `tool_call_update` (`rawInput.command`, sent twice,
+  then one with `status: "completed"` and no input; captured from a real run). The ACP driver
+  holds a `pending` call and records its `tool` event from the first update that has an input,
+  or as announced when the call or the turn ends without one. So `comos watch`, `comos events`
+  and `comos top` show what ran. agy sends its input with the `tool_call` and is unchanged.
