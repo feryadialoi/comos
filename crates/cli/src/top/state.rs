@@ -509,6 +509,12 @@ pub enum Mode {
         worker: String,
         text: String,
     },
+    /// Typing a message for a worker's running task.
+    Steer {
+        task: String,
+        worker: String,
+        text: String,
+    },
 }
 
 /// What a key asks the outside world to do.
@@ -526,6 +532,10 @@ pub enum Action {
     Handover {
         task: String,
         to: String,
+    },
+    Steer {
+        task: String,
+        text: String,
     },
 }
 
@@ -600,6 +610,10 @@ pub struct App {
     pub seen: Seen,
     /// The request whose whole text fills the screen.
     pub reading: Option<String>,
+    /// The agent whose live view fills the screen, and how many rows it is scrolled up from
+    /// its latest.
+    pub inside: Option<NodeId>,
+    pub inside_scroll: usize,
     /// What the last action came to, whether it failed, and when.
     notice: Option<(String, bool, i64)>,
     /// A shorter way to say the notice.
@@ -637,6 +651,8 @@ impl App {
             mode: Mode::Normal,
             seen: Seen::new(),
             reading: None,
+            inside: None,
+            inside_scroll: 0,
             notice: None,
             notice_short: None,
             swapped_at: None,
@@ -720,6 +736,15 @@ impl App {
         let next = self.card_approval().map(|a| a.request_id.clone());
         if next.is_some() && next != card {
             self.swapped_at = Some(now);
+        }
+    }
+
+    /// Fill the screen with `node`'s live view, from its latest.
+    fn go_inside(&mut self, node: Option<NodeId>) {
+        if let Some(node) = node {
+            self.selected = Some(node.clone());
+            self.inside = Some(node);
+            self.inside_scroll = 0;
         }
     }
 
@@ -913,6 +938,18 @@ impl App {
             && Some(watched.as_str()) == task
         {
             events.extend(log.iter());
+        }
+        events.sort_by_key(|e| e.seq);
+        events.dedup_by_key(|e| e.seq);
+        events
+    }
+
+    /// Everything known of a worker for its live view: its task's events, its feed events and
+    /// tool calls, in order, each once.
+    pub fn inside_events(&self, worker: &str, task: Option<&str>) -> Vec<&FeedEvent> {
+        let mut events = self.detail_events(worker, task);
+        if let Some(feed) = self.activity.get(worker) {
+            events.extend(feed.iter().filter(|e| task.is_none() || e.task.as_deref() == task));
         }
         events.sort_by_key(|e| e.seq);
         events.dedup_by_key(|e| e.seq);
@@ -1193,6 +1230,11 @@ impl App {
 
     /// Keep the selection on a node the view shows.
     fn keep_selection(&mut self) {
+        // Inside an agent, the selection is that agent, listed or not.
+        if self.inside.is_some() {
+            self.selected = self.inside.clone();
+            return;
+        }
         let listed = self.listed();
         if let Some(selected) = &self.selected
             && listed.contains(selected)
@@ -1459,6 +1501,22 @@ impl App {
                     None
                 }
             },
+            Mode::Steer {
+                task,
+                worker,
+                mut text,
+            } => match key.code {
+                KeyCode::Enter => {
+                    let text = text.trim().to_owned();
+                    (!text.is_empty()).then_some(Action::Steer { task, text })
+                }
+                KeyCode::Esc => None,
+                code => {
+                    edit(&mut text, code, ctrl);
+                    self.mode = Mode::Steer { task, worker, text };
+                    None
+                }
+            },
         }
     }
 
@@ -1472,6 +1530,37 @@ impl App {
                 }
                 KeyCode::Char('q' | 'a' | 'd' | 'n') => {}
                 // The screen shows nothing else for a key to act on.
+                _ => return None,
+            }
+        }
+        if self.inside.is_some() && self.reading.is_none() {
+            match code {
+                KeyCode::Esc => {
+                    self.inside = None;
+                    self.inside_scroll = 0;
+                    self.keep_selection();
+                    return None;
+                }
+                KeyCode::Up => {
+                    self.inside_scroll = self.inside_scroll.saturating_add(1);
+                    return None;
+                }
+                KeyCode::Down => {
+                    self.inside_scroll = self.inside_scroll.saturating_sub(1);
+                    return None;
+                }
+                KeyCode::Char('s') => {
+                    let (task, worker) = self.running("steer", now)?;
+                    self.mode = Mode::Steer {
+                        task,
+                        worker,
+                        text: String::new(),
+                    };
+                    return None;
+                }
+                // What acts on the agent: answering, cancelling, handing over, reading a request.
+                KeyCode::Char('q' | 'a' | 'd' | 'n' | 'c' | 'h') | KeyCode::Enter => {}
+                // Nothing else is on this screen.
                 _ => return None,
             }
         }
@@ -1532,12 +1621,25 @@ impl App {
                     }
                 }
             }
+            // Into an agent from focus and the asks view, where it shows a held command
+            // whole; from there, or from the views, into a request too long for its card.
+            KeyCode::Enter if self.inside.is_none() && self.focus.is_some() => {
+                self.go_inside(self.selected.clone());
+            }
+            KeyCode::Enter if self.inside.is_none() && self.view == View::Asks => {
+                let to = self.ask_index().map(|at| self.asks[at].to.clone());
+                let node = to.map(|to| match self.worker(&to) {
+                    Some(_) => NodeId::Worker(to),
+                    None => NodeId::Supervisor(to),
+                });
+                self.go_inside(node);
+            }
             KeyCode::Enter => {
                 if let Some(id) = self.to_read() {
                     self.reading = Some(id);
                     // What the last screen refused says nothing about this one.
                     self.notice = None;
-                } else if self.focus.is_none() {
+                } else if self.inside.is_none() {
                     self.detail_open = !self.detail_open;
                 }
             }
@@ -2128,14 +2230,21 @@ pub mod tests {
         press(&mut app, KeyCode::Esc, 0);
         assert_eq!((app.reading.as_deref(), app.detail_open), (None, true));
 
-        // The asking worker's enter shows its request, in focus too.
+        // In focus, enter goes inside the asking worker, where its request shows whole; from
+        // there enter reads it, and each esc steps back one level.
         app.selected = Some(NodeId::Worker("agy.p.w1".into()));
         see_all(&mut app);
         press(&mut app, KeyCode::Char('f'), 0);
         press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.inside, Some(NodeId::Worker("agy.p.w1".into())));
+        assert_eq!(app.reading, None);
+        press(&mut app, KeyCode::Enter, 0);
         assert_eq!(app.reading.as_deref(), Some("r1"));
         press(&mut app, KeyCode::Esc, 0);
-        assert!(app.focus.is_some(), "the first esc closes the request");
+        assert!(app.inside.is_some(), "the first esc closes the request");
+        press(&mut app, KeyCode::Esc, 0);
+        assert!(app.inside.is_none() && app.focus.is_some(), "the second leaves the agent");
+        press(&mut app, KeyCode::Enter, 0);
         press(&mut app, KeyCode::Enter, 0);
         // Another request arriving does not take its place.
         let two = vec![
@@ -2202,12 +2311,17 @@ pub mod tests {
             ]
         );
         assert_eq!(app.totals(), (4, 0, 1230));
-        // The views and folding wait until focus is left.
-        for key in [KeyCode::Char('t'), KeyCode::Char(' '), KeyCode::Enter] {
+        // The views wait until focus is left, and its folding is its own.
+        for key in [KeyCode::Char('t'), KeyCode::Char(' ')] {
             press(&mut app, key, 0);
         }
         assert_eq!((app.view, app.detail_open), (View::Graph, true));
         assert!(app.collapsed.is_empty());
+        // Enter goes inside the selected worker; esc comes back to focus.
+        press(&mut app, KeyCode::Enter, 0);
+        assert_eq!(app.inside, Some(NodeId::Worker("agy.p.w1".into())));
+        press(&mut app, KeyCode::Esc, 0);
+        assert_eq!((app.inside.as_ref(), app.focus.as_deref()), (None, Some("human")));
         press(&mut app, KeyCode::Esc, 0);
         assert_eq!((app.focus.as_deref(), app.view), (None, View::Graph));
         assert_eq!(selected(&app), "agy.p.w1");

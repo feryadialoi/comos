@@ -210,6 +210,9 @@ pub async fn act(client: &Client, action: Action) -> Result<String, String> {
         Action::Handover { task, to } => {
             ("handover", json!({ "as": crate::caller(), "task": task, "to": to }))
         }
+        Action::Steer { task, text } => {
+            ("steer", json!({ "as": crate::caller(), "task": task, "text": text }))
+        }
     };
     let answer = call(client, method, params)
         .await
@@ -217,6 +220,7 @@ pub async fn act(client: &Client, action: Action) -> Result<String, String> {
     Ok(match action {
         Action::Approve { allow: true, .. } => "allowed".into(),
         Action::Approve { .. } => "denied".into(),
+        Action::Steer { .. } => "steered".into(),
         Action::Handover { .. } => format!(
             "handing over to {}",
             answer["worker"].as_str().unwrap_or("the new worker")

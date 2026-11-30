@@ -198,6 +198,10 @@ pub fn draw(frame: &mut Frame, app: &App, now: i64) -> Seen {
         request_view(frame.buffer_mut(), area, app, now, &mut seen);
         return seen;
     }
+    if app.inside.is_some() {
+        super::inside::draw(frame.buffer_mut(), area, app, now, &mut seen);
+        return seen;
+    }
     if app.focus.is_some() {
         focus::draw(frame.buffer_mut(), area, app, now, &mut seen);
         return seen;
@@ -1123,7 +1127,7 @@ pub(super) fn with_cwd(event: &FeedEvent, cwd: Option<&str>) -> serde_json::Valu
 }
 
 /// An event as the detail card shows it: a badge, its color and the detail.
-fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
+pub(super) fn event_words(event: &FeedEvent, cwd: Option<&str>) -> (String, events::Color, String) {
     use events::Color::{Amber, Dim, Plain};
     let data = with_cwd(event, cwd);
     let field = |key: &str| data[key].as_str().unwrap_or("").to_owned();
@@ -1249,6 +1253,9 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             format!("hand {worker} over to a kind or worker (enter, esc):"),
             text,
         ),
+        Mode::Steer { worker, text, .. } => {
+            prompt(format!("tell {worker} (enter sends, esc):"), text)
+        }
         Mode::ConfirmCancel { worker, task } => {
             let mut ask = format!("cancel task {task} on {worker}? y/n");
             // The question and its keys matter more than the id.
@@ -1275,6 +1282,15 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
                 };
                 vec![(hints.to_owned(), dim())]
             }
+            None if app.inside.is_some() => {
+                let hints = [
+                    "esc back · ↑↓ scroll · s steer · c cancel · a allow · d deny · n note · h handover · q",
+                    "esc back · ↑↓ · s steer · c cancel · a/d/n · h · q",
+                    "esc · ↑↓ · s · c · a/d/n · q",
+                ];
+                let fits = hints.into_iter().find(|h| columns(h) <= width);
+                vec![(fits.unwrap_or("esc back").to_owned(), dim())]
+            }
             None => vec![(keys(width, app.focus.is_some()).to_owned(), dim())],
         },
     };
@@ -1286,6 +1302,7 @@ fn keys(width: usize, focused: bool) -> &'static str {
     let (hints, shortest) = if focused {
         (
             vec![
+                "←↑↓→ move · enter inside · space fold · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ move · space fold · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ move · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ · a/d/n answer · c cancel · h handover  [ ] switch · esc all · q",
@@ -2050,7 +2067,7 @@ pub(super) mod tests {
     #[test]
     fn at_any_size_whole_means_all_of_the_command_is_in_the_frame() {
         let long = format!("{PUSH} && echo 休息好 ⚠️ done");
-        for view in ["tree", "graph", "timeline", "focus", "detail"] {
+        for view in ["tree", "graph", "timeline", "focus", "inside", "detail"] {
             let mut app = asking(&long);
             app.view = match view {
                 "graph" => View::Graph,
@@ -2060,6 +2077,9 @@ pub(super) mod tests {
             app.selected = Some(NodeId::Worker("codex.comos.w1".into()));
             if view == "focus" {
                 app.focus = Some("human".into());
+            }
+            if view == "inside" {
+                app.inside = Some(NodeId::Worker("codex.comos.w1".into()));
             }
             if view == "detail" {
                 app.reading = Some("r1".into());

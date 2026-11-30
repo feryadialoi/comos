@@ -473,7 +473,7 @@ fn check_line(app: &App, worker: &WorkerRow, task: Option<&TaskRow>, width: usiz
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
@@ -488,7 +488,7 @@ mod tests {
 
     /// The draw tests' scene with a done check on the lead's task, its branch and tool calls,
     /// and a second supervisor with one worker.
-    fn two_supervisors() -> App {
+    pub(in crate::top) fn two_supervisors() -> App {
         let mut app = scene();
         app.workers[0].branch = Some("comos/claude.comos.w1".into());
         let mut workers = app.workers.clone();
@@ -554,7 +554,7 @@ mod tests {
     }
 
     /// Two asks: the supervisor's to an agent that is no worker, and a worker's to another.
-    fn with_asks() -> App {
+    pub(in crate::top) fn with_asks() -> App {
         use crate::top::state::{Answering, AskRow};
         let mut app = two_supervisors();
         app.asks = vec![
@@ -620,7 +620,7 @@ mod tests {
         assert!(!frame.contains("agy.site.w1"), "{frame}");
         assert!(!frame.contains("npm run deploy"), "{frame}");
         assert!(!frame.contains("who supervises whom"), "{frame}");
-        has(&frame, "←↑↓→ move · space fold · a allow · d deny · n note");
+        has(&frame, "←↑↓→ move · enter inside · space fold · a allow · d deny · n note");
         assert!(frame.lines().all(|l| columns(l) <= 200), "{frame}");
         // Narrower than the graph: it pans so the selected card shows whole.
         press(&mut app, KeyCode::Down, 0);

@@ -5,6 +5,7 @@
 
 mod draw;
 mod focus;
+mod inside;
 pub(crate) mod layout;
 mod poll;
 mod request;
