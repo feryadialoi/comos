@@ -261,6 +261,8 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "thread": if kind == "ask" { args.get("thread").cloned() } else { None },
                 "text": str_arg(&args, "text")?,
                 "refs": args.get("refs").cloned().unwrap_or(json!([])),
+                "expects": if kind == "ask" { args.get("expects").cloned() } else { None },
+                "shape": if kind == "ask" { args.get("shape").cloned() } else { None },
                 "kind": kind,
                 "tier": args.get("tier"),
                 "model": args.get("model"),
@@ -275,6 +277,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "text": str_arg(&args, "text")?,
                 "status": args.get("status"),
                 "refs": args.get("refs").cloned().unwrap_or(json!([])),
+                "data": args.get("data"),
             });
             state.call_as("reply", p).await
         }
@@ -334,7 +337,12 @@ fn remove(v: &mut Value, keys: &[&str]) {
 fn drop_nulls(v: &mut Value) {
     match v {
         Value::Object(o) => {
-            o.retain(|_, x| !x.is_null());
+            // A reply that should have had data and had none says so: `data: null` and a note.
+            let noted = o.get("note").is_some_and(|n| !n.is_null());
+            o.retain(|k, x| !x.is_null() || (noted && k == "data"));
+            if noted {
+                o.entry("data").or_insert(Value::Null);
+            }
             o.values_mut().for_each(drop_nulls);
         }
         Value::Array(a) => a.iter_mut().for_each(drop_nulls),
@@ -356,6 +364,10 @@ fn lean_message(m: &Value) -> Value {
         "code": m.get("code"),
         "text": m["body"]["text"],
         "refs": refs_of(m),
+        "expects": m.get("expects"),
+        "shape": m.get("shape"),
+        "data": m.get("data"),
+        "note": m.get("note"),
         "created_at": at,
     })
 }
@@ -508,7 +520,9 @@ fn tools() -> Value {
                 "text": s(),
                 "thread": text("Follow up there; to defaults to who answered you."),
                 "refs": refs("Instead of pasting: {path, lines?}, {commit} or {task}."),
-                "tier": tier("Model class of a woken agent or worker: deep (Opus), standard, fast (Haiku)."),
+                "expects": { "type": "string", "enum": ["json"], "description": "Answer as JSON data." },
+                "shape": text("Its shape, briefly."),
+                "tier": tier("Model class: deep (Opus), standard, fast (Haiku)."),
                 "model": text("Exact model id; wins over tier."),
                 "wait_s": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Wait this long here for the reply." },
             }),
@@ -529,6 +543,7 @@ fn tools() -> Value {
                 "text": text("The answer, or why not."),
                 "refs": refs("As in comos_ask."),
                 "status": { "type": "string", "enum": ["ok", "declined", "busy"], "description": "declined: will not; busy: not now." },
+                "data": text("JSON answer (as text), if the ask expects json."),
             }),
             &["message_id", "text"],
         ),

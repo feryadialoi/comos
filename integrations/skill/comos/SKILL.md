@@ -47,6 +47,11 @@ takes `{path, lines?}` (a relative path is made absolute from your directory), `
 `{task}`. The receiver sees them as a short list under the text. A file ref to another machine
 arrives marked remote, since that agent cannot open it: quote what matters there.
 
+When you need an answer your code can read, add `expects: "json"` (and a short `shape`, such as
+`{ok: bool, issues: [string]}`): the reply's `data` is that value. A reply without valid data
+still arrives, with `data: null` and a `note`. When an ask you get wants JSON, pass it as
+`comos_reply` `data` (JSON text) with a short `text`.
+
 To ask several agents the same thing, give `to` up to 5 addresses, comma-separated: one
 thread, one ask each. `comos_wait` there returns replies as they come plus `waiting_on` (who is
 still open, and where); `all: true` waits until every ask has ended. `comos_ask` with `wait_s`

@@ -1,7 +1,7 @@
 //! The message plane beyond send and reply, DESIGN.md sections 5.1 and 5.2: where an ask is
 //! (its state and progress), and the receipts that carry both back to the host that asked.
 
-use comos_proto::{AskState, Ref, ReplyStatus};
+use comos_proto::{AskState, Expects, Ref, ReplyStatus};
 use comos_store::StoredMessage;
 
 use super::*;
@@ -68,6 +68,31 @@ pub(super) fn checked_refs(mut refs: Vec<Ref>, cwd: Option<&str>) -> Result<Vec<
         }
     }
     Ok(refs)
+}
+
+/// Longest `shape` hint kept, in characters.
+pub(super) const SHAPE_MAX: usize = 300;
+
+/// A reply to an ask that expects json (DESIGN.md section 5.2): its `data`, else the JSON in
+/// its text, else a `note` that there was none. Never dropped.
+pub(super) fn settle(ask: &Envelope, reply: &mut Envelope) {
+    if ask.expects != Some(Expects::Json) || reply.data.is_some() {
+        return;
+    }
+    reply.data = comos_proto::json_in(&reply.body.text);
+    if reply.data.is_none() && reply.status.is_none() {
+        reply.note = Some("the answer had no valid JSON data".into());
+    }
+}
+
+/// A reply's `data` argument: a JSON value, or JSON in a string (the form every client's
+/// schema takes). Text that is not JSON is no data.
+pub(super) fn data_arg(v: Option<Value>) -> Option<Value> {
+    match v? {
+        Value::Null => None,
+        Value::String(s) => serde_json::from_str(&s).ok(),
+        other => Some(other),
+    }
 }
 
 /// Longest progress line kept, in characters.

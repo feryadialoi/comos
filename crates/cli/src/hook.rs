@@ -293,6 +293,15 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
             body = m["body"]["text"].as_str().unwrap_or(""),
             refs = comos_proto::refs_block(&refs),
         ));
+        if m["expects"] == json!("json") {
+            let shape = m["shape"]
+                .as_str()
+                .map(|s| format!(", shaped like {s}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "It wants a JSON answer{shape}: give it as comos_reply data, with text.\n"
+            ));
+        }
     }
     if asks > 0 {
         out.push_str(
@@ -353,6 +362,17 @@ mod tests {
                                                           { "commit": "c1", "remote": false }] } });
         let t = text("e", &[m]);
         assert!(t.contains("---\nsee\nRefs:\n- /r/a.rs:3\n- commit c1\n---"), "{t}");
+    }
+
+    #[test]
+    fn text_says_when_an_ask_wants_json() {
+        let m = json!({ "kind": "ask", "from": "a", "id": "i", "thread": "t", "expects": "json",
+                        "shape": "{ok: bool}", "body": { "text": "ok?" } });
+        let t = text("e", &[m]);
+        assert!(
+            t.contains("It wants a JSON answer, shaped like {ok: bool}: give it as comos_reply data"),
+            "{t}"
+        );
     }
 
     #[test]

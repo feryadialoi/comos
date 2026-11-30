@@ -175,7 +175,9 @@ done
         text.starts_with(&format!("task {id} on {worker}: done\nxxx")),
         "{text}"
     );
-    let kept = text.matches('x').count();
+    // The body only: the worker's name comes from a random temp dir and may hold an x.
+    let body = text.split_once('\n').map_or("", |(_, b)| b);
+    let kept = body.matches('x').count();
     assert!(
         text.ends_with(&format!(
             "x\n(cut, {} more characters: comos_watch {id})",

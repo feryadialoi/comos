@@ -26,6 +26,8 @@ fi
 answer=$(printf '%s' "$prompt" | sed -n 's/.*answer:\([^ ]*\).*/\1/p' | head -1)
 [ -n "$answer" ] || answer=done
 case "$prompt" in *"- commit abc123"*) answer=saw-ref ;; esac
+# Told to answer as JSON of that shape: the JSON, escaped for the result string.
+case "$prompt" in *"as a JSON value, shaped like {ok: bool}"*) answer='Done.\n```json\n{\"ok\":true}\n```' ;; esac
 case "$prompt" in *show-resume*)
   answer="resume=$(printf '%s' "$prompt" | sed -n 's/.*--resume \([^ ]*\).*/\1/p')" ;;
 esac
@@ -504,4 +506,48 @@ fn a_fan_out_reports_a_target_it_cannot_ask_and_keeps_the_rest() {
         json!({ "to": "codex.w.1, pi", "text": "q" }),
     );
     assert!(why.contains("only an ask"), "{why}");
+}
+
+#[test]
+fn an_ask_that_expects_json_gets_data_or_data_null_with_a_note() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let mut round = |data: Option<Value>, text: &str| {
+        let sent = s.asker.tool(
+            "comos_ask",
+            json!({ "to": "codex.w.1", "text": "ok?", "expects": "json", "shape": "{ok: bool}" }),
+        );
+        let ask = b.tool("comos_inbox", json!({}))["messages"][0].clone();
+        assert_eq!(ask["expects"], json!("json"), "{ask}");
+        assert_eq!(ask["shape"], json!("{ok: bool}"), "{ask}");
+        let mut args = json!({ "message_id": ask["id"], "text": text });
+        if let Some(d) = data {
+            args["data"] = d;
+        }
+        b.tool("comos_reply", args);
+        common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("reply")
+    };
+    // data as JSON text (what every client's schema takes), or as a value.
+    let r = round(Some(json!("{\"ok\":true}")), "yes");
+    assert_eq!(r["data"], json!({ "ok": true }), "{r}");
+    assert_eq!(r["text"], json!("yes"));
+    let r = round(Some(json!([1, 2])), "list");
+    assert_eq!(r["data"], json!([1, 2]), "{r}");
+    // No data, but the text is JSON.
+    let r = round(None, "{\"ok\":false}");
+    assert_eq!(r["data"], json!({ "ok": false }), "{r}");
+    // No valid data: still delivered, with data null and a note.
+    let r = round(Some(json!("{broken")), "no idea");
+    assert_eq!(r["data"], Value::Null, "{r}");
+    assert!(r.as_object().expect("object").contains_key("data"), "{r}");
+    assert_eq!(r["note"], json!("the answer had no valid JSON data"), "{r}");
+    assert_eq!(r["text"], json!("no idea"));
+
+    // A woken agent is told the shape in its prompt; its final text's json block is the data.
+    let woken = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "check", "expects": "json", "shape": "{ok: bool}", "wait_s": 50 }),
+    );
+    assert_eq!(woken["messages"][0]["data"], json!({ "ok": true }), "{woken}");
+    assert!(woken["messages"][0].get("note").is_none(), "{woken}");
 }

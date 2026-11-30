@@ -299,6 +299,9 @@ struct SendParams {
     text: String,
     #[serde(default)]
     refs: Vec<comos_proto::Ref>,
+    /// An ask: the answer as JSON `data`, optionally of this `shape` (DESIGN.md section 5.2).
+    expects: Option<comos_proto::Expects>,
+    shape: Option<String>,
     tier: Option<Tier>,
     model: Option<String>,
     /// Hops inherited by a woken turn (COMOS_HOPS), so a chain of wakes stays bounded.
@@ -320,6 +323,8 @@ struct ReplyParams {
     status: Option<String>,
     #[serde(default)]
     refs: Vec<comos_proto::Ref>,
+    /// The structured answer to an ask that expects json.
+    data: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -617,6 +622,13 @@ impl Daemon {
         };
         let mut env = Envelope::new(from, to.clone(), p.kind, p.text);
         env.body.refs = exchange::checked_refs(p.refs, self.cwd_of(&p.caller).as_deref())?;
+        if p.kind == MessageKind::Ask {
+            env.expects = p.expects;
+            env.shape = p
+                .shape
+                .filter(|_| p.expects.is_some())
+                .map(|s| s.chars().take(exchange::SHAPE_MAX).collect());
+        }
         if let Some((thread, follows)) = follows {
             env.thread = thread;
             env.reply_to = follows;
@@ -860,7 +872,9 @@ impl Daemon {
                 if self.ask_ended(ask.id) {
                     return;
                 }
-                ask.reply(from, out.text)
+                let mut reply = ask.reply(from, out.text);
+                exchange::settle(ask, &mut reply);
+                reply
             }
             Err(msg) => {
                 eprintln!("comosd: wake {} failed: {msg}", job.endpoint);
@@ -1025,6 +1039,8 @@ impl Daemon {
             env.status = status;
             let cwd = store.endpoint(&p.caller).ok().flatten().and_then(|e| e.cwd);
             env.body.refs = exchange::checked_refs(p.refs, cwd.as_deref())?;
+            env.data = exchange::data_arg(p.data);
+            exchange::settle(&orig.envelope, &mut env);
             self.cfg
                 .limits
                 .check_hops(&env)
@@ -1119,7 +1135,20 @@ fn wake_prompt(ask: &Envelope) -> String {
         thread = ask.thread,
         text = ask.body.text,
         refs = comos_proto::refs_block(&ask.body.refs),
-    )
+    ) + &json_request(ask, "end your final message with it in a ```json block")
+}
+
+/// What an ask that expects json asks of its answer (DESIGN.md section 5.2), or nothing.
+fn json_request(ask: &Envelope, how: &str) -> String {
+    if ask.expects != Some(comos_proto::Expects::Json) {
+        return String::new();
+    }
+    let shape = ask
+        .shape
+        .as_deref()
+        .map(|s| format!(", shaped like {s}"))
+        .unwrap_or_default();
+    format!(" The sender wants the answer as a JSON value{shape}: {how}.")
 }
 
 fn response(id: Value, out: RpcResult) -> Response {
