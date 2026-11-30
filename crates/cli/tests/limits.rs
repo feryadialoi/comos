@@ -524,6 +524,54 @@ fn a_subtree_over_its_token_budget_gets_no_spawn_or_dispatch() {
 }
 
 #[test]
+fn a_resumed_workers_token_total_survives_a_daemon_restart() {
+    let d = Daemon::start("");
+    // The first worker of the name is killed: its turn is not the second one's.
+    let first = d.spawn("human");
+    d.turn(&first);
+    d.kill(&first);
+    let worker = d.spawn("human");
+    assert_eq!(worker, first);
+    d.turn(&worker);
+    d.turn(&worker);
+    let idle = d.spawn("human");
+    let total = json!({
+        "input_tokens": 2000, "output_tokens": 400, "cached_tokens": 68, "cost_usd": null,
+    });
+    assert_eq!(d.status(&worker)["usage"], total);
+
+    d.restart();
+    wait_for("the workers to resume", || {
+        d.status(&worker)["state"] == json!("idle") && d.status(&idle)["state"] == json!("idle")
+    });
+    assert_eq!(d.status(&worker)["usage"], total);
+    // A worker that has had no turn has no usage, as before the restart.
+    assert_eq!(d.status(&idle)["usage"], json!(null));
+    let comos = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .args(args)
+            .env("COMOS_HOME", &d.home)
+            .env("COLUMNS", "100")
+            .env_remove("COMOS_WORKER")
+            .output()
+            .expect("run comos");
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let status: Value = serde_json::from_str(&comos(&["status"])).expect("status as JSON");
+    let of_worker = status.as_array().and_then(|all| {
+        all.iter().find(|w| w["name"] == json!(worker))
+    });
+    assert_eq!(of_worker.expect("the worker")["usage"], total);
+    let frame = comos(&["top", "--once"]);
+    assert!(frame.contains("2 of 10 workers · 0 waiting on you · 2.5k tokens"), "{frame}");
+
+    // The next turn adds to the restored total.
+    d.turn(&worker);
+    assert_eq!(d.status(&worker)["usage"]["input_tokens"], json!(3000));
+}
+
+#[test]
 fn a_dispatch_at_the_budget_is_still_allowed() {
     let d = Daemon::start("subtree_token_budget = 2468\nbudget_window = \"total\"\n");
     let worker = d.spawn("human");

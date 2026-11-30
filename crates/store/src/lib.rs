@@ -690,6 +690,17 @@ impl Store {
         Ok(rows)
     }
 
+    /// The tasks given to a worker named `worker` that have usage stored, oldest first.
+    pub fn tasks_with_usage(&self, worker: &str) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM tasks WHERE worker = ?1 AND usage IS NOT NULL ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![worker], task_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
         Ok(self.conn.execute(
@@ -1449,6 +1460,9 @@ mod tests {
         // From a time on: the turn that ended at it counts, and the old row never does.
         assert_eq!(tokens(Some(noon)), 23);
         assert_eq!(tokens(Some(noon + second + second)), 0);
+        let of_worker = s.tasks_with_usage("w").expect("tasks");
+        assert_eq!(of_worker.len(), 4);
+        assert!(s.tasks_with_usage("other").expect("tasks").is_empty());
         assert_eq!(s.root_tokens("other", None).expect("tokens"), 0);
     }
 

@@ -328,7 +328,7 @@ the selected card. `comos top --focus <name>` opens focused, by supervisor, work
 ```
 
 It acts as `human`, like the other commands. Token totals count input, output and cached tokens,
-and restart from zero with the daemon, as in `comos status`. `comos top --once` prints one frame
+and a worker resumed after a daemon restart keeps its total, as in `comos status`. `comos top --once` prints one frame
 without color (at the terminal's width, else `COLUMNS`, else 100) and fails when no daemon
 answers, or when `--focus` names nothing.
 

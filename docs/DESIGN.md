@@ -702,3 +702,11 @@ passed the budget.
   of the window. The `comos top` focus header shows `subtree budget 1.2k of 5.0k today`.
 - The daemon's clock is a field of its own, so the tests set the time and the zone and need no
   sleep.
+
+### 16.2 Token totals survive a daemon restart (2026-11-30)
+
+`comos top` and `comos status` showed no tokens for a worker resumed after a daemon restart: the
+sum per worker lived only in the daemon's memory. On restart the daemon now sums the stored usage
+of the worker's tasks again (`tasks.usage`). Only the tasks created since the worker started
+count, so an earlier, killed worker of the same name adds nothing. The restored total is that of
+the tasks: a turn outside any task, which the live sum included, is not stored and is not in it.

@@ -973,10 +973,40 @@ impl Daemon {
                 model: row.model.clone(),
             };
             match self.launch_worker(&row, row.session.clone(), choice) {
-                Ok(_) => self.resumed_notice(&row),
+                Ok(_) => {
+                    // Its total so far lived in the daemon that ended: sum it again.
+                    let usage = self.stored_usage(&row);
+                    if let Some(w) = self.workers().get_mut(&row.name) {
+                        w.info.usage = usage;
+                    }
+                    self.resumed_notice(&row)
+                }
                 Err(e) => eprintln!("comosd: could not restore worker {}: {e:?}", row.name),
             }
         }
+    }
+
+    /// What the stored tasks of a worker say it has used. Only its own: an earlier worker of
+    /// the same name had its tasks before this one started.
+    fn stored_usage(&self, row: &comos_store::Worker) -> Option<Usage> {
+        let tasks = self
+            .store()
+            .tasks_with_usage(&row.name)
+            .inspect_err(|e| eprintln!("comosd: could not read the usage of {}: {e}", row.name))
+            .unwrap_or_default();
+        let mut sum = None;
+        for task in tasks.iter().filter(|t| t.created_at >= row.started_at) {
+            let Some(usage) = &task.usage else { continue };
+            let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
+            let turn = Usage {
+                input_tokens: count("input_tokens"),
+                output_tokens: count("output_tokens"),
+                cached_tokens: count("cached_tokens"),
+                cost_usd: usage.get("cost_usd").and_then(Value::as_f64),
+            };
+            Usage::merge(&mut sum, Some(turn));
+        }
+        sum
     }
 
     /// Tell the supervisor its worker came back after a daemon restart, here or over the mesh.
