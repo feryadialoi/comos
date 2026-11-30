@@ -1,7 +1,7 @@
 //! The message plane beyond send and reply, DESIGN.md sections 5.1 and 5.2: where an ask is
 //! (its state and progress), and the receipts that carry both back to the host that asked.
 
-use comos_proto::{AskState, ReplyStatus};
+use comos_proto::{AskState, Ref, ReplyStatus};
 use comos_store::StoredMessage;
 
 use super::*;
@@ -16,6 +16,29 @@ pub(super) fn reply_status(s: Option<&str>) -> Result<Option<ReplyStatus>, RpcEr
             "status is ok, declined or busy, not {other}"
         ))),
     }
+}
+
+/// Check `refs` and make each relative path absolute against the sender's `cwd`, so the
+/// receiver, in another directory, can open it (DESIGN.md section 5).
+pub(super) fn checked_refs(mut refs: Vec<Ref>, cwd: Option<&str>) -> Result<Vec<Ref>, RpcError> {
+    if refs.len() > comos_proto::MAX_REFS {
+        return Err(RpcError::invalid_params(format!(
+            "at most {} refs",
+            comos_proto::MAX_REFS
+        )));
+    }
+    for r in &mut refs {
+        r.validate()
+            .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+        // Only the receiving daemon says what is remote.
+        r.remote = false;
+        if let (Some(p), Some(cwd)) = (&r.path, cwd)
+            && !std::path::Path::new(p).is_absolute()
+        {
+            r.path = Some(std::path::Path::new(cwd).join(p).display().to_string());
+        }
+    }
+    Ok(refs)
 }
 
 /// Longest progress line kept, in characters.
@@ -151,6 +174,11 @@ impl Daemon {
         };
         self.receipt(&ask, None, Some(&text));
         Ok(json!({ "id": ask.id }))
+    }
+
+    /// The working directory an endpoint registered with.
+    pub(super) fn cwd_of(&self, name: &str) -> Option<String> {
+        self.store().endpoint(name).ok().flatten().and_then(|e| e.cwd)
     }
 
     /// Whether an ask was answered or failed already.

@@ -25,6 +25,7 @@ if [ -n "$gate" ]; then
 fi
 answer=$(printf '%s' "$prompt" | sed -n 's/.*answer:\([^ ]*\).*/\1/p' | head -1)
 [ -n "$answer" ] || answer=done
+case "$prompt" in *"- commit abc123"*) answer=saw-ref ;; esac
 case "$prompt" in *show-resume*)
   answer="resume=$(printf '%s' "$prompt" | sed -n 's/.*--resume \([^ ]*\).*/\1/p')" ;;
 esac
@@ -342,4 +343,57 @@ fn a_reply_can_decline_or_be_busy_and_an_error_names_its_code() {
         json!({ "to": "claude.w.1", "text": "fyi" }),
     );
     assert!(why.starts_with("no_live_endpoint: "), "{why}");
+}
+
+#[test]
+fn refs_reach_the_receiver_as_short_lines_with_paths_made_absolute() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let refs = json!([
+        { "path": "src/parse.rs", "lines": "10-80" },
+        { "commit": "abc123" },
+        { "task": "0193-task" },
+    ]);
+    let sent = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "codex.w.1", "text": "review", "refs": refs }),
+    );
+    let got = b.tool("comos_inbox", json!({}))["messages"][0].clone();
+    // The sender's cwd as it registered it (macOS: /private/var/...).
+    let abs = s.work.canonicalize().expect("cwd").join("src/parse.rs");
+    assert_eq!(
+        got["refs"],
+        json!([format!("{}:10-80", abs.display()), "commit abc123", "task 0193-task"])
+    );
+
+    // A reply carries refs too; a tell as well.
+    b.tool(
+        "comos_reply",
+        json!({ "message_id": got["id"], "text": "see", "refs": [{ "path": "/tmp/x.rs" }] }),
+    );
+    let back = common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("reply");
+    assert_eq!(back["refs"], json!(["/tmp/x.rs"]));
+    s.asker.tool(
+        "comos_send",
+        json!({ "to": "codex.w.1", "text": "fyi", "refs": [{ "commit": "def" }] }),
+    );
+    assert_eq!(
+        b.tool("comos_inbox", json!({}))["messages"][0]["refs"],
+        json!(["commit def"])
+    );
+
+    // A ref names one thing.
+    let why = refused(
+        &mut s.asker,
+        "comos_send",
+        json!({ "to": "codex.w.1", "text": "x", "refs": [{ "commit": "a", "task": "b" }] }),
+    );
+    assert!(why.contains("exactly one of path, commit or task"), "{why}");
+
+    // A woken agent reads them under the text of its prompt.
+    let woken = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "look", "refs": [{ "commit": "abc123" }], "wait_s": 50 }),
+    );
+    assert_eq!(woken["messages"][0]["text"], json!("saw-ref"), "{woken}");
 }

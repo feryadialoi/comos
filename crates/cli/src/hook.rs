@@ -283,12 +283,15 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
         if let Some(how) = m["status"].as_str().or(m["code"].as_str()) {
             kind = format!("{base} ({how})");
         }
+        let refs: Vec<comos_proto::Ref> =
+            serde_json::from_value(m["body"]["refs"].clone()).unwrap_or_default();
         out.push_str(&format!(
-            "\n{kind} from {from} (message_id {id}, thread {thread}):\n---\n{body}\n---\n",
+            "\n{kind} from {from} (message_id {id}, thread {thread}):\n---\n{body}{refs}\n---\n",
             from = m["from"].as_str().unwrap_or("?"),
             id = m["id"].as_str().unwrap_or("?"),
             thread = m["thread"].as_str().unwrap_or("?"),
             body = m["body"]["text"].as_str().unwrap_or(""),
+            refs = comos_proto::refs_block(&refs),
         ));
     }
     if asks > 0 {
@@ -341,6 +344,15 @@ mod tests {
         assert!(t.contains("\nfollow-up ask from a (message_id i"), "{t}");
         assert!(t.contains("\nreply (declined) from b"), "{t}");
         assert!(t.contains("\nerror (timeout) from c"), "{t}");
+    }
+
+    #[test]
+    fn text_lists_refs_under_the_body() {
+        let m = json!({ "kind": "tell", "from": "a", "id": "i", "thread": "t",
+                        "body": { "text": "see", "refs": [{ "path": "/r/a.rs", "lines": "3" },
+                                                          { "commit": "c1", "remote": false }] } });
+        let t = text("e", &[m]);
+        assert!(t.contains("---\nsee\nRefs:\n- /r/a.rs:3\n- commit c1\n---"), "{t}");
     }
 
     #[test]

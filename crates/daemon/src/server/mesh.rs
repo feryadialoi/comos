@@ -640,6 +640,10 @@ impl Daemon {
         };
         env.from = env.from.with_host(Some(from));
         env.to = env.to.with_host(None);
+        // A file on the sender's machine: the receiver here cannot open it.
+        for r in &mut env.body.refs {
+            r.remote = r.path.is_some();
+        }
         if env.is_expired(OffsetDateTime::now_utc()) {
             return Err(RpcError::app(
                 "expired",

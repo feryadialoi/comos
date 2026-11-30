@@ -633,7 +633,10 @@ fn an_ask_on_a_paired_host_reports_its_state_back_by_receipt() {
     let mut b = Mcp::start(&b_home, "pi", "q", dir.path());
     assert_eq!(b.tool("comos_whoami", json!({}))["name"], json!("pi.q.1"));
 
-    let sent = a.tool("comos_ask", json!({ "to": "pi.q.1@vps", "text": "q" }));
+    let sent = a.tool(
+        "comos_ask",
+        json!({ "to": "pi.q.1@vps", "text": "q", "refs": [{ "path": "/a/x.rs" }, { "commit": "c1" }] }),
+    );
     let thread = sent["thread"].clone();
     let peek = |a: &mut Mcp| a.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }));
     until("vps to accept the ask", 20, || {
@@ -643,6 +646,11 @@ fn an_ask_on_a_paired_host_reports_its_state_back_by_receipt() {
     // pi takes it: a hears that by receipt, and nothing new is in a's inbox.
     let got = b.tool("comos_inbox", json!({}));
     let ask_id = got["messages"][0]["id"].clone();
+    // A file there is not on this machine; a commit is a commit anywhere.
+    assert_eq!(
+        got["messages"][0]["refs"],
+        json!(["/a/x.rs (remote: not on this machine)", "commit c1"])
+    );
     until("the read receipt", 20, || peek(&mut a)["state"] == json!("read"));
     // Progress travels the same way.
     b.tool("comos_progress", json!({ "text": "on it" }));

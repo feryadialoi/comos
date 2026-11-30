@@ -253,6 +253,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "to": to,
                 "thread": if kind == "ask" { args.get("thread").cloned() } else { None },
                 "text": str_arg(&args, "text")?,
+                "refs": args.get("refs").cloned().unwrap_or(json!([])),
                 "kind": kind,
                 "tier": args.get("tier"),
                 "model": args.get("model"),
@@ -266,6 +267,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "message_id": str_arg(&args, "message_id")?,
                 "text": str_arg(&args, "text")?,
                 "status": args.get("status"),
+                "refs": args.get("refs").cloned().unwrap_or(json!([])),
             });
             state.call_as("reply", p).await
         }
@@ -345,8 +347,20 @@ fn lean_message(m: &Value) -> Value {
         "status": m.get("status"),
         "code": m.get("code"),
         "text": m["body"]["text"],
+        "refs": refs_of(m),
         "created_at": at,
     })
+}
+
+/// A message's refs as the short lines a model reads (`/repo/a.rs:10-80`, `commit 1a2b`), or
+/// nothing.
+fn refs_of(m: &Value) -> Value {
+    let refs: Vec<comos_proto::Ref> =
+        serde_json::from_value(m["body"]["refs"].clone()).unwrap_or_default();
+    if refs.is_empty() {
+        return Value::Null;
+    }
+    refs.iter().map(comos_proto::Ref::label).collect()
 }
 
 /// The answer of `wait` (also inside an ask that waited): the messages, or `pending: true`.
@@ -452,6 +466,7 @@ fn tools() -> Value {
     let secs = || json!({ "type": "integer", "minimum": 0, "maximum": 50 });
     let flag = |d: &str| json!({ "type": "boolean", "description": d });
     let text = |d: &str| json!({ "type": "string", "description": d });
+    let refs = |d: &str| json!({ "type": "array", "maxItems": 10, "items": { "type": "object" }, "description": d });
     let kind = || json!({ "type": "string", "enum": ["claude", "codex", "agy", "opencode", "pi"] });
     let tier = |d: &str| json!({ "type": "string", "enum": ["deep", "standard", "fast"], "description": d });
     let tool = |name: &str, description: &str, properties: Value, required: &[&str]| {
@@ -472,25 +487,26 @@ fn tools() -> Value {
         tool(
             "comos_send",
             "Tell another agent something. No reply is expected and nobody is woken.",
-            json!({ "to": text("An address, as in comos_ask."), "text": s() }),
+            json!({ "to": text("An address, as in comos_ask."), "text": s(), "refs": refs("As in comos_ask.") }),
             &["to", "text"],
         ),
         tool(
             "comos_ask",
-            "Ask another agent; an idle one is woken. Returns the thread; with wait_s also the reply in messages, or pending=true: then comos_wait on the thread.",
+            "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, or pending: then comos_wait on it.",
             json!({
-                "to": text("Endpoint (claude.comos.1), kind@project (codex@comos) or kind (pi). On a paired host add @host: pi@@vps."),
+                "to": text("claude.comos.1, codex@comos, pi; pi@@vps on host vps."),
                 "text": s(),
                 "thread": text("Follow up there; to defaults to who answered you."),
-                "tier": tier("deep (Opus-class), standard or fast (Haiku-class): the model of a woken agent or a new worker."),
+                "refs": refs("Instead of pasting: {path, lines?}, {commit} or {task}."),
+                "tier": tier("Model class of a woken agent or worker: deep (Opus), standard, fast (Haiku)."),
                 "model": text("Exact model id; wins over tier."),
-                "wait_s": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Seconds to wait here for the reply (default 0)." },
+                "wait_s": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Wait this long here for the reply." },
             }),
             &["text"],
         ),
         tool(
             "comos_wait",
-            "Block up to timeout_s (max 50, default 30) for unread messages to you, on one thread if given; marks them read. pending=true: nothing yet (state and progress: where your ask is), call again.",
+            "Wait up to timeout_s (max 50, default 30) for messages to you, on thread if given; marks them read. pending=true: none yet (state, progress: where your ask is); call again.",
             json!({ "thread": s(), "timeout_s": secs() }),
             &[],
         ),
@@ -501,13 +517,14 @@ fn tools() -> Value {
             json!({
                 "message_id": s(),
                 "text": text("The answer, or why not."),
-                "status": { "type": "string", "enum": ["ok", "declined", "busy"], "description": "declined: you will not; busy: not now. Default ok." },
+                "refs": refs("As in comos_ask."),
+                "status": { "type": "string", "enum": ["ok", "declined", "busy"], "description": "declined: will not; busy: not now." },
             }),
             &["message_id", "text"],
         ),
         tool(
             "comos_progress",
-            "While answering a long ask: one line on how far you are, shown to the asker waiting on it. Not mail.",
+            "On a long answer: one line on how far you are, shown to the waiting asker. Not mail.",
             json!({ "message_id": text("Default: the ask you are answering."), "text": s() }),
             &["text"],
         ),

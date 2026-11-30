@@ -42,6 +42,11 @@ when the kind of thinking matters.
 Write the request so it stands alone: the other agent does not see your conversation. Name the
 files, the goal and what a good answer looks like.
 
+Point at things instead of pasting them: `refs` on `comos_ask`, `comos_send` and `comos_reply`
+takes `{path, lines?}` (a relative path is made absolute from your directory), `{commit}` or
+`{task}`. The receiver sees them as a short list under the text. A file ref to another machine
+arrives marked remote, since that agent cannot open it: quote what matters there.
+
 To go on with an exchange, `comos_ask` with `thread` (and no `to`): the ask goes to the agent
 that answered you there, resumed with its context, so send only what is new.
 
