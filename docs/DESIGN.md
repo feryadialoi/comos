@@ -205,6 +205,7 @@ Message plane (the control tools are in section 9.4):
 | `comos_wait` | `thread?`, `timeout_s` (max 50) | unread messages (on that thread), or `pending` |
 | `comos_inbox` | | unread messages, marked read |
 | `comos_reply` | `message_id`, `text` | message id |
+| `comos_stats` | `since?` (`1h`, `24h`, `7d`) | the `stats` report as compact JSON (section 16.3) |
 
 ## 8. Live nudges
 
@@ -510,7 +511,7 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `comos top [--once]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+- `comos top [--once] [--view tree|graph|timeline|stats]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
   `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
   for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
@@ -538,6 +539,9 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
   `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
   `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
+- An exited worker's name is freed before its `exited` event is recorded (2026-11-30), so whoever
+  sees that event can spawn the name again. Before, the state showed `exited` while the name was
+  still held, and a spawn right after it could get the next name.
 
 ## 10. Loop and cost safety
 
@@ -553,7 +557,7 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | worker depth (`max_depth`) | 3 | spawn refused with `depth_limit`, naming the chain |
 | live workers per supervisor (`max_workers_per_supervisor`) | 6 | spawn refused with `supervisor_limit` |
 | live workers per machine (`max_workers`) | 10 | spawn refused with `machine_limit` |
-| tokens per root supervisor (`subtree_token_budget`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage and the budget |
+| tokens a day per root supervisor (`subtree_token_budget`, `budget_window`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage, the budget and when it resets |
 
 All are keys of `[limits]` in `config.toml`. The last four bound supervision, as a worker has its
 own `comos mcp` and can spawn workers that spawn workers:
@@ -569,9 +573,11 @@ own `comos mcp` and can spawn workers that spawn workers:
 - A subtree's usage is every token (input, output and cached) of the tasks of all the workers
   under a supervisor, as stored with the tasks, so exited and killed workers still count. A spawn,
   a dispatch or a handover is refused once it is over the budget for the root of the chain; the
-  subtrees below are parts of that one. A running turn is not stopped. The usage never resets:
-  it adds up over every task the store holds for a root of that name, `human` included. Tasks
-  from before this limit are not counted.
+  subtrees below are parts of that one. A running turn is not stopped. The budget is per day
+  (`budget_window = "day"`, the default): only turns that ended since local midnight count, for
+  a root of that name, `human` included, and the refusal says when it resets. With
+  `budget_window = "total"` the usage never resets: it adds up over every task the store holds.
+  Section 16 has the details.
 - A remote spawn is checked on the machine that runs the worker, where the caller
   (`<endpoint>@<host>`) is a root.
 - The CLI in a worker's shell is the worker too. comosd starts each worker process with
@@ -606,7 +612,7 @@ own `comos mcp` and can spawn workers that spawn workers:
 - `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket. Each call
   names its caller in `as`. Methods: `ping`, `register` (its connection stays open while the
   endpoint is live), `peers`, `send`, `reply`, `wait`, `inbox`, `log`, `nudge`, `hosts`, `pair`,
-  `unpair`, `approvals`, `events`, and the control methods `spawn`, `dispatch`, `status`, `tasks`,
+  `unpair`, `approvals`, `events`, `limits`, `stats` (section 16.3), and the control methods `spawn`, `dispatch`, `status`, `tasks`,
   `watch`, `steer`, `approve`, `cancel`, `handover`, `kill`.
 - `comosd` to `comosd`: the same envelopes, one QUIC stream per request, JSON response back.
   See 12.1.
@@ -730,3 +736,152 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   this machine (one metadata call on `/<segment>`): `//etc/hosts` is held as `/etc/hosts`,
   while `//TODO` is a comment. On a shell line a lone `/` stays a path, so `cd / && rm -rf *`
   is held.
+||||||| 1bdcc47
+
+Fixes and additions after phase 6, each with what was wrong.
+
+### 16.1 The token budget is per day (2026-11-30)
+
+`subtree_token_budget` summed all the usage ever stored under a root supervisor's name, so a
+name that lives long (`human`, or a session that keeps its name) was refused for good once it
+passed the budget.
+
+- `[limits] budget_window = "day" | "total"`, default `day`. `subtree_token_budget` is then
+  tokens per day: only the usage of turns that ended since local midnight counts. `total` is the
+  old meaning.
+- The end time of a turn is stored with its usage (`tasks.usage_at`, Unix milliseconds). Usage
+  stored before the column has no time: it counts under `total` and never under `day`.
+- Local midnight is that of the zone the daemon read when it started (`comos daemon` reads the
+  local offset before it starts threads, as it cannot be read safely after). A change of the
+  offset while the daemon runs, such as daylight saving time, moves the reset by that much
+  until the daemon restarts.
+- The refusal says when the budget resets: `budget_exceeded: the workers under <root> have
+  used <n> tokens today, over the subtree_token_budget of <budget> a day; it resets at local
+  midnight, in 2 h 30 min`. Under `total` it says that it does not reset.
+- `limits` answers `budget_window` and `budget_resets_at` too, and `subtree_tokens` is the usage
+  of the window. The `comos top` focus header shows `subtree budget 1.2k of 5.0k today`.
+- The daemon's clock is a field of its own, so the tests set the time and the zone and need no
+  sleep.
+
+### 16.2 Token totals survive a daemon restart (2026-11-30)
+
+`comos top` and `comos status` showed no tokens for a worker resumed after a daemon restart: the
+sum per worker lived only in the daemon's memory. On restart the daemon now sums the stored usage
+of the worker's tasks again (`tasks.usage`). Only the tasks created since the worker started
+count, so an earlier, killed worker of the same name adds nothing. The restored total is that of
+the tasks: a turn outside any task, which the live sum included, is not stored and is not in it.
+
+### 16.3 Telemetry (2026-11-30)
+
+Goal: answer "how fast and how costly is my mesh" from stored data, with no log reading.
+
+**What is measured.** One table, `metrics`, made by the same schema and migration as the others:
+`kind` (`message`, `wake`, `task`, `approval`, `refusal`), `id` (the message, ask, task or
+request it is of), `at` (when it began, Unix milliseconds, indexed) and `data` (JSON: what it
+was and its later times in Unix milliseconds). A time that has not come is absent, and the first
+value of a field stays, so a second read or reply changes nothing.
+
+| Kind | `at` | `data` |
+|---|---|---|
+| `message` | created (`created_at` of the envelope) | `kind` (ask, tell, reply, error), `delivered` (stored in the inbox), `read`, and for an ask `replied` and `error` (whether the answer was an error), `woken` when it woke an agent, `remote` when the inbox is on a paired host |
+| `wake` | queued (waiting for a wake slot) | `agent`, `started`, `ended`, `outcome` (ok, error, timeout), `first_output_ms`, `model` and `usage` (section 16.4) |
+| `task` | queued (dispatched) | `worker`, `agent`, `root`, `model`, `started`, `ended`, `outcome`, `check_started`, `check_ended`, `check_passed`, `usage` |
+| `approval` | asked | `task`, `worker`, `by` (policy, supervisor, human), `rule` of the policy, `allow`, `answered` |
+| `refusal` | refused | `limit` (hop_limit, depth_limit, supervisor_limit, machine_limit, budget_exceeded) |
+
+Where it is written:
+
+- Messages in the store itself: `insert` measures the message and, for a reply or an error,
+  the ask it answers; `take_unread` and `mark_read` set `read`.
+- Tasks and approvals from the worker events, in the one place every event is recorded
+  (`Daemon::event_of` calls `measure_event`): `dispatched`, `started`, `checking`, `check`,
+  `turn_ended`, `approval_auto`, `approval_needed`, `approval_answered`. Tasks that a daemon
+  restart fails have no event, so `fail_unfinished_tasks` ends their measures.
+- Wakes where a wake is planned, gets its slot and ends. The cold start is the time from the
+  start of the process to its first output, kept only for the kinds whose headless CLI prints
+  as it works (codex, opencode, pi); claude and agy print one document at the end of the turn,
+  where that time would be the whole turn.
+- Refusals where a call answers: the socket's dispatch and the mesh's control and deliver
+  requests.
+
+**The report.** The daemon method `stats { since? }` (default `24h`; a number and `s`, `m`, `h`
+or `d`) reads the rows in the window and counts them in Rust. Percentiles are by nearest rank
+over the window. A row belongs to the window it ended in, or while it has not ended to the one
+it began in (section 16.6). A row without the later time, as one still under way, is counted
+and is in no percentile.
+
+- `asks`: `count`, `answered`, `errors`, `p50_ms` and `p95_ms` from ask to reply, and the same
+  for `live` (a live session got it), `woken` and `remote`.
+- `wakes`: `count`, `failures`, `p50_ms` and `p95_ms` of the turn, `cold_start_p50_ms`, and
+  `by_kind`.
+- `tasks`: `count`, `by_outcome` (done, failed, cancelled, open), `p50_ms` and `p95_ms` from
+  start to end, `queue_p50_ms`, `checks`, `checks_passed`, `check_pass_rate`, `check_p50_ms`. A
+  cancelled check counts as neither.
+- `approvals`: `automatic` (the policy), `asked`, `allowed`, `denied`, `open`, `by_supervisor`,
+  `by_human`, `p50_ms` to the answer.
+- `tokens`: `input`, `output`, `cached`, `cost_usd`, `tasks` and `wakes`, in all, `by_model`
+  (agent kind and model), `by_supervisor` (the root supervisor) and `woken`. These are the
+  worker tasks' usage and, since section 16.4, the woken turns'; a woken turn is under no
+  supervisor, so it is in `woken` and not in `by_supervisor`.
+- `refusals`: a count per limit.
+
+Three readers use the one method: `comos stats [--since] [--json]` prints it to read or as JSON,
+`comos top` has a fourth view on `s` (also `--view stats`, for `--once` too) with a card for each
+part for the last hour, read only while that view shows, and the MCP tool `comos_stats` gives an
+agent the compact JSON, so a supervisor can check its own cost under `tokens.by_supervisor`.
+
+**Old databases** migrate in place: the table and its indexes are created on open and nothing
+else changes. What was stored before has no measures and is not in the report; reading or
+answering it later measures nothing. The report covers this machine's daemon only; it does not
+cross the mesh. Rows older than `[metrics] keep_days` are pruned (section 16.5).
+
+### 16.4 Woken turns report their tokens (2026-11-30)
+
+The wake adapters read only the final text and the session id, so `stats` covered worker tasks
+only. `comos_adapters::usage(kind, stdout)` now reads the usage each headless CLI prints, a
+failed run's too, counted as the workers count a task's (input without the cached tokens,
+output with reasoning, cached as cache reads plus writes). The shapes were read from a real
+fast tier run of each CLI on 2026-11-30 (claude 2.1.332, codex-cli 0.172.0, opencode 2.2.5,
+pi 1.4.0, agy 1.5.20); the fixtures keep only the fields read.
+
+| Kind | Where | Cost | Model |
+|---|---|---|---|
+| claude | `usage` of the result: `input_tokens`, `output_tokens`, cache read plus creation | `total_cost_usd` | the one key of `modelUsage` |
+| codex | each `turn.completed` `usage`; `cached_input_tokens` is inside `input_tokens` | none | none |
+| agy | `usage`: `input_tokens`, `output_tokens` (thinking inside), `cache_read_tokens` taken as inside input | none | none |
+| opencode | each `step_finish` `part.tokens`: output plus reasoning, cache read plus write | `part.cost` | none |
+| pi | each assistant `message_end` `usage`: input, output, `cacheRead` plus `cacheWrite` | `cost.total` | `provider/model` |
+
+comosd adds `usage` and `model` (the one it asked for, else the one the output names) to the
+wake's measure when the process has ended, before parsing its text. A wake that timed out was
+killed and printed no usage, so it adds none. The report counts them in `tokens` as described
+in section 16.3; `comos stats` prints a `woken turns` row when there are any.
+
+Not verified: whether agy's `input_tokens` includes its `cache_read_tokens`; both runs read no
+cache.
+
+### 16.5 Metrics retention (2026-11-30)
+
+`metrics` grew without end. `[metrics] keep_days` (default 30; 0 keeps every row) now bounds
+it: the daemon deletes the rows whose `at` (when the measure began) is more than that many days
+before its clock, when it starts and then once a day. It looks at its clock every hour and
+prunes when a day has passed since it last did, so a clock that jumps (a laptop that slept)
+prunes at the next look. Each `DELETE` takes at most 500 rows, oldest first, and lets go of the
+store lock before the next one, so a large first prune never holds up a call for long. Task
+events (`events`) are not touched, nor anything else; `comos stats` windows longer than
+`keep_days` report only what is kept.
+
+### 16.6 Window rule: finished by the end, unfinished by the start (2026-11-30)
+
+A report counted a row in the window it began in, so a task queued yesterday and done today
+was in no report of today, and its run time was missing from the percentiles of the window it
+finished in. Now `metrics_since(from)` returns what ended at `from` or later, and what has not
+ended and began at `from` or later. The end of a row is `replied` for a message (an ask's
+answer, an error too), `answered` for an approval, and `ended` for a wake or a task; tells,
+replies and refusals never end and count by their start. That end is one SQL expression
+(`METRIC_END` in the store), and an expression index `metrics_end` over it, created on open
+like the other indexes, serves the ended half of the query as `metrics_at` serves the other.
+
+Tests changed with the rule: the store test that read measures "from a time on" by their start
+now only checks that a measure begins once and takes what is added; a new store test covers
+the rule for each kind, the boundary and the index.

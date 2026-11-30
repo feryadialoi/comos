@@ -23,6 +23,7 @@ mod control;
 mod mesh;
 mod nudge;
 mod policy;
+mod stats;
 
 pub use policy::{Subject, subject};
 
@@ -71,7 +72,12 @@ struct Daemon {
     activity_seq: AtomicU64,
     /// Wakes the accept loop when idle state may have changed.
     idle_notify: Notify,
+    /// The time in the local zone, which decides where a day of the token budget starts. A
+    /// field, so a test sets it.
+    clock: Clock,
 }
+
+type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 struct ConnectionGuard(Arc<Daemon>);
 
@@ -114,6 +120,16 @@ type RpcResult = Result<Value, RpcError>;
 /// When `idle_exit` is `Some` and non-zero, exits cleanly after that duration with no client
 /// connections, no live workers, and no running wakes.
 pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
+    serve_in(time::UtcOffset::UTC, paths, idle_exit).await
+}
+
+/// [`serve`] in the time zone `zone`, where a day of the token budget starts at its midnight.
+/// The caller reads it before it starts threads: the local offset cannot be read safely after.
+pub async fn serve_in(
+    zone: time::UtcOffset,
+    paths: Paths,
+    idle_exit: Option<Duration>,
+) -> Result<(), ServeError> {
     paths.ensure_home()?;
     let lock = File::options()
         .create(true)
@@ -182,10 +198,12 @@ pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), Serv
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
+        clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
     daemon.restore_queued(queued_tasks);
+    daemon.spawn_metrics_pruning();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -387,6 +405,9 @@ impl Daemon {
                 Ok(req) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
+                    if let Err(refusal) = &out {
+                        self.measure_refusal(refusal);
+                    }
                     response(id, out)
                 }
                 Err(e) => response(
@@ -440,6 +461,7 @@ impl Daemon {
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
             "limits" => self.limits(),
+            "stats" => self.stats(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
@@ -614,6 +636,7 @@ impl Daemon {
         };
         let woken = wake.is_some();
         if let Some(job) = wake {
+            self.wake_queued(env.id, job.kind);
             self.waking
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -746,6 +769,7 @@ impl Daemon {
     /// Run one headless turn of the woken agent and post its final text as the reply.
     async fn run_wake(self: Arc<Self>, job: WakeJob, ask: Envelope) {
         let outcome = self.wake_turn(&job, &ask).await;
+        self.wake_ended(ask.id, outcome.as_ref().err().map(String::as_str));
         let from = Address::Endpoint {
             name: job.endpoint.clone(),
             host: None,
@@ -793,6 +817,7 @@ impl Daemon {
 
     async fn wake_turn(&self, job: &WakeJob, ask: &Envelope) -> Result<adapters::Outcome, String> {
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
+        self.wake_started(ask.id);
         // The turn's own MCP server would otherwise see this ask in its inbox and reply twice.
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
@@ -855,11 +880,13 @@ impl Daemon {
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.cfg.program(job.kind)))?;
         let wall = Duration::from_secs(u64::from(self.cfg.limits.wake_wall_s));
-        let out = tokio::time::timeout(wall, child.wait_with_output())
+        let (out, first_output) = tokio::time::timeout(wall, stats::output_timed(child))
             .await
             .map_err(|_| format!("timed out after {}s", wall.as_secs()))?
             .map_err(|e| e.to_string())?;
+        self.wake_first_output(ask.id, job.kind, first_output);
         let stdout = String::from_utf8_lossy(&out.stdout);
+        self.wake_usage(ask.id, model.model.as_deref(), adapters::usage(job.kind, &stdout));
         adapters::parse(job.kind, &stdout).map_err(|e| {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let tail: String = stderr

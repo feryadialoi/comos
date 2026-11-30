@@ -218,8 +218,14 @@ async fn handle(state: &State, id: Value, method: &str, params: Value) -> Value 
                     } else {
                         json!({ "items": v })
                     };
+                    // The stats are many numbers: one compact line costs the reader least.
+                    let text = if name == "comos_stats" {
+                        v.to_string()
+                    } else {
+                        pretty(&v)
+                    };
                     json!({
-                        "content": [{ "type": "text", "text": pretty(&v) }],
+                        "content": [{ "type": "text", "text": text }],
                         "structuredContent": structured,
                     })
                 }
@@ -286,6 +292,10 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 p["timeout_s"] = json!(30);
             }
             state.call_as(method, p).await
+        }
+        "comos_stats" => {
+            state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
+            state.client.call("stats", json!({ "since": args.get("since") })).await
         }
         other => return Err(format!("unknown tool {other}")),
     };
@@ -493,6 +503,16 @@ fn tools() -> Value {
             "name": "comos_kill",
             "description": "Stop a worker process. Its unfinished tasks fail.",
             "inputSchema": { "type": "object", "properties": { "worker": worker }, "required": ["worker"] },
+        },
+        {
+            "name": "comos_stats",
+            "description": "How fast and how costly the mesh on this machine has been, as compact JSON: asks (count, answered, errors, p50 and p95 time to a reply, by live session and woken), wakes, tasks (by outcome, run time, done check pass rate), approvals, tokens and cost by kind and model and under each top supervisor (find your own name there), and refusals by limit. Times are milliseconds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "since": { "type": "string", "description": "How far back: a number and s, m, h or d, such as 1h, 24h or 7d. Default 24h." },
+                },
+            },
         },
         {
             "name": "comos_reply",

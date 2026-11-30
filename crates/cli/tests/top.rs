@@ -39,7 +39,7 @@ say '{"type":"agent_settled","aborted":false}'
 while read -r line; do :; done
 "#;
 
-const KEYS: &str = "g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q";
+const KEYS: &str = "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));

@@ -216,9 +216,11 @@ A worker can supervise workers of its own, within limits set in `[limits]` of
 `~/.comos/config.toml`: `max_depth = 3` (a worker under an agent session or you is at depth 1),
 `max_workers_per_supervisor = 6` and `max_workers = 10` live workers. With
 `subtree_token_budget` set (it is off by default), a spawn or dispatch is refused once all the
-workers under one top supervisor have used more tokens than that, ended ones included. A refusal
-says which limit and why, and `comos top` shows each worker's depth, which supervisor is `full`,
-and when focused the usage against the budget. The `comos` CLI run from a worker's own shell acts
+workers under one top supervisor have used more tokens than that today, ended ones included. The
+count starts again at local midnight; `budget_window = "total"` makes it a budget of all time
+that never resets. A refusal says which limit and why, and for the budget when it resets, and
+`comos top` shows each worker's depth, which supervisor is `full`, and when focused the usage
+against the budget (`1.2k of 5.0k today`). The `comos` CLI run from a worker's own shell acts
 as that worker, not as you.
 
 From the terminal, as the human supervisor:
@@ -232,6 +234,7 @@ comos approvals                                          # open permission reque
 comos approve <request_id> --allow                       # or --deny --note "why"
 comos handover <task> --to claude --kill-old
 comos status
+comos stats --since 24h                                  # how fast and how costly: see below
 ```
 
 `comos events --follow` is the live view of what every worker does, each kind with its own
@@ -276,12 +279,13 @@ what the selected worker is doing, read from the daemon about once a second.
 │ 10:01:02  tool          Bash cargo test                                                          │
 │ 10:01:03  tool          Read src/lib.rs                                                          │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
-g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q
+g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q
 ```
 
 | Key | Does |
 |---|---|
 | `w`, `g`, `t` | the tree; the same hierarchy as a graph of cards (solid arrows supervise, dotted ones hand over); the last 30 minutes of each worker |
+| `s` | the stats of the last hour, a card for each part of `comos stats` |
 | arrows | move; in the tree `←` and `→` also collapse and expand, in the graph the space bar does. A collapsed branch sums up its workers, waiting approvals and tokens |
 | `enter` | open or close the selected worker's detail card. When that worker is asking, or the screen cuts or hides the request, show the whole request wrapped over the screen (`enter` or `esc` back); `a` works there once all of the command or path fits |
 | `f`, `esc` | in the tree or graph, focus the supervisor of the selection; show everything again |
@@ -334,9 +338,63 @@ the selected card. `comos top --focus <name>` opens focused, by supervisor, work
 ```
 
 It acts as `human`, like the other commands. Token totals count input, output and cached tokens,
-and restart from zero with the daemon, as in `comos status`. `comos top --once` prints one frame
+and a worker resumed after a daemon restart keeps its total, as in `comos status`. `comos top --once` prints one frame
 without color (at the terminal's width, else `COLUMNS`, else 100) and fails when no daemon
-answers, or when `--focus` names nothing.
+answers, or when `--focus` names nothing. `--view tree|graph|timeline|stats` picks the view it
+opens in.
+
+### comos stats
+
+`comos stats [--since 1h|24h|7d] [--json]` answers "how fast and how costly is my mesh" from
+what the daemon measured, with no log reading. The default window is 24h; any number with `s`,
+`m`, `h` or `d` works.
+
+```
+comos stats · last 24h · 2026-11-29T04:00:00Z to 2026-11-30T04:00:00Z
+
+asks · time from ask to reply
+  all       12 asked ·    10 answered ·    1 errors · p50   1.2s · p95  1m24s
+  live       8 asked ·     8 answered ·    0 errors · p50  400ms · p95   2.0s
+  woken      4 asked ·     2 answered ·    1 errors · p50  51.0s · p95  1m24s
+
+wakes · time of the woken turn
+  all           4 wakes ·    1 failed · p50  48.0s · p95  1m20s
+  codex         3 wakes ·    0 failed · p50  48.0s · p95  1m20s
+  pi            1 wakes ·    1 failed · p50      - · p95      -
+  cold start p50 900ms (start to first output; codex, opencode, pi)
+
+tasks · run time
+  9 tasks · 6 done · 1 failed · 1 cancelled · 1 open
+  run p50 3m05s · p95 1h06m · queued p50 30ms
+  checks 4 · 3 passed (75%) · p50 21.0s
+
+approvals
+  31 automatic · 5 asked · 3 allowed · 1 denied · 1 open
+  answered by supervisor 3 · by human 1 · time to answer p50 14.0s
+
+tokens · by kind and model, and under each top supervisor
+  all                          412.0k in ·  38.5k out ·   3.0M cached ·  $4.20
+  claude claude-sonnet-5-5     400.0k in ·  30.0k out ·   2.9M cached ·  $4.20
+  pi opencode-go/claude-haiku…  12.0k in ·   8.5k out ·  50.0k cached ·      -
+  under claude.comos.1         410.0k in ·  38.0k out ·   3.0M cached ·  $4.20
+  under human                    2.0k in ·    500 out ·      0 cached ·      -
+  woken turns                    1.5k in ·    300 out ·   9.0k cached ·  $0.02
+
+refusals by limit
+  hop 0 · depth 1 · supervisor 0 · machine 0 · budget 2
+```
+
+Something finished counts in the window it ended in (answered or ended), something still
+under way in the one it began in (created, queued or asked), so a long task that ends today is
+in today's report. Something still under way, or stored before a time was measured, is counted
+but is in no percentile. Tokens and cost are
+those of worker tasks and woken turns, as each CLI reports them; a woken turn is under no
+supervisor, so it has its own `woken turns` row. The
+same report is the `s` view of `comos top` for the last hour, and the MCP tool `comos_stats`
+(`since`) gives it to an agent as compact JSON, so a supervisor can check its own cost.
+Measuring starts with the build that has it: an older database is kept as it is and what it
+holds is not in the report. Measures are kept 30 days (`[metrics] keep_days` in
+`config.toml`, 0 keeps them all); older ones are dropped when the daemon starts and once a day.
 
 <details>
 <summary>Get notified yourself</summary>

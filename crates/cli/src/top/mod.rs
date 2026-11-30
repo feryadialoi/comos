@@ -5,10 +5,10 @@
 
 mod draw;
 mod focus;
-mod layout;
+pub(crate) mod layout;
 mod poll;
 mod request;
-mod state;
+pub(crate) mod state;
 
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::process::ExitCode;
@@ -36,6 +36,8 @@ const ONCE_WIDTH: u16 = 100;
 enum Ask {
     Watch(Option<String>),
     Focus(Vec<String>),
+    /// Whether the stats view shows, which alone reads the stats.
+    Stats(bool),
     Do(Action),
 }
 
@@ -68,9 +70,10 @@ fn focused(app: &App) -> Vec<String> {
         .collect()
 }
 
-/// Run the dashboard, or with `once` print one frame; `focus` names what to open focused on.
+/// Run the dashboard, or with `once` print one frame; `focus` names what to open focused on,
+/// and `view` the view to open in.
 /// Call it while the process has one thread: only then can the local time offset be read.
-pub fn run(once: bool, focus: Option<String>) -> ExitCode {
+pub fn run(once: bool, focus: Option<String>, view: Option<state::View>) -> ExitCode {
     if !once && !std::io::stdout().is_terminal() {
         return crate::fail(
             "top needs a terminal; for a feed use `comos events` (--follow), \
@@ -91,6 +94,7 @@ pub fn run(once: bool, focus: Option<String>) -> ExitCode {
     };
     let mut app = App::new(hostname(), zone);
     app.wanted_focus = focus;
+    app.view = view.unwrap_or(app.view);
     let client = Client::new(paths);
     if once {
         print_frame(&runtime, &client, app)
@@ -120,6 +124,7 @@ fn print_frame(runtime: &Runtime, client: &Client, mut app: App) -> ExitCode {
     let wanted = app.wanted_focus.clone();
     let read = runtime.block_on(async {
         let mut poller = poll::Poller::default();
+        poller.stats(app.view == state::View::Stats);
         app.apply(poller.poll(client).await?, now());
         // The first read picks the selection and the focus; the second reads their events.
         poller.focus(focused(&app));
@@ -170,6 +175,7 @@ async fn read(
             ask = asks.recv() => match ask {
                 Some(Ask::Watch(task)) => poller.watch(task),
                 Some(Ask::Focus(workers)) => poller.focus(workers),
+                Some(Ask::Stats(shown)) => poller.stats(shown),
                 Some(Ask::Do(action)) => {
                     let did = poll::act(&client, action).await;
                     if tell.send(Told::Did(did)).is_err() {
@@ -196,6 +202,7 @@ fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
     let result = (|| {
         let mut watching = None;
         let mut reading = Vec::new();
+        let mut stats_shown = false;
         loop {
             while let Ok(message) = told.try_recv() {
                 match message {
@@ -209,6 +216,11 @@ fn live(runtime: Runtime, client: Client, mut app: App) -> std::io::Result<()> {
             if task != watching {
                 watching = task.clone();
                 let _ = ask.send(Ask::Watch(task));
+            }
+            let stats = app.view == state::View::Stats && app.focus.is_none();
+            if stats != stats_shown {
+                stats_shown = stats;
+                let _ = ask.send(Ask::Stats(stats));
             }
             let workers = focused(&app);
             if workers != reading {

@@ -15,7 +15,8 @@
 //! max_depth = 3                  # DESIGN.md section 10: workers supervising workers
 //! max_workers_per_supervisor = 6 # live ones
 //! max_workers = 10               # live ones on this machine
-//! subtree_token_budget = 2000000 # unset by default, which is off
+//! subtree_token_budget = 2000000 # tokens a day per root supervisor; unset by default: off
+//! budget_window = "day"          # or "total": all the tokens ever, which never resets
 //!
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"
@@ -36,6 +37,9 @@
 //! # worker, task, kind (approval_needed, turn_ended, exited), text, and request_id or outcome
 //! # when there is one. Killed after 30 s.
 //! command = ["/home/me/bin/comos-notify"]
+//!
+//! [metrics]             # DESIGN.md section 16.5
+//! keep_days = 30        # drop measures older than this, at start and once a day (0 keeps all)
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
@@ -173,10 +177,25 @@ impl Default for DaemonConfig {
     }
 }
 
+/// How long telemetry is kept (DESIGN.md section 16.5).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Days of `metrics` rows to keep; 0 keeps every row.
+    pub keep_days: u32,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        MetricsConfig { keep_days: 30 }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub daemon: DaemonConfig,
+    pub metrics: MetricsConfig,
     pub mesh: MeshConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,
@@ -301,6 +320,10 @@ mod tests {
             (3, 6, 10)
         );
         assert_eq!(def.subtree_token_budget, None);
+        assert_eq!(def.budget_window, comos_proto::BudgetWindow::Day);
+        let total: Config = toml::from_str("[limits]\nbudget_window = \"total\"\n").expect("parse");
+        assert_eq!(total.limits.budget_window, comos_proto::BudgetWindow::Total);
+        assert!(toml::from_str::<Config>("[limits]\nbudget_window = \"week\"\n").is_err());
         let one: Config = toml::from_str("[limits]\nmax_depth = 5\n").expect("parse");
         assert_eq!(
             one.limits,
@@ -375,5 +398,13 @@ mod tests {
         let disabled: Config = toml::from_str("[daemon]\nidle_exit_s = 0\n").expect("parse");
         assert_eq!(disabled.daemon.idle_exit_s, 0);
         assert!(toml::from_str::<Config>("[daemon]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn metrics_config_defaults_and_override() {
+        assert_eq!(Config::default().metrics.keep_days, 30);
+        let all: Config = toml::from_str("[metrics]\nkeep_days = 0\n").expect("parse");
+        assert_eq!(all.metrics.keep_days, 0);
+        assert!(toml::from_str::<Config>("[metrics]\nkeep = 1\n").is_err());
     }
 }
