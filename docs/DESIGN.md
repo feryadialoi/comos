@@ -706,3 +706,11 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   holds a `pending` call and records its `tool` event from the first update that has an input,
   or as announced when the call or the turn ends without one. So `comos watch`, `comos events`
   and `comos top` show what ran. agy sends its input with the `tool_call` and is unchanged.
+- **A Codex file change approval names its files.** `item/fileChange/requestApproval` carries
+  only `itemId`, `reason` and `grantRoot`, the last two usually null (captured from a real run),
+  so the request showed nothing. The files are in the `item/started` notification of that item
+  (`changes: [{path, kind: {type, move_path}, diff}]`). The driver keeps them per item and
+  passes `{"changes": [{"path", "kind"}], "reason"?, "grantRoot"?}` as the detail, with the
+  diffs in the whole request; a move's destination is a path of its own. The policy applies its
+  edit rule to every path: a change inside the worker's directory is `edit_in_cwd`, one outside
+  is held with the path named.

@@ -964,6 +964,25 @@ mod tests {
             &json!({ "changes": { outside: { "kind": "update" } } }).to_string(),
         ));
         assert_ask(eval("fileChange", "{}"));
+        // What the codex driver passes for a real file change request (2026-11-30): the files
+        // of the item, and where a move goes.
+        let files = |paths: &[&str]| {
+            let changes: Vec<Value> =
+                paths.iter().map(|p| json!({ "kind": "update", "path": p, "diff": "@@" })).collect();
+            json!({ "changes": changes }).to_string()
+        };
+        assert_allow(eval("fileChange", &files(&[inside])));
+        assert_allow(eval("fileChange", &files(&[inside, "/Users/tester/Project/comos/.comos/worktrees/w1/b.rs"])));
+        assert_ask(eval("fileChange", &files(&[inside, outside])));
+        assert_ask(eval("fileChange", &files(&[inside, "/tmp/outside/b.txt"])));
+        assert_ask(eval(
+            "fileChange",
+            &json!({ "changes": [{ "kind": "update", "path": inside }, { "kind": "move_target", "path": outside }] }).to_string(),
+        ));
+        assert_ask(eval(
+            "fileChange",
+            &json!({ "changes": [{ "kind": "update", "path": inside }], "grantRoot": "/etc" }).to_string(),
+        ));
 
         // ACP edit kinds
         assert_allow(eval("edit", &json!({ "path": inside }).to_string()));
