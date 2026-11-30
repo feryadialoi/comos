@@ -542,7 +542,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_ask",
-            "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, or pending: then comos_wait on it.",
+            "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, else comos_wait on it.",
             json!({
                 "to": text("claude.comos.1, codex@comos, pi, pi@@vps (host vps); up to 5, comma-separated."),
                 "text": s(),
@@ -559,7 +559,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Wait up to timeout_s (max 50, default 30) for your mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
+            "Wait up to timeout_s (max 50, default 30) for mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
             json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end.") }),
             &[],
         ),
@@ -578,7 +578,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_progress",
-            "On a long answer: one line on how far you are, for the waiting asker. Not mail.",
+            "On a long answer: one line on how far you are, for the asker. Not mail.",
             json!({ "message_id": text("Default: the ask you are answering."), "text": s() }),
             &["text"],
         ),
@@ -592,6 +592,7 @@ fn tools() -> Value {
                 "cwd": text("Default yours; with host, a dir there."),
                 "host": s(),
                 "worktree": flag("In a new git worktree."),
+                "base": text("Branch from (origin/dev: fetched)."),
             }),
             &["kind"],
         ),
@@ -605,8 +606,8 @@ fn tools() -> Value {
                 "policy": { "type": "string", "enum": ["worktree"], "description": "Daemon allows edits in its dir and safe shell commands." },
                 "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
                 "check": text("Shell run in its dir after a done turn; failing fails the task."),
-                "allow_read": { "type": "array", "items": s(), "description": "worktree: dirs outside its own it may read." },
-                "allow_write": { "type": "array", "items": s(), "description": "worktree: and may write." },
+                "allow_read": text("worktree: other dirs it may read (a,b)."),
+                "allow_write": text("worktree: and write."),
             }),
             &["worker", "prompt"],
         ),
@@ -668,7 +669,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_stats",
-            "Speed and cost: asks, wakes, tasks, approvals (p50/p95 ms), tokens and cost by model and top supervisor, refusals.",
+            "Speed and cost: asks, wakes, tasks, approvals (p50/p95 ms), tokens and cost by model and supervisor, refusals.",
             json!({ "since": text("1h, 24h (default), 7d.") }),
             &[],
         ),

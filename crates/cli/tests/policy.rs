@@ -200,7 +200,7 @@ fn a_path_the_supervisor_allowed_is_answered_by_the_policy() {
     // Allowed for reading: the daemon answers it, and the task ends.
     let task = sup.tool(
         "comos_dispatch",
-        json!({ "worker": worker, "prompt": "read", "policy": "worktree", "allow_read": [shared_s] }),
+        json!({ "worker": worker, "prompt": "read", "policy": "worktree", "allow_read": format!("{shared_s}, /elsewhere") }),
     )["task"]
         .clone();
     until("the allowed read", &mut || {

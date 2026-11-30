@@ -291,6 +291,9 @@ pub(super) struct SpawnParams {
     model: Option<String>,
     #[serde(default)]
     worktree: bool,
+    /// Where the worktree's branch starts, as git names a commit (`origin/dev`); a remote's
+    /// branch is fetched first. The repository's HEAD without it.
+    base: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -303,11 +306,32 @@ pub(super) struct DispatchParams {
     policy: Option<String>,
     wall_s: Option<u64>,
     check: Option<String>,
-    /// Paths outside the worker's directory the worktree policy lets it read, or also write.
-    #[serde(default)]
+    /// Paths outside the worker's directory the worktree policy lets it read, or also write:
+    /// a list, or one comma-separated string.
+    #[serde(default, deserialize_with = "paths")]
     allow_read: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "paths")]
     allow_write: Vec<String>,
+}
+
+/// A list of paths, or one string of them separated by commas.
+fn paths<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Paths {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Option::<Paths>::deserialize(d)? {
+        Some(Paths::List(list)) => list,
+        Some(Paths::Text(text)) => text
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        None => Vec::new(),
+    })
 }
 
 /// The allowed paths of a dispatch, each absolute (or under `~`), and none of them the whole
@@ -627,13 +651,64 @@ fn worktree_free(root: &str, worker: &str) -> bool {
     !path.exists() && !branch_exists
 }
 
-/// Make the worktree and branch of `worker`. git runs the repository's `post-checkout` hook
-/// there, so when a worker asked for the spawn (`spawner`) the hook runs as that worker, like
-/// its shell and its done check (DESIGN.md section 10), and not as the human.
+/// git in `root`, as the daemon runs it: never in a repository the environment names.
+fn git_in(root: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
+    std::process::Command::new("git")
+        .args(["-C", root])
+        .args(args)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .stdin(Stdio::null())
+        .output()
+}
+
+/// Make `base` ready to start a worktree from: a remote's branch (`origin/dev`) is fetched
+/// first, so it is that remote's latest, and it must name a commit then.
+fn prepare_base(root: &str, base: &str) -> Result<(), RpcError> {
+    let base = base.trim();
+    if base.is_empty() || base.starts_with('-') || base.chars().any(char::is_whitespace) {
+        return Err(RpcError::invalid_params(format!(
+            "base {base:?} is not a branch, tag or commit"
+        )));
+    }
+    let failed = |what: &str, out: &std::process::Output| {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_owned();
+        RpcError::app("worktree_failed", format!("{what}: {stderr}"))
+    };
+    let run = |args: &[&str]| {
+        git_in(root, args)
+            .map_err(|e| RpcError::app("worktree_failed", format!("cannot run git: {e}")))
+    };
+    let remotes = run(&["remote"])?;
+    let remotes = String::from_utf8_lossy(&remotes.stdout).into_owned();
+    if let Some((remote, branch)) = base.split_once('/')
+        && remotes.lines().any(|r| r == remote)
+    {
+        let out = run(&["fetch", "--quiet", remote, branch])?;
+        if !out.status.success() {
+            return Err(failed(&format!("cannot fetch {base}"), &out));
+        }
+    }
+    let commit = format!("{base}^{{commit}}");
+    let out = run(&["rev-parse", "--verify", "--quiet", &commit])?;
+    if !out.status.success() {
+        return Err(RpcError::invalid_params(format!(
+            "base {base} is not a branch, tag or commit in {root}"
+        )));
+    }
+    Ok(())
+}
+
+/// Make the worktree and branch of `worker`, from `base` or else the repository's HEAD. git
+/// runs the repository's `post-checkout` hook there, so when a worker asked for the spawn
+/// (`spawner`) the hook runs as that worker, like its shell and its done check (DESIGN.md
+/// section 10), and not as the human.
 fn create_worktree(
     root: &str,
     worker: &str,
     spawner: Option<&str>,
+    base: Option<&str>,
 ) -> Result<(String, String), RpcError> {
     let (path, branch) = worktree_place(root, worker);
     let parent = path.parent().ok_or_else(|| {
@@ -649,6 +724,7 @@ fn create_worktree(
     git.args(["-C", root, "worktree", "add"])
         .arg(&path)
         .args(["-b", &branch])
+        .args(base.map(str::trim))
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env_remove("GIT_INDEX_FILE");
@@ -968,7 +1044,14 @@ impl Daemon {
             model: p.model,
         };
         let under = Under::Supervisor(p.caller);
-        to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree)?)
+        let base = p.base.filter(|b| !b.trim().is_empty());
+        if base.is_some() && !p.worktree {
+            return Err(RpcError::invalid_params("base goes with worktree: true"));
+        }
+        if let Some(base) = &base {
+            prepare_base(&repo_root(&cwd)?, base)?;
+        }
+        to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)
     }
 
     /// Start a new worker: name it, give it a worktree when asked, persist it, launch it.
@@ -979,6 +1062,7 @@ impl Daemon {
         choice: ModelChoice,
         under: Under,
         worktree: bool,
+        base: Option<String>,
     ) -> Result<WorkerInfo, RpcError> {
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
@@ -1017,7 +1101,7 @@ impl Daemon {
             started_at: OffsetDateTime::now_utc(),
         };
         // A spawn that fails gives the name back. One that works has handed it to its slot.
-        self.start_reserved(row, root.as_deref(), choice)
+        self.start_reserved(row, root.as_deref(), base.as_deref(), choice)
             .inspect_err(|_| self.workers().release(&name))
     }
 
@@ -1121,13 +1205,14 @@ impl Daemon {
         self: &Arc<Self>,
         mut row: comos_store::Worker,
         root: Option<&str>,
+        base: Option<&str>,
         choice: ModelChoice,
     ) -> Result<WorkerInfo, RpcError> {
         if let Some(root) = root {
             // git can fail after making both, as when the repository's checkout hook does.
             // Neither was there when the name was reserved, so what is there now is ours.
             let spawner = Some(row.supervisor.as_str()).filter(|s| self.is_worker(s));
-            let (path, branch) = create_worktree(root, &row.name, spawner).inspect_err(|_| {
+            let (path, branch) = create_worktree(root, &row.name, spawner, base).inspect_err(|_| {
                 if !worktree_free(root, &row.name) {
                     remove_worktree(root, &row.name);
                 }
@@ -2274,7 +2359,7 @@ impl Daemon {
                     ModelChoice::default()
                 };
                 let under = Under::Lineage(lineage);
-                let info = self.start_worker(kind, old_cwd.clone(), choice, under, false)?;
+                let info = self.start_worker(kind, old_cwd.clone(), choice, under, false, None)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -2522,7 +2607,7 @@ mod tests {
             model: Some(model.into()),
         };
         let under = Under::Supervisor(supervisor.into());
-        d.start_worker(AgentKind::Claude, cwd.into(), choice, under, worktree)
+        d.start_worker(AgentKind::Claude, cwd.into(), choice, under, worktree, None)
             .map(|w| w.name)
     }
 
