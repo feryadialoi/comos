@@ -47,7 +47,12 @@ fn check(r: &Value, rounds: u64) {
     ] {
         assert!(results[tool]["bytes"].as_u64() > Some(0), "{tool}: {r}");
     }
-    assert!(r["tools_list"]["bytes"].as_u64() > Some(0), "{r}");
+    // The tool list is in every session's context: 8819 bytes and 5073 description
+    // characters before it was tightened.
+    let list = &r["tools_list"];
+    assert_eq!(list["tools"].as_u64(), Some(16), "{r}");
+    assert!(list["description_chars"].as_u64() < Some(2600), "{r}");
+    assert!(list["bytes"].as_u64() < Some(6400), "{r}");
     // Budgets (DESIGN.md section 16.1). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");

@@ -702,3 +702,9 @@ The byte counts are also checked by `crates/cli/tests/bench.rs`.
   its ids, timestamps and the final text when a `turn_ended` event in the same answer carries
   it. The daemon's own answers are unchanged, so the CLI, `comos top` and paired hosts see
   everything.
+- **Lean tool list.** `tools/list` is in every session's context. Its descriptions (tools and
+  parameters) went from 5073 to under 2600 characters and the answer from 8819 to about 6100
+  bytes: each description says what is needed to choose and call the tool, once; `host` is
+  explained once in the server instructions instead of in seven schemas; `comos_send` lost
+  `tier` and `model`, which a tell never used (it wakes nobody). The skill
+  (`integrations/skill/comos/SKILL.md`) says the rest and no longer repeats the schemas.
