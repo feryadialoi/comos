@@ -23,6 +23,7 @@ use comos_proto::{Address, AgentKind, Envelope, MessageKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 
 use super::control::HUMAN;
 use super::{Daemon, MAX_WAIT_S, RpcResult, ServeError, params, store_err, to_value};
@@ -40,6 +41,8 @@ pub(super) struct MeshState {
     flushing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Labels with a dial loop running.
     dialing: Mutex<std::collections::HashSet<String>>,
+    /// A pairing changed, so a dial or a wait to dial may be after an old address.
+    paired: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -61,6 +64,7 @@ impl MeshState {
             conns: Mutex::new(HashMap::new()),
             flushing: Mutex::new(HashMap::new()),
             dialing: Mutex::new(Default::default()),
+            paired: Notify::new(),
         })
     }
 
@@ -260,6 +264,10 @@ impl Daemon {
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             loop {
+                // Taken before the address is read, so no pairing after that is missed.
+                let paired = d.mesh.paired.notified();
+                tokio::pin!(paired);
+                paired.as_mut().enable();
                 let host = match d.store().host(&label) {
                     Ok(Some(h)) => h,
                     _ => break,
@@ -271,10 +279,22 @@ impl Daemon {
                     conn.closed().await;
                     continue;
                 }
-                let dialed = match tokio::net::lookup_host(addr).await.map(|mut a| a.next()) {
-                    Ok(Some(sa)) => d.mesh.net.connect(sa, &host.fingerprint).await,
-                    Ok(None) => Err(comos_mesh::MeshError(format!("{addr} resolves to nothing"))),
-                    Err(e) => Err(e.into()),
+                let dial = async {
+                    match tokio::net::lookup_host(addr).await.map(|mut a| a.next()) {
+                        Ok(Some(sa)) => d.mesh.net.connect(sa, &host.fingerprint).await,
+                        Ok(None) => {
+                            Err(comos_mesh::MeshError(format!("{addr} resolves to nothing")))
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                };
+                // An attempt at a port nothing is on takes a minute to time out.
+                let dialed = tokio::select! {
+                    dialed = dial => dialed,
+                    () = &mut paired => {
+                        backoff = Duration::from_secs(1);
+                        continue;
+                    }
                 };
                 match dialed {
                     Ok(conn) => {
@@ -287,8 +307,12 @@ impl Daemon {
                             "comosd: mesh cannot reach {label} at {addr}: {e} (retry in {}s)",
                             backoff.as_secs()
                         );
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        tokio::select! {
+                            () = tokio::time::sleep(backoff) => {
+                                backoff = (backoff * 2).min(Duration::from_secs(30));
+                            }
+                            () = &mut paired => backoff = Duration::from_secs(1),
+                        }
                     }
                 }
             }
@@ -661,6 +685,7 @@ impl Daemon {
         if host.addr.is_some() {
             self.start_dialing(p.label.clone());
         }
+        self.mesh.paired.notify_waiters();
         eprintln!(
             "comosd: paired host {}{}",
             p.label,
