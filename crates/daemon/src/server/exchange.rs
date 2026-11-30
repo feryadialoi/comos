@@ -119,9 +119,21 @@ pub(super) fn checked_refs(mut refs: Vec<Ref>, cwd: Option<&str>) -> Result<Vec<
 /// Longest `shape` hint kept, in characters.
 pub(super) const SHAPE_MAX: usize = 300;
 
-/// A reply to an ask that expects json (DESIGN.md section 5.2): its `data`, else the JSON in
-/// its text, else a `note` that there was none. Never dropped.
+/// A woken turn's final text made a reply (DESIGN.md section 5.2). Text that starts with
+/// `declined:` or `busy:` (any case) is a reply of that status, the reason after it. For an ask
+/// that expects json: its `data`, else the JSON in its text, else a `note` that there was
+/// none. Never dropped.
 pub(super) fn settle(ask: &Envelope, reply: &mut Envelope) {
+    if reply.status.is_none() {
+        let text = reply.body.text.trim_start();
+        for (prefix, status) in [("declined:", ReplyStatus::Declined), ("busy:", ReplyStatus::Busy)] {
+            if text.get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+                reply.body.text = text[prefix.len()..].trim().to_owned();
+                reply.status = Some(status);
+                break;
+            }
+        }
+    }
     if ask.expects != Some(Expects::Json) || reply.data.is_some() {
         return;
     }
@@ -258,8 +270,9 @@ impl Daemon {
     }
 
     /// Where a follow-up ask on `thread` goes (DESIGN.md section 5.2): to `to` if given, else
-    /// to the one endpoint that answered the caller there. Returns the address and the reply
-    /// it follows, which becomes its `reply_to`.
+    /// to the one endpoint that answered the caller there. A `to` of a kind (`claude`,
+    /// `codex@comos`) that one answerer there is goes to that answerer, not to a new session.
+    /// Returns the address and the reply it follows, which becomes its `reply_to`.
     pub(super) fn follow_up(
         &self,
         caller: &str,
@@ -287,9 +300,12 @@ impl Daemon {
             .map(|m| &m.envelope)
             .collect();
         let to = match to {
-            Some(t) => t
-                .parse::<Address>()
-                .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+            Some(t) => {
+                let to = t
+                    .parse::<Address>()
+                    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+                answerer_of_kind(&to, &replies).unwrap_or(to)
+            }
             None => {
                 let mut answerers: Vec<&Address> = Vec::new();
                 for r in &replies {
@@ -467,4 +483,34 @@ impl Daemon {
         }
         self.send_receipt(host, r);
     }
+}
+
+/// The one endpoint among those in `replies` that `to`, an address of a kind, names: same kind,
+/// same project when it gives one, same host. `None` for another address, or for none or
+/// several such endpoints.
+fn answerer_of_kind(to: &Address, replies: &[&Envelope]) -> Option<Address> {
+    let Address::Kind { kind, project, host } = to else {
+        return None;
+    };
+    let mut found: Option<&Address> = None;
+    for r in replies {
+        let Address::Endpoint { name, host: from_host } = &r.from else {
+            continue;
+        };
+        // An endpoint is named `<kind>.<project>.<n>`, and the project may have dots.
+        let Some((prefix, _)) = name.rsplit_once('.') else {
+            continue;
+        };
+        let fits = match project {
+            Some(p) => prefix == format!("{kind}.{p}"),
+            None => prefix.starts_with(&format!("{kind}.")),
+        };
+        if fits && from_host == host {
+            match found {
+                Some(f) if f != &r.from => return None,
+                _ => found = Some(&r.from),
+            }
+        }
+    }
+    found.cloned()
 }

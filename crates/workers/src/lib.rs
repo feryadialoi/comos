@@ -45,6 +45,9 @@ pub struct UserMcp {
     pub config: Option<PathBuf>,
     /// The other kinds, which start all of them: the names to leave out.
     pub off: Vec<String>,
+    /// pi: a config directory of its own for `PI_CODING_AGENT_DIR`, the same as the user's but
+    /// with an `mcp.json` of only comos and the servers kept, so the others never start.
+    pub agent_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -612,11 +615,11 @@ mod tests {
         };
         let kept = || UserMcp {
             config: Some("/h/worker-mcp/w.json".into()),
-            off: Vec::new(),
+            ..UserMcp::default()
         };
         let off = || UserMcp {
-            config: None,
             off: vec!["discord".into(), "chrome-devtools".into()],
+            ..UserMcp::default()
         };
         let (args, _) = told(AgentKind::Claude, UserMcp::default());
         assert!(args.contains("--strict-mcp-config"), "{args}");
@@ -644,6 +647,15 @@ mod tests {
         let config: Value = serde_json::from_str(config).expect("json");
         assert_eq!(config["mcp"]["discord"]["enabled"], false);
         assert_eq!(told(AgentKind::Opencode, UserMcp::default()).1, Vec::new());
+
+        let own_dir = UserMcp {
+            agent_dir: Some("/h/worker-mcp/w.pi".into()),
+            ..UserMcp::default()
+        };
+        let (args, env) = told(AgentKind::Pi, own_dir);
+        assert!(!args.contains("--exclude-tools"), "{args}");
+        assert_eq!(env, [("PI_CODING_AGENT_DIR".to_owned(), "/h/worker-mcp/w.pi".to_owned())]);
+        assert_eq!(told(AgentKind::Pi, UserMcp::default()).1, Vec::new());
     }
 
     pub(crate) fn spec(kind: AgentKind) -> Spec {
