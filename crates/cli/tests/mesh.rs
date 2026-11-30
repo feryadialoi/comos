@@ -425,9 +425,9 @@ fn a_remote_supervisor_controls_what_its_worker_spawned() {
     // The whole subtree, down to level 3, with what a tree is drawn from.
     let at = |name: &str| format!("{name}@vps");
     let status = a.tool("comos_status", json!({ "host": "vps" }));
-    let mut tree: Vec<(Value, Value, Value)> = status["items"]
+    let mut tree: Vec<(Value, Value, Value)> = status
         .as_array()
-        .expect("items")
+        .expect("a list")
         .iter()
         .filter(|w| w["state"] != json!("exited"))
         .map(|w| (w["name"].clone(), w["depth"].clone(), w["supervisor"].clone()))
@@ -440,7 +440,7 @@ fn a_remote_supervisor_controls_what_its_worker_spawned() {
     ];
     assert_eq!(tree, expected, "{status}");
     let one = a.tool("comos_status", json!({ "worker": at(&leaf) }));
-    assert_eq!(names(&one["items"], "name"), [at(&leaf)]);
+    assert_eq!(names(&one, "name"), [at(&leaf)]);
 
     // Only the leaf's task: neither the live nor the gone task of vps's own human's workers,
     // though the gone one's worker had the name the lead has now. Limited after the filter.

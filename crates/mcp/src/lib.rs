@@ -408,7 +408,8 @@ fn lean_mail(v: &Value, out: &mut Value) {
 }
 
 fn lean_worker(w: &mut Value) {
-    remove(w, &["started_at", "session", "depth", "root", "project", "kind", "effort"]);
+    // depth stays: with supervisor it draws the tree of a subtree (DESIGN.md section 9.6).
+    remove(w, &["started_at", "session", "root", "project", "kind", "effort"]);
     if w["queued"] == json!(0) {
         remove(w, &["queued"]);
     }
