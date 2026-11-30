@@ -244,7 +244,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 
 [[package]]
 name = "comos"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "clap",
  "comos-adapters",
@@ -266,7 +266,7 @@ dependencies = [
 
 [[package]]
 name = "comos-adapters"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "comos-proto",
  "serde_json",
@@ -274,7 +274,7 @@ dependencies = [
 
 [[package]]
 name = "comos-daemon"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "comos-adapters",
  "comos-mesh",
@@ -295,7 +295,7 @@ dependencies = [
 
 [[package]]
 name = "comos-mcp"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "comos-daemon",
  "comos-proto",
@@ -306,7 +306,7 @@ dependencies = [
 
 [[package]]
 name = "comos-mesh"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "quinn",
  "rcgen",
@@ -319,7 +319,7 @@ dependencies = [
 
 [[package]]
 name = "comos-proto"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "serde",
  "serde_json",
@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "comos-store"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "comos-proto",
  "rusqlite",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "comos-workers"
-version = "0.0.1"
+version = "0.1.15"
 dependencies = [
  "comos-proto",
  "rustix",

@@ -15,11 +15,10 @@ use comos_daemon::{Client, Paths};
 use comos_proto::{Address, AgentKind};
 use serde_json::{Value, json};
 
-/// The release this binary is, as the GitHub release names it, and its commit: the release
-/// pipeline sets `COMOS_BUILD` (`build-<run> <commit>`). A local build is `dev`.
-const VERSION: &str = match option_env!("COMOS_BUILD") {
-    Some(build) => build,
-    None => "dev",
+/// The release version CI stamps in through `COMOS_VERSION`, else the crate's.
+const VERSION: &str = match option_env!("COMOS_VERSION") {
+    Some(version) => version,
+    None => env!("CARGO_PKG_VERSION"),
 };
 
 #[derive(Parser)]

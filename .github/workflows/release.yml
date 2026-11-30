@@ -3,6 +3,10 @@
 # Each target is compiled once, in release mode. On a pull request that is all, to show it
 # builds and how long it takes. On main the binaries become the latest GitHub release, which
 # install.sh downloads.
+#
+# Versions work as in MemoryOS: every merge to main is a release, the next patch version after
+# the newest v* tag, or the crate's version when there is none. The release creates the tag;
+# nobody tags by hand.
 name: release
 
 on:
@@ -20,7 +24,29 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.next.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: next
+        run: |
+          last=$(git tag --list 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n 1)
+          if [ -z "$last" ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+            tag="v$version"
+          else
+            IFS=. read -r major minor patch <<< "${last#v}"
+            tag="v$major.$minor.$((patch + 1))"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "Releasing $tag"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -52,11 +78,8 @@ jobs:
       - name: Build
         env:
           CARGO_INCREMENTAL: "0"
-        run: |
-          # What `comos --version` reports: the release's name (the tag below) and its commit.
-          export COMOS_BUILD="build-${{ github.run_number }} ${GITHUB_SHA::7}"
-          echo "comos $COMOS_BUILD"
-          cargo build --locked --release --bin comos --target ${{ matrix.target }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: COMOS_VERSION="${TAG#v}" cargo build --locked --release --bin comos --target ${{ matrix.target }}
       - name: Package
         run: |
           dir=target/${{ matrix.target }}/release
@@ -71,7 +94,7 @@ jobs:
 
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -83,12 +106,7 @@ jobs:
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          # The pipeline names the build: the run number, and the commit it is of.
-          tag="build-${{ github.run_number }}"
-          gh release create "$tag" dist/* \
-            --repo "${{ github.repository }}" \
-            --target "${{ github.sha }}" \
-            --title "comos $tag" \
-            --notes "Built from ${{ github.sha }}." \
-            --latest
+          TAG: ${{ needs.version.outputs.tag }}
+        run: >-
+          gh release create "$TAG" dist/*
+          --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$TAG" --generate-notes --latest
