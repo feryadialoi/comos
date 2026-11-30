@@ -317,6 +317,10 @@ pub(super) struct DispatchParams {
     allow_read: Vec<String>,
     #[serde(default, deserialize_with = "paths")]
     allow_write: Vec<String>,
+    /// Start the task in a new session: a new worker of the same kind and model in this
+    /// worker's directory takes over from it, which must be idle.
+    #[serde(default)]
+    fresh: bool,
 }
 
 /// A list of paths, or one string of them separated by commas.
@@ -1916,6 +1920,39 @@ impl Daemon {
         self.start_next(name);
     }
 
+    /// Replace an idle worker by a new one of the same kind and model, in its directory and
+    /// under its supervisor, so the next task starts a new session there. Returns the new
+    /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
+    fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
+        let (kind, cwd, choice, lineage) = {
+            let workers = self.workers();
+            let w = workers
+                .get(old)
+                .ok_or_else(|| RpcError::app("unknown_worker", format!("no worker {old}")))?;
+            Self::check_supervisor(w, caller)?;
+            if w.info.current_task.is_some() || !w.queue.is_empty() {
+                return Err(RpcError::app(
+                    "worker_busy",
+                    format!("{old} has a task: fresh needs an idle worker"),
+                ));
+            }
+            if workers.values().any(|o| o.info.supervisor == old && o.info.state != "exited") {
+                return Err(RpcError::app(
+                    "has_workers",
+                    format!("{old} supervises workers: fresh would stop them"),
+                ));
+            }
+            (w.info.kind, w.info.cwd.clone(), w.choice.clone(), w.lineage.clone())
+        };
+        let info = self.start_worker(kind, cwd, choice, Under::Lineage(lineage), false, None)?;
+        self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
+        self.kill_worker(KillParams {
+            caller: caller.to_owned(),
+            worker: old.to_owned(),
+        })?;
+        Ok(info.name)
+    }
+
     /// Try the current task's failed turn again after a pause, if it has tries left. Says
     /// whether it will; when not, the task fails as it would have.
     fn retry_later(self: &Arc<Self>, name: &str, task: Uuid, error: &str) -> bool {
@@ -2014,8 +2051,16 @@ impl Daemon {
         }
     }
 
-    pub(super) fn dispatch_task(self: &Arc<Self>, p: DispatchParams) -> RpcResult {
+    pub(super) fn dispatch_task(self: &Arc<Self>, mut p: DispatchParams) -> RpcResult {
         self.actor(&p.caller)?;
+        // A new session for this task: the context the worker carries is not read again.
+        let replaced = if p.fresh {
+            let old = p.worker.clone();
+            p.worker = self.fresh_successor(&p.caller, &old)?;
+            Some(old)
+        } else {
+            None
+        };
         let approvals = p.approvals.clone().unwrap_or_else(|| "supervisor".into());
         if !matches!(approvals.as_str(), "supervisor" | "human") {
             return Err(RpcError::invalid_params(
@@ -2081,7 +2126,22 @@ impl Daemon {
             }
         }
         self.start_next(&p.worker);
-        Ok(json!({ "task": task.id, "worker": p.worker }))
+        let mut out = json!({ "task": task.id, "worker": p.worker });
+        if let Some(old) = replaced {
+            out["replaced"] = json!(old);
+        }
+        // Every turn of the task pays to read the worker's context again.
+        let warn_at = self.cfg.workers.context_warn_tokens;
+        let carried = self.workers().get(&p.worker).and_then(|w| w.info.context_tokens);
+        if let Some(tokens) = carried.filter(|t| warn_at > 0 && *t > warn_at) {
+            out["warning"] = json!(format!(
+                "{} carries {}k tokens of context, read again by every turn; dispatch with \
+                 fresh: true to start a new session in its directory",
+                p.worker,
+                tokens / 1000
+            ));
+        }
+        Ok(out)
     }
 
     /// Store a new task of a worker under the root supervisor `root`.

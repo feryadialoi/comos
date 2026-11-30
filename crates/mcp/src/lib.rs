@@ -530,7 +530,7 @@ fn tools() -> Value {
         tool("comos_whoami", "Your endpoint name, kind and project.", json!({}), &[]),
         tool(
             "comos_peers",
-            "Endpoints, live or not; with host, a paired machine's (use address).",
+            "Endpoints, live or not; with host, a paired machine's.",
             json!({ "kind": kind(), "project": s(), "host": s() }),
             &[],
         ),
@@ -566,7 +566,7 @@ fn tools() -> Value {
         tool("comos_inbox", "Unread messages to you, now; marks them read.", json!({}), &[]),
         tool(
             "comos_reply",
-            "Answer a message sent to you; it goes to the sender on the same thread.",
+            "Answer a message sent to you, on its thread.",
             json!({
                 "message_id": s(),
                 "text": text("The answer, or why not."),
@@ -606,8 +606,9 @@ fn tools() -> Value {
                 "policy": { "type": "string", "enum": ["worktree"], "description": "Daemon allows edits in its dir and safe shell commands." },
                 "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
                 "check": text("Shell run in its dir after a done turn; failing fails the task."),
-                "allow_read": text("worktree: other dirs it may read (a,b)."),
+                "allow_read": text("worktree: dirs it may read (a,b)."),
                 "allow_write": text("worktree: and write."),
+                "fresh": flag("New session in its dir."),
             }),
             &["worker", "prompt"],
         ),
@@ -619,7 +620,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_watch",
-            "A task's events after cursor since (tools, approvals, turn_ended with final text); waits up to timeout_s (max 50). Pass the cursor back.",
+            "A task's events after cursor since (tools, approvals, final text); waits up to timeout_s (max 50). Pass the cursor back.",
             json!({ "task": s(), "since": int(), "timeout_s": secs(), "host": s() }),
             &["task"],
         ),

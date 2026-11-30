@@ -107,6 +107,20 @@ A worker is a persistent agent you drive across several tasks.
 commit if asked. `comos_cancel` with `wrap_up` does the first half only and keeps the note as
 the task's `handoff`.
 
+**Keep context small; it is most of the cost.** Every turn re-reads the worker's whole context,
+so a small task given to a worker that did a big one costs more than the work. `comos_status`
+shows each worker's `context_tokens`; a dispatch past the warning size returns a `warning`.
+Dispatch with `fresh: true` to start the task in a new session in the same directory (a new
+worker takes over from the idle one; use the name the dispatch returns). Give each separate
+piece of work a fresh session rather than one worker for the whole evening.
+
+**Run tests and builds with `comos run -- <command>`** (in any agent's shell): it prints pass or
+fail, the failing lines and the last few, and keeps the whole output in a file. Reading a full
+test log into the context is the expensive way to learn one line failed.
+
+A task that stops on an API or network error is tried again on its own; one that hits the usage
+limit fails with when the limit resets, so dispatch it again after that.
+
 **A worker may delegate** parts of its task to sub workers it spawns with `comos_spawn` (same
 `cwd`, no `worktree`): tier fast (Haiku) for light work such as searching, reading logs or
 running a test, tier standard (Sonnet) for a well-scoped piece of code it then reviews. It keeps

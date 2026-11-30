@@ -266,8 +266,10 @@ control its siblings or anyone above it.
 From the terminal, as the human supervisor:
 
 ```sh
-comos spawn --kind pi --tier fast --worktree            # -> pi.myproject.w1
+comos spawn --kind pi --tier fast --worktree --base origin/dev   # -> pi.myproject.w1
 comos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
+comos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in its directory
+comos run -- cargo test                                  # pass or fail and the failing lines
 comos events --follow                                    # every worker, live
 comos top                                                # the live dashboard
 comos approvals                                          # open permission requests

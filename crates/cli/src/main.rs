@@ -3,6 +3,7 @@
 mod bench;
 mod events;
 mod hook;
+mod run;
 mod stats;
 mod top;
 mod update;
@@ -83,6 +84,19 @@ enum Cmd {
     },
     /// Forget a paired host and drop what is queued for it.
     Unpair { label: String },
+    /// Run a command and print only how it went: pass or fail, the failing lines and the last
+    /// few. The whole output is kept in a file. For agents, so a test log costs few tokens.
+    Run {
+        /// Most failing lines shown.
+        #[arg(long, default_value_t = 40)]
+        keep: usize,
+        /// Last lines shown.
+        #[arg(long, default_value_t = 10)]
+        tail: usize,
+        /// The command: one shell line, or its words after --.
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        command: Vec<String>,
+    },
     /// Print recent messages, or one thread.
     Log {
         #[arg(long)]
@@ -133,6 +147,9 @@ enum Cmd {
         /// With --policy worktree: a directory outside the worker's own it may write (repeat).
         #[arg(long = "allow-write", value_name = "PATH")]
         allow_write: Vec<String>,
+        /// Start the task in a new session: a new worker in this one's directory takes over.
+        #[arg(long)]
+        fresh: bool,
     },
     /// Workers and their state.
     Status {
@@ -286,6 +303,8 @@ fn main() -> ExitCode {
         },
         // Reads the local time offset and then builds its own runtime.
         Cmd::Top { once, focus, view } => top::run(once, focus, view),
+        // Needs no daemon.
+        Cmd::Run { command, keep, tail } => run::run(command, keep, tail),
         // Uses its own temp home, never $COMOS_HOME.
         Cmd::Bench { rounds, wake, json } => match tokio::runtime::Runtime::new() {
             Ok(rt) => rt.block_on(bench::run(rounds, wake, json)),
@@ -457,8 +476,9 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             check,
             allow_read,
             allow_write,
+            fresh,
         } => {
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(
@@ -546,7 +566,11 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             )
             .await
         }
-        Cmd::Kinds | Cmd::Parse { .. } | Cmd::Top { .. } | Cmd::Bench { .. } => {
+        Cmd::Kinds
+        | Cmd::Parse { .. }
+        | Cmd::Top { .. }
+        | Cmd::Bench { .. }
+        | Cmd::Run { .. } => {
             ExitCode::SUCCESS
         }
     }
