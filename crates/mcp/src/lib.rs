@@ -244,8 +244,14 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         }
         "comos_send" | "comos_ask" => {
             let kind = if name == "comos_ask" { "ask" } else { "tell" };
+            // A follow-up ask names its thread and may leave `to` out.
+            let to = match args.get("to") {
+                None if kind == "ask" && args.get("thread").is_some() => Value::Null,
+                _ => json!(str_arg(&args, "to")?),
+            };
             let p = json!({
-                "to": str_arg(&args, "to")?,
+                "to": to,
+                "thread": if kind == "ask" { args.get("thread").cloned() } else { None },
                 "text": str_arg(&args, "text")?,
                 "kind": kind,
                 "tier": args.get("tier"),
@@ -464,11 +470,12 @@ fn tools() -> Value {
             json!({
                 "to": text("Endpoint (claude.comos.1), kind@project (codex@comos) or kind (pi). On a paired host add @host: pi@@vps."),
                 "text": s(),
+                "thread": text("Follow up there; to defaults to who answered you."),
                 "tier": tier("deep (Opus-class), standard or fast (Haiku-class): the model of a woken agent or a new worker."),
                 "model": text("Exact model id; wins over tier."),
                 "wait_s": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Seconds to wait here for the reply (default 0)." },
             }),
-            &["to", "text"],
+            &["text"],
         ),
         tool(
             "comos_wait",

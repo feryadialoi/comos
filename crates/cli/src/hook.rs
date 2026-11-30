@@ -271,9 +271,12 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
     );
     let mut asks = 0;
     for m in messages {
-        let kind = m["kind"].as_str().unwrap_or("message");
+        let mut kind = m["kind"].as_str().unwrap_or("message");
         if kind == "ask" {
             asks += 1;
+            if m.get("reply_to").is_some_and(|r| !r.is_null()) {
+                kind = "follow-up ask";
+            }
         }
         out.push_str(&format!(
             "\n{kind} from {from} (message_id {id}, thread {thread}):\n---\n{body}\n---\n",

@@ -38,6 +38,9 @@ when the kind of thinking matters.
 Write the request so it stands alone: the other agent does not see your conversation. Name the
 files, the goal and what a good answer looks like.
 
+To go on with an exchange, `comos_ask` with `thread` (and no `to`): the ask goes to the agent
+that answered you there, resumed with its context, so send only what is new.
+
 | `to` | Reaches |
 |---|---|
 | `codex` | any live Codex here; one is started headless if none is running |

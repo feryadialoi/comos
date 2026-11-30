@@ -24,6 +24,9 @@ if [ -n "$gate" ]; then
 fi
 answer=$(printf '%s' "$prompt" | sed -n 's/.*answer:\([^ ]*\).*/\1/p' | head -1)
 [ -n "$answer" ] || answer=done
+case "$prompt" in *show-resume*)
+  answer="resume=$(printf '%s' "$prompt" | sed -n 's/.*--resume \([^ ]*\).*/\1/p')" ;;
+esac
 printf '{"result":"%s","session_id":"s-%s","is_error":false}\n' "$answer" "$$"
 "#;
 
@@ -214,4 +217,77 @@ fn progress_shows_in_the_askers_wait_and_is_not_mail() {
     let got = peek(&mut s.asker, &thread);
     assert_eq!(got["messages"][0]["text"], json!("a"));
     assert!(got.get("progress").is_none(), "{got}");
+}
+
+/// A tool call that must fail; returns its error text.
+pub fn refused(m: &mut Mcp, tool: &str, args: Value) -> String {
+    let r = m.request("tools/call", json!({ "name": tool, "arguments": args }));
+    assert_eq!(r["isError"], json!(true), "{tool} should fail: {r}");
+    r["content"][0]["text"].as_str().expect("text").to_owned()
+}
+
+#[test]
+fn a_follow_up_goes_to_who_answered_with_reply_to_set() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let mut c = s.endpoint("opencode");
+    let sent = s
+        .asker
+        .tool("comos_ask", json!({ "to": "codex.w.1", "text": "q1" }));
+    let thread = sent["thread"].clone();
+
+    // Nobody answered yet: a follow-up needs `to`.
+    let why = refused(&mut s.asker, "comos_ask", json!({ "thread": thread, "text": "q2" }));
+    assert!(why.contains("give `to`"), "{why}");
+
+    let ask = b.tool("comos_inbox", json!({}))["messages"][0].clone();
+    let reply = b.tool("comos_reply", json!({ "message_id": ask["id"], "text": "a1" }));
+    common::wait_reply(&mut s.asker, &thread, 1).expect("a1");
+
+    let again = s
+        .asker
+        .tool("comos_ask", json!({ "thread": thread, "text": "q2" }));
+    assert_eq!(again["thread"], thread);
+    assert_eq!(again["to"], json!("codex.w.1"));
+    let follow = b.tool("comos_inbox", json!({}))["messages"][0].clone();
+    assert_eq!(follow["text"], json!("q2"));
+    assert_eq!(follow["thread"], thread);
+    assert_eq!(follow["reply_to"], reply["id"]);
+
+    // `to` picks another agent on the same thread; then the thread has two answerers.
+    b.tool("comos_reply", json!({ "message_id": follow["id"], "text": "a2" }));
+    s.asker
+        .tool("comos_ask", json!({ "thread": thread, "to": "opencode.w.1", "text": "q3" }));
+    let third = c.tool("comos_inbox", json!({}))["messages"][0].clone();
+    assert_eq!(third["thread"], thread);
+    assert!(third.get("reply_to").is_none(), "c never answered here: {third}");
+    c.tool("comos_reply", json!({ "message_id": third["id"], "text": "a3" }));
+    let why = refused(&mut s.asker, "comos_ask", json!({ "thread": thread, "text": "q4" }));
+    assert!(why.contains("several agents answered"), "{why}");
+
+    // A thread the caller is not on cannot be followed up.
+    let mut d = s.endpoint("agy");
+    let why = refused(&mut d, "comos_ask", json!({ "thread": thread, "text": "x" }));
+    assert!(why.contains("no messages on thread"), "{why}");
+}
+
+#[test]
+fn a_follow_up_to_a_woken_agent_resumes_its_session() {
+    let mut s = Setup::new("");
+    let first = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "answer:first", "wait_s": 50 }),
+    );
+    assert_eq!(first["messages"][0]["text"], json!("first"), "{first}");
+    let from = first["messages"][0]["from"].clone();
+    let thread = first["thread"].clone();
+
+    let again = s.asker.tool(
+        "comos_ask",
+        json!({ "thread": thread, "text": "show-resume", "wait_s": 50 }),
+    );
+    let reply = &again["messages"][0];
+    assert_eq!(reply["from"], from, "the same endpoint answers: {again}");
+    let text = reply["text"].as_str().expect("text");
+    assert!(text.starts_with("resume=s-"), "resumed on its session: {text}");
 }

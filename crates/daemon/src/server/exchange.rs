@@ -41,6 +41,73 @@ impl Daemon {
         Ok(out)
     }
 
+    /// Where a follow-up ask on `thread` goes (DESIGN.md section 5.2): to `to` if given, else
+    /// to the one endpoint that answered the caller there. Returns the address and the reply
+    /// it follows, which becomes its `reply_to`.
+    pub(super) fn follow_up(
+        &self,
+        caller: &str,
+        thread: Uuid,
+        to: Option<&str>,
+    ) -> Result<(Address, Option<Uuid>), RpcError> {
+        let log = self
+            .store()
+            .log(Some(thread), u32::MAX)
+            .map_err(store_err)?;
+        let mine = |a: &Address| matches!(a, Address::Endpoint { name, host: None } if name == caller);
+        if !log
+            .iter()
+            .any(|m| m.to_endpoint == caller || mine(&m.envelope.from))
+        {
+            return Err(RpcError::app(
+                "unknown_thread",
+                format!("you have no messages on thread {thread}"),
+            ));
+        }
+        let replies: Vec<&Envelope> = log
+            .iter()
+            .filter(|m| m.envelope.kind == MessageKind::Reply && m.to_endpoint == caller)
+            .map(|m| &m.envelope)
+            .collect();
+        let to = match to {
+            Some(t) => t
+                .parse::<Address>()
+                .map_err(|e| RpcError::invalid_params(e.to_string()))?,
+            None => {
+                let mut answerers: Vec<&Address> = Vec::new();
+                for r in &replies {
+                    if !answerers.contains(&&r.from) {
+                        answerers.push(&r.from);
+                    }
+                }
+                match answerers.as_slice() {
+                    [one] => (*one).clone(),
+                    [] => {
+                        return Err(RpcError::app(
+                            "no_answer_yet",
+                            "nobody answered you on this thread yet; give `to`",
+                        ));
+                    }
+                    _ => {
+                        return Err(RpcError::app(
+                            "ambiguous_thread",
+                            format!(
+                                "several agents answered on this thread; give `to`: {}",
+                                answerers
+                                    .iter()
+                                    .map(|a| a.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        };
+        let follows = replies.iter().rev().find(|r| r.from == to).map(|r| r.id);
+        Ok((to, follows))
+    }
+
     /// `comos_progress`: the answerer's latest line on an ask it is working on (DESIGN.md
     /// section 5.1). Not mail: it wakes nobody and ends no wait.
     pub(super) fn progress(self: &Arc<Self>, p: ProgressParams) -> RpcResult {
