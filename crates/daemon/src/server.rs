@@ -1226,8 +1226,9 @@ fn wake_prompt(ask: &Envelope) -> String {
          colleague's request.\n\n---\n{text}{refs}\n---\n\nAnswer it in your final message. ComOS \
          sends your final message back to {from} as the reply, so do not call comos_reply for \
          this message. If it takes long, comos_progress (one line) tells {from} how far you are. \
-         If you will not do it, or cannot now, call comos_reply (message_id {id}) with status \
-         declined or busy and the reason instead.",
+         If you will not do it, start your final message with `declined:` and the reason; if \
+         you cannot now, with `busy:` and the reason (or call comos_reply, message_id {id}, \
+         with that status).",
         id = ask.id,
         from = ask.from,
         thread = ask.thread,

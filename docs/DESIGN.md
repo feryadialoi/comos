@@ -157,8 +157,10 @@ connected, and applied only to an ask that host was sent.
 
 - **Follow-up.** `comos_ask` with `thread` (and no `to`) sends the next ask on that thread to
   the endpoint that answered there, with `reply_to` its last reply, so it is resumed (or still
-  warm) with its context. With several answerers on the thread, `to` picks one. Hop and wake
-  limits count per thread, as before.
+  warm) with its context. With several answerers on the thread, `to` picks one. A `to` of a
+  kind (`claude`, `codex@comos`) that one answerer there is goes to that answerer, so it too
+  is resumed (found live on 2026-11-30: `claude@<project>` woke a new claude with no memory of
+  the thread). Hop and wake limits count per thread, as before.
 - **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `comos_wait`
   there returns the replies so far and `waiting_on` (each open ask's target and state); `all:
   true` returns only when every ask is answered or failed (or at the timeout). `comos_ask` with
@@ -236,8 +238,11 @@ Found by running the real CLIs, not from docs:
   that small models do not find; `"exposure": "direct"` lists them as normal tools.
 - A woken turn told to answer in its final message may still call `comos_reply` (Claude did once).
   comosd refuses a plain `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the
-  sender gets one reply. Only a `declined` or `busy` reply may come that way (the wake prompt
-  gives the message id for it); then the turn's final text is not sent as well.
+  sender gets one reply. Only a `declined` or `busy` reply may come that way; then the turn's
+  final text is not sent as well. The wake prompt asks for a prefix first: a final message
+  that starts with `declined:` or `busy:` (any case) is a reply of that status, the reason
+  after it (since 2026-11-30: a woken codex once wrote its refusal as plain text, which reached
+  the sender as an answer).
 - MCP requires `structuredContent` to be an object. Claude and Codex accepted an array; opencode
   rejected it. Lists were wrapped as `{"items": [...]}` until section 16.8 dropped
   `structuredContent`: a result is now compact JSON in the text content only.

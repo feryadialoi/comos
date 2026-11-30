@@ -273,7 +273,7 @@ fn a_follow_up_goes_to_who_answered_with_reply_to_set() {
     assert_eq!(follow["reply_to"], reply["id"]);
 
     // `to` picks another agent on the same thread; then the thread has two answerers.
-    b.tool(
+    let reply2 = b.tool(
         "comos_reply",
         json!({ "message_id": follow["id"], "text": "a2" }),
     );
@@ -297,6 +297,14 @@ fn a_follow_up_goes_to_who_answered_with_reply_to_set() {
         json!({ "thread": thread, "text": "q4" }),
     );
     assert!(why.contains("several agents answered"), "{why}");
+    // A kind picks its answerer there, as an endpoint name would: resumed, not a new session.
+    s.asker.tool(
+        "comos_ask",
+        json!({ "thread": thread, "to": "codex@w", "text": "q4" }),
+    );
+    let fourth = b.tool("comos_inbox", json!({}))["messages"][0].clone();
+    assert_eq!(fourth["text"], json!("q4"), "{fourth}");
+    assert_eq!(fourth["reply_to"], reply2["id"], "{fourth}");
 
     // A thread the caller is not on cannot be followed up.
     let mut d = s.endpoint("agy");
@@ -330,6 +338,37 @@ fn a_follow_up_to_a_woken_agent_resumes_its_session() {
         text.starts_with("resume=s-"),
         "resumed on its session: {text}"
     );
+
+    // Found live on 2026-11-30: a follow-up to `claude@<project>` woke a new claude with no
+    // memory of the thread. The kind of the one claude that answered there is that claude.
+    let by_kind = s.asker.tool(
+        "comos_ask",
+        json!({ "thread": thread, "to": "claude@w", "text": "show-resume", "wait_s": 50 }),
+    );
+    let reply = &by_kind["messages"][0];
+    assert_eq!(reply["from"], from, "the same endpoint answers: {by_kind}");
+    let text = reply["text"].as_str().expect("text");
+    assert!(text.starts_with("resume=s-"), "resumed on its session: {text}");
+}
+
+/// Found live on 2026-11-30: a woken codex wrote "Declined, ..." as its answer instead of
+/// calling comos_reply, so the sender got a plain reply. A woken turn declines with a prefix.
+#[test]
+fn a_woken_answer_starting_with_declined_or_busy_has_that_status() {
+    let mut s = Setup::new("");
+    for (answer, status, text) in [
+        ("Declined:not-mine", json!("declined"), "not-mine"),
+        ("BUSY:later", json!("busy"), "later"),
+        ("declined-is-a-word", Value::Null, "declined-is-a-word"),
+    ] {
+        let got = s.asker.tool(
+            "comos_ask",
+            json!({ "to": "claude", "text": format!("answer:{answer}"), "wait_s": 50 }),
+        );
+        let reply = &got["messages"][0];
+        assert_eq!(reply["status"], status, "{got}");
+        assert_eq!(reply["text"], json!(text), "{got}");
+    }
 }
 
 #[test]
