@@ -24,6 +24,16 @@ pub fn compile_hold(patterns: &[String]) -> Result<Vec<Regex>, regex::Error> {
     patterns.iter().map(|p| Regex::new(p)).collect()
 }
 
+/// Paths outside the worker's directory that its supervisor allowed for one task
+/// (`comos_dispatch` `allow_read`, `allow_write`), each with what is under it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Extra<'a> {
+    /// Read: by a read tool, or by a shell command that writes nothing.
+    pub read: &'a [String],
+    /// Read and written, by any tool. Hold rules still hold.
+    pub write: &'a [String],
+}
+
 /// Decide whether a worker permission request may be allowed automatically under `worktree`.
 /// A tool named in `allow_tools` (`[policy] allow_tools`, matched exactly) is allowed whatever
 /// it carries.
@@ -33,6 +43,7 @@ pub fn decide(
     detail: &str,
     hold: &[Regex],
     allow_tools: &[String],
+    extra: Extra,
 ) -> Decision {
     if allow_tools.iter().any(|allowed| allowed == tool) {
         return Decision::Allow("allowed_tool".into());
@@ -40,9 +51,10 @@ pub fn decide(
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from);
-    decide_with_home(cwd, tool, detail, hold, home.as_deref())
+    decide_with(cwd, tool, detail, hold, home.as_deref(), extra)
 }
 
+#[cfg(test)]
 fn decide_with_home(
     cwd: &Path,
     tool: &str,
@@ -50,16 +62,93 @@ fn decide_with_home(
     hold: &[Regex],
     home: Option<&Path>,
 ) -> Decision {
+    decide_with(cwd, tool, detail, hold, home, Extra::default())
+}
+
+fn decide_with(
+    cwd: &Path,
+    tool: &str,
+    detail: &str,
+    hold: &[Regex],
+    home: Option<&Path>,
+    extra: Extra,
+) -> Decision {
     if is_file_call(tool, detail) {
         if is_read(tool, detail) {
-            return decide_read(cwd, detail, home);
+            return decide_read(cwd, detail, home, extra);
         }
-        return decide_edit(cwd, detail, home);
+        return decide_edit(cwd, detail, home, extra);
     }
     if is_shell_call(tool, detail) {
-        return decide_shell(cwd, detail, hold, home);
+        return decide_shell(cwd, detail, hold, home, extra);
     }
     Decision::Ask(format!("tool {tool} is not covered by worktree policy"))
+}
+
+/// Whether `raw` is under one of `dirs`, judged as a path under the worker's own directory is:
+/// where it leads after links, not only how it is spelled.
+fn under_any(dirs: &[String], raw: &str, home: Option<&Path>) -> bool {
+    dirs.iter()
+        .any(|dir| path_inside_cwd(&expand_home(dir, home), raw, home))
+}
+
+/// Programs that only read what they are given, so a shell command made of them alone may name
+/// a read-only path. Each is checked for the options that make it write.
+const READING_PROGRAMS: [&str; 34] = [
+    "cat", "head", "tail", "less", "more", "grep", "egrep", "fgrep", "rg", "ls", "wc", "stat",
+    "file", "test", "[", "diff", "cmp", "jq", "yq", "find", "sed", "sort", "uniq", "cut", "tr",
+    "echo", "printf", "pwd", "cd", "true", "realpath", "readlink", "basename", "dirname",
+];
+
+/// Whether a shell command only reads: no redirect, no heredoc, no command substitution, and
+/// every program one of [`READING_PROGRAMS`] without an option that writes. Anything it cannot
+/// tell is a write.
+fn reads_only(cmd: &str) -> bool {
+    let (shell, bodies) = split_heredocs(cmd);
+    if !bodies.is_empty() || shell.contains('`') || shell.contains("$(") {
+        return false;
+    }
+    let mut program: Option<String> = None;
+    for word in shell_words(&shell) {
+        let text = match word {
+            Word::Separator(_) => {
+                program = None;
+                continue;
+            }
+            Word::Text(t) => t,
+        };
+        // Quoting is gone here, so a `>` in a pattern counts too: that only asks.
+        if text.contains('>') {
+            return false;
+        }
+        match &program {
+            None if text.contains('=') && !text.starts_with('=') => {} // VAR=value before it
+            None => {
+                let name = text.rsplit('/').next().unwrap_or(&text).to_owned();
+                if !READING_PROGRAMS.contains(&name.as_str()) {
+                    return false;
+                }
+                program = Some(name);
+            }
+            Some(p) => {
+                let writes = match p.as_str() {
+                    "sed" => text.starts_with("-i") || text == "--in-place" || writes_a_file(p, &text),
+                    "find" => {
+                        text.starts_with("-exec")
+                            || text.starts_with("-ok")
+                            || text.starts_with("-fprint")
+                            || text == "-delete"
+                    }
+                    "sort" => text.starts_with("-o") || text.starts_with("--output"),
+                    _ => false,
+                };
+                if writes {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// What a tool call acts on, for a human to read.
@@ -205,7 +294,7 @@ fn is_shell_tool(tool: &str) -> bool {
     )
 }
 
-fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
+fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> Decision {
     let paths = extract_edit_paths(detail);
     if paths.is_empty() {
         return Decision::Ask("no path found in file edit detail".into());
@@ -218,6 +307,10 @@ fn decide_edit(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
             return Decision::Ask(format!("path targets ~/.comos: {raw}"));
         }
         if path_inside_cwd(cwd, raw, home) {
+            continue;
+        }
+        if under_any(extra.write, raw, home) {
+            rule = "edit_in_allowed";
             continue;
         }
         if !is_in_temp_dir(&target) {
@@ -253,7 +346,7 @@ fn is_in_temp_dir(path: &Path) -> bool {
 
 /// A read is allowed where a shell command may reach: the worker's directory, the read-only
 /// system paths and the temp directories. Elsewhere (`~/.ssh`) it is the supervisor's call.
-fn decide_read(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
+fn decide_read(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> Decision {
     let paths = extract_edit_paths(detail);
     if paths.is_empty() {
         return Decision::Ask("no path found in file read detail".into());
@@ -262,14 +355,21 @@ fn decide_read(cwd: &Path, detail: &str, home: Option<&Path>) -> Decision {
         if is_under_real_comos(raw, home) {
             return Decision::Ask(format!("path targets ~/.comos: {raw}"));
         }
-        if !is_allowed_system_path(raw, home) && !path_inside_cwd(cwd, raw, home) {
+        let allowed = under_any(extra.read, raw, home) || under_any(extra.write, raw, home);
+        if !allowed && !is_allowed_system_path(raw, home) && !path_inside_cwd(cwd, raw, home) {
             return Decision::Ask(format!("read outside cwd: {raw}"));
         }
     }
     Decision::Allow("read".into())
 }
 
-fn decide_shell(cwd: &Path, detail: &str, hold: &[Regex], home: Option<&Path>) -> Decision {
+fn decide_shell(
+    cwd: &Path,
+    detail: &str,
+    hold: &[Regex],
+    home: Option<&Path>,
+    extra: Extra,
+) -> Decision {
     let cmd = match extract_command(detail) {
         Ok(c) => c,
         Err(why) => return Decision::Ask(why),
@@ -280,15 +380,28 @@ fn decide_shell(cwd: &Path, detail: &str, hold: &[Regex], home: Option<&Path>) -
             return Decision::Ask(format!("matched hold rule: {}", re.as_str()));
         }
     }
+    let mut rule = "shell_in_cwd";
     for raw in extract_shell_absolute_paths(&cmd) {
         if is_under_real_comos(&raw, home) {
             return Decision::Ask(format!("path targets ~/.comos: {raw}"));
         }
-        if !is_allowed_system_path(&raw, home) && !path_inside_cwd(cwd, &raw, home) {
-            return Decision::Ask(format!("absolute path outside cwd: {raw}"));
+        if is_allowed_system_path(&raw, home) || path_inside_cwd(cwd, &raw, home) {
+            continue;
         }
+        if under_any(extra.write, &raw, home) {
+            rule = "shell_in_allowed";
+            continue;
+        }
+        if under_any(extra.read, &raw, home) {
+            if reads_only(&cmd) {
+                rule = "shell_reads_allowed";
+                continue;
+            }
+            return Decision::Ask(format!("may write a read-only path: {raw}"));
+        }
+        return Decision::Ask(format!("absolute path outside cwd: {raw}"));
     }
-    Decision::Allow("shell_in_cwd".into())
+    Decision::Allow(rule.into())
 }
 
 fn extract_edit_paths(detail: &str) -> Vec<String> {
@@ -958,6 +1071,95 @@ mod tests {
         compile_hold(&default_hold_rules_with_home(Some("/Users/tester"))).expect("compile hold")
     }
 
+    /// As [`eval`], with paths the supervisor allowed for the task.
+    fn eval_allowed(tool: &str, detail: &str, read: &[&str], write: &[&str]) -> Decision {
+        let read: Vec<String> = read.iter().map(|p| (*p).to_owned()).collect();
+        let write: Vec<String> = write.iter().map(|p| (*p).to_owned()).collect();
+        let extra = Extra {
+            read: &read,
+            write: &write,
+        };
+        decide_with(test_cwd(), tool, detail, &default_hold(), Some(test_home()), extra)
+    }
+
+    fn bash_allowed(cmd: &str, read: &[&str], write: &[&str]) -> Decision {
+        let detail = json!({ "command": cmd }).to_string();
+        eval_allowed("Bash", &detail, read, write)
+    }
+
+    #[test]
+    fn a_writable_path_lets_any_tool_use_it_and_hold_rules_still_hold() {
+        let lock = "/Users/tester/Work/.e2e.lock";
+        let cmd = format!("mkdir {lock} && echo $$ > {lock}/pid");
+        assert_ask(bash_allowed(&cmd, &[], &[]));
+        let d = bash_allowed(&cmd, &[], &["/Users/tester/Work/.e2e.lock"]);
+        assert_eq!(d, Decision::Allow("shell_in_allowed".into()));
+        // Written to by an edit tool too.
+        let edit = json!({ "file_path": format!("{lock}/pid"), "content": "1" }).to_string();
+        assert_eq!(
+            eval_allowed("Write", &edit, &[], &[lock]),
+            Decision::Allow("edit_in_allowed".into())
+        );
+        // A hold rule wins over an allowed path.
+        assert_ask(bash_allowed(&format!("rm -rf {lock}"), &[], &[lock]));
+        // A trailing slash and ~ mean the same directory.
+        assert_allow(bash_allowed(&cmd, &[], &["~/Work/.e2e.lock/"]));
+    }
+
+    #[test]
+    fn a_readable_path_is_read_by_tools_and_by_shell_commands_that_write_nothing() {
+        let app = "/Users/tester/Work/praja/praja-ai";
+        let env = format!("{app}/.env");
+        let read = json!({ "file_path": env }).to_string();
+        assert_ask(eval_allowed("Read", &read, &[], &[]));
+        assert_allow(eval_allowed("Read", &read, &[app], &[]));
+        for reads in [
+            format!("cat {env}"),
+            format!("grep -n DATABASE_URL {env} | head -1"),
+            format!("cd {app} && ls -la && wc -l {env}"),
+            format!("sed -n 1,5p {env}"),
+            format!("find {app}/prisma -name '*.prisma'"),
+        ] {
+            assert_eq!(
+                bash_allowed(&reads, &[app], &[]),
+                Decision::Allow("shell_reads_allowed".into()),
+                "{reads}"
+            );
+        }
+        // Anything that may write there is still the supervisor's call.
+        for writes in [
+            format!("rm {env}"),
+            format!("cat {env} > {app}/copy"),
+            format!("echo x >> {env}"),
+            format!("sed -i s/a/b/ {env}"),
+            format!("find {app} -name '*.log' -delete"),
+            format!("find {app} -exec touch {{}} +"),
+            format!("cp {env} /Users/tester/elsewhere"),
+            format!("echo $(cat {env})"),
+            format!("python3 -c 'open(\"{env}\", \"w\")'"),
+            format!("cat <<EOF > {env}\nX=1\nEOF"),
+        ] {
+            assert_ask(bash_allowed(&writes, &[app], &[]));
+        }
+        // An edit tool may not write a path only allowed for reading.
+        let edit = json!({ "file_path": env, "content": "X=1" }).to_string();
+        assert_ask(eval_allowed("Write", &edit, &[app], &[]));
+    }
+
+    #[test]
+    fn an_allowed_path_covers_what_is_under_it_and_nothing_beside_it() {
+        let app = "/Users/tester/Work/app";
+        assert_allow(bash_allowed("cat /Users/tester/Work/app/a/b.txt", &[app], &[]));
+        assert_ask(bash_allowed("cat /Users/tester/Work/application/b.txt", &[app], &[]));
+        assert_ask(bash_allowed("cat /Users/tester/Work/app/../secret", &[app], &[]));
+        // One path in reach and one not: the one not decides.
+        assert_ask(bash_allowed(
+            "diff /Users/tester/Work/app/a /Users/tester/.ssh/id_rsa",
+            &[app],
+            &[],
+        ));
+    }
+
     fn eval(tool: &str, detail: &str) -> Decision {
         decide_with_home(test_cwd(), tool, detail, &default_hold(), Some(test_home()))
     }
@@ -1317,7 +1519,7 @@ mod tests {
         let allow = vec!["mcp__memoryos__commit_facts".to_owned()];
         let decide_tool = |tool: &str, allow: &[String]| {
             let detail = json!({ "facts": ["x"] }).to_string();
-            decide(test_cwd(), tool, &detail, &default_hold(), allow)
+            decide(test_cwd(), tool, &detail, &default_hold(), allow, Extra::default())
         };
         assert_eq!(
             decide_tool("mcp__memoryos__commit_facts", &allow),

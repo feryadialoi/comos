@@ -303,6 +303,40 @@ pub(super) struct DispatchParams {
     policy: Option<String>,
     wall_s: Option<u64>,
     check: Option<String>,
+    /// Paths outside the worker's directory the worktree policy lets it read, or also write.
+    #[serde(default)]
+    allow_read: Vec<String>,
+    #[serde(default)]
+    allow_write: Vec<String>,
+}
+
+/// The allowed paths of a dispatch, each absolute (or under `~`), and none of them the whole
+/// disk or the home directory, which would leave the policy nothing to hold.
+fn allow_paths(read: &[String], write: &[String]) -> Result<comos_store::AllowPaths, RpcError> {
+    let clean = |paths: &[String]| -> Result<Vec<String>, RpcError> {
+        paths
+            .iter()
+            .map(|p| {
+                let p = p.trim().trim_end_matches('/');
+                let absolute = p.starts_with('/') || p.starts_with("~/");
+                if !absolute || matches!(p, "" | "~") {
+                    return Err(RpcError::invalid_params(format!(
+                        "allowed path {p:?} must be an absolute path below / or ~"
+                    )));
+                }
+                if p.split('/').any(|part| part == "..") {
+                    return Err(RpcError::invalid_params(format!(
+                        "allowed path {p:?} must not climb with .."
+                    )));
+                }
+                Ok(p.to_owned())
+            })
+            .collect()
+    };
+    Ok(comos_store::AllowPaths {
+        read: clean(read)?,
+        write: clean(write)?,
+    })
 }
 
 #[derive(Deserialize)]
@@ -1398,12 +1432,18 @@ impl Daemon {
                         .map(|w| (w.info.cwd.clone(), w.commands.clone()));
                     if let Some((cwd, commands)) = worker_ctx {
                         // The policy reads the whole request; `detail` is cut for display.
+                        let allow = task_row.as_ref().map(|t| &t.allow);
+                        let extra = policy::Extra {
+                            read: allow.map_or(&[][..], |a| &a.read),
+                            write: allow.map_or(&[][..], |a| &a.write),
+                        };
                         match policy::decide(
                             std::path::Path::new(&cwd),
                             &tool,
                             &full,
                             &self.policy_hold,
                             &self.cfg.policy.allow_tools,
+                            extra,
                         ) {
                             policy::Decision::Allow(rule) => {
                                 let _ = commands.send(Command::Answer {
@@ -1775,6 +1815,12 @@ impl Daemon {
         {
             return Err(RpcError::invalid_params("policy must be worktree"));
         }
+        let allow = allow_paths(&p.allow_read, &p.allow_write)?;
+        if !allow.is_empty() && p.policy.as_deref() != Some("worktree") {
+            return Err(RpcError::invalid_params(
+                "allow_read and allow_write go with policy worktree",
+            ));
+        }
         let root = {
             let workers = self.workers();
             let w = workers.get(&p.worker).ok_or_else(|| {
@@ -1804,6 +1850,7 @@ impl Daemon {
             check: p.check.clone(),
             handoff: None,
             handed_from: None,
+            allow,
             created_at: now,
             updated_at: now,
         };
@@ -2276,6 +2323,7 @@ impl Daemon {
             check: old.check.clone(),
             handoff: None,
             handed_from: Some(old.id),
+            allow: old.allow.clone(),
             created_at: now,
             updated_at: now,
         };
@@ -2558,6 +2606,7 @@ mod tests {
             check: None,
             handoff: None,
             handed_from: None,
+            allow: Default::default(),
             created_at: at(ended),
             updated_at: at(ended),
         };

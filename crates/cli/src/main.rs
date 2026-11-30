@@ -124,6 +124,12 @@ enum Cmd {
         /// Shell command to verify the task after a successful turn.
         #[arg(long)]
         check: Option<String>,
+        /// With --policy worktree: a directory outside the worker's own it may read (repeat).
+        #[arg(long = "allow-read", value_name = "PATH")]
+        allow_read: Vec<String>,
+        /// With --policy worktree: a directory outside the worker's own it may write (repeat).
+        #[arg(long = "allow-write", value_name = "PATH")]
+        allow_write: Vec<String>,
     },
     /// Workers and their state.
     Status {
@@ -445,8 +451,10 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             policy,
             wall_s,
             check,
+            allow_read,
+            allow_write,
         } => {
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(

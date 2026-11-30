@@ -81,10 +81,28 @@ pub struct Task {
     /// The task this one took over from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handed_from: Option<Uuid>,
+    /// Paths outside the worker's directory its supervisor allowed under the worktree policy.
+    #[serde(default, skip_serializing_if = "AllowPaths::is_empty")]
+    pub allow: AllowPaths,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+/// Paths a task's worker may use outside its own directory, by what it may do there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowPaths {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub write: Vec<String>,
+}
+
+impl AllowPaths {
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.write.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -174,6 +192,10 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
                     Box::new(e),
                 )
             })?,
+        allow: row
+            .get::<_, Option<String>>("allow")?
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default(),
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -340,6 +362,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("tasks", "usage_at", "INTEGER")?;
     add("messages", "state", "TEXT")?;
     add("messages", "progress", "TEXT")?;
+    add("tasks", "allow", "TEXT")?;
     Ok(())
 }
 
@@ -600,8 +623,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -616,7 +639,9 @@ impl Store {
                 ts(t.created_at)?,
                 ts(t.updated_at)?,
                 t.handoff,
-                t.handed_from.map(|id| id.to_string())
+                t.handed_from.map(|id| id.to_string()),
+                (!t.allow.is_empty())
+                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default())
             ],
         )?;
         Ok(())
@@ -1716,6 +1741,7 @@ mod tests {
             check: None,
             handoff: None,
             handed_from: None,
+            allow: Default::default(),
             created_at: now(),
             updated_at: now(),
         };
@@ -2166,6 +2192,7 @@ mod tests {
             check: None,
             handoff: None,
             handed_from: None,
+            allow: Default::default(),
             created_at: now(),
             updated_at: now(),
         };
