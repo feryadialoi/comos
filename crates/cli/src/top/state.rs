@@ -868,14 +868,28 @@ impl App {
         self.tree.find(&NodeId::Supervisor(supervisor))
     }
 
-    /// The focused workers, parents before their children, each with the worker above it.
+    /// The focused workers, each with the worker above it: depth first, parents before their
+    /// children, siblings in spawn order with the exited ones last.
     pub fn focus_cards(&self) -> Vec<(&WorkerRow, Option<&str>)> {
         let Some(root) = self.focus_root() else {
             return Vec::new();
         };
-        self.tree
-            .descendants(root)
-            .into_iter()
+        let exited = |at: &usize| {
+            let worker = self.worker(self.tree.nodes[*at].id.name());
+            worker.is_some_and(|w| w.state == "exited")
+        };
+        let under = |at: usize| {
+            let mut children = self.tree.nodes[at].children.clone();
+            children.sort_by_key(exited);
+            children.into_iter().rev()
+        };
+        let mut stack: Vec<usize> = under(root).collect();
+        let order = std::iter::from_fn(|| {
+            let next = stack.pop()?;
+            stack.extend(under(next));
+            Some(next)
+        });
+        order
             .filter_map(|at| {
                 let node = &self.tree.nodes[at];
                 let parent = match &self.tree.nodes[node.parent?].id {
@@ -883,6 +897,20 @@ impl App {
                     NodeId::Supervisor(_) => None,
                 };
                 Some((self.worker(node.id.name())?, parent))
+            })
+            .collect()
+    }
+
+    /// How many workers are above each of the focused cards, in their order.
+    pub fn focus_depths(&self) -> Vec<usize> {
+        let mut depths: HashMap<&str, usize> = HashMap::new();
+        self.focus_cards()
+            .into_iter()
+            .map(|(worker, parent)| {
+                let above = parent.and_then(|p| depths.get(p));
+                let depth = above.map_or(0, |d| d + 1);
+                depths.insert(&worker.name, depth);
+                depth
             })
             .collect()
     }
@@ -1126,7 +1154,8 @@ impl App {
                 let at = listed.iter().position(|id| Some(id) == self.selected.as_ref());
                 if let Some(at) = at {
                     let down = key == KeyCode::Down;
-                    let next = layout::grid_step(at, listed.len(), self.per_row, down);
+                    let slots = layout::focus_slots(&self.focus_depths(), self.per_row);
+                    let next = layout::focus_step(&slots, at, down);
                     self.selected = listed.get(next).cloned();
                 }
             }
@@ -2014,12 +2043,14 @@ pub mod tests {
         app.selected = Some(NodeId::Worker("claude.p.w1".into()));
         press(&mut app, KeyCode::Char('f'), 0);
         app.per_row = 2;
-        // claude codex / pi agy
+        // claude / codex / pi / agy, each on a row of its own as they are one subtree
         for (key, on) in [
             (KeyCode::Right, "codex.p.w1"),
+            (KeyCode::Down, "pi.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
             (KeyCode::Left, "pi.p.w1"),
+            (KeyCode::Up, "codex.p.w1"),
             (KeyCode::Up, "claude.p.w1"),
             (KeyCode::Up, "claude.p.w1"),
             (KeyCode::Left, "claude.p.w1"),
@@ -2050,6 +2081,7 @@ pub mod tests {
                 to: "pi".into()
             })
         );
+        press(&mut app, KeyCode::Down, 0);
         press(&mut app, KeyCode::Down, 0);
         assert_eq!(
             press(&mut app, KeyCode::Char('d'), 10_000),

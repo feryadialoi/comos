@@ -517,7 +517,12 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - `comos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
   supervisor's subtree, as a card per worker and an activity card in the `comos events` line
   format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,
-  from their latest 50 on.
+  from their latest 50 on. The cards are the subtree depth first (since 2026-11-30; a flat grid
+  made a chain of workers look like siblings): siblings in spawn order with exited ones last and
+  dimmed, each card three columns in per worker above it, with the tree view's branch lines. A
+  nested card, or one with workers under it, has its own row; other direct workers pair up where
+  there is room, and up and down move by these rows. Where the screen is too narrow for every
+  step (a card keeps 24 columns), the outermost are left out and the title says `under <name>`.
 - Each event stores the model its worker ran when it was recorded (`events.model`, empty for
   none), so a reused or killed name keeps its history; only rows from before the column take the
   current worker's model (added 2026-11-29).

@@ -284,9 +284,12 @@ g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail ·
 
 With several supervisors at once, such as one per project, `f` focuses one: a card for each
 worker under it (what it runs now, its done check, usage and branch, or the command that waits
-on you and why), parents before the workers they spawned, and the activity of those workers
-only, tool calls included, in the lines of `comos events`. `a`, `d`, `n`, `c` and `h` act on
-the selected card. `comos top --focus <name>` opens focused, by supervisor, worker or project.
+on you and why), and the activity of those workers only, tool calls included, in the lines of
+`comos events`. The cards are the tree: a worker's own workers follow it, indented under it with
+branch lines, in the order they were spawned, and exited ones come last and dimmed. Direct
+workers with none of their own share a row where the screen is wide enough. `a`, `d`, `n`, `c`
+and `h` act on the selected card. `comos top --focus <name>` opens focused, by supervisor,
+worker or project.
 
 ```
 ╭─ ComOS ─ mac ─ focus: • human · 1 of 2 ─────────────────────────────────── [ ] switch · esc all ─╮
@@ -299,18 +302,18 @@ the selected card. `comos top --focus <name>` opens focused, by supervisor, work
 │ │ check cargo test --workspace · failed: 1 test failed                                         │ │
 │ │ 40.0k · comos/claude.comos.w1                                                                │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-│ ╭─ π pi.comos.w1 · claude-haiku-5-5 · under claude.comos.w1 ───────────────────────────────────╮ │
-│ │ ○ idle  task 2b8d06f3 Sketch the parser                                                      │ │
-│ │ now no tool call yet                                                                         │ │
-│ │ no done check                                                                                │ │
-│ │ █  5.0k · no worktree                                                                        │ │
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-│ ╭─ ◆ codex.comos.w1 · default · under claude.comos.w1 ─────────────────────────────────────────╮ │
-│ │ ⏸ waiting on you 10m00s  task e5a1c97b Finish the parser                                     │ │
-│ │ git push origin main                                                                         │ │
-│ │ held: matched hold rule: git push                                                            │ │
-│ │ no usage yet · no worktree                                                                   │ │
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ ├─ ╭─ π pi.comos.w1 · claude-haiku-5-5 ────────────────────────────────────────────────────────╮ │
+│ │  │ ○ idle  task 2b8d06f3 Sketch the parser                                                   │ │
+│ │  │ now no tool call yet                                                                      │ │
+│ │  │ no done check                                                                             │ │
+│ │  │ █  5.0k · no worktree                                                                     │ │
+│ │  ╰───────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ └─ ╭─ ◆ codex.comos.w1 · default ──────────────────────────────────────────────────────────────╮ │
+│    │ ⏸ waiting on you 10m00s  task e5a1c97b Finish the parser                                  │ │
+│    │ git push origin main                                                                      │ │
+│    │ held: matched hold rule: git push                                                         │ │
+│    │ no usage yet · no worktree                                                                │ │
+│    ╰───────────────────────────────────────────────────────────────────────────────────────────╯ │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ activity · these workers only ──────────────────────────────────────────────────────────────────╮
 │ 10:00:00  spawned       ✻ claude.comos.w1       claude-sonnet-5-5   in /w                        │

@@ -298,10 +298,9 @@ fn once_draws_the_workers_and_what_waits() {
     line_with(&frame, "─ focus: • human · 1 of 2 ");
     line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
     line_with(&frame, &format!("╭─ › ✻ {lead} · claude-opus-9-test "));
-    line_with(
-        &frame,
-        &format!("╭─ π {helper} · claude-haiku-5-5 · under {lead} "),
-    );
+    // The helper is a step in under the lead, which is what says who spawned it.
+    line_with(&frame, &format!("│ └─ ╭─ π {helper} · claude-haiku-5-5 "));
+    assert!(!frame.contains(" · under "), "{frame}");
     line_with(&frame, "│ git push origin main ");
     line_with(&frame, "│ held: matched hold rule:");
     line_with(&frame, "│ now bash make proj ");

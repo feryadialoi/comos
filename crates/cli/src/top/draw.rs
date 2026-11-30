@@ -1585,12 +1585,12 @@ pub(super) mod tests {
                     [Whole; 6],
                 ],
             ),
-            // Focused cards at 120 columns sit two to a row, so this is cut there too.
+            // At 120 columns a nested focused card has the whole row but for its indent.
             (
                 PUSH.to_owned(),
                 [
                     [Cut, Cut, Cut, Whole, Whole, Whole],
-                    [Hidden, Cut, Cut, Hidden, Cut, Cut],
+                    [Hidden, Cut, Cut, Hidden, Whole, Whole],
                     [Whole; 6],
                 ],
             ),
