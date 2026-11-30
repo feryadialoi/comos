@@ -107,9 +107,11 @@ A worker is a persistent agent you drive across several tasks.
 commit if asked. `comos_cancel` with `wrap_up` does the first half only and keeps the note as
 the task's `handoff`.
 
-**A worker may delegate** light work (searching, reading, running a test, mechanical edits) to
-one helper on the fast tier with `comos_spawn`; it checks the helper's result and kills it with
-`comos_kill` when done.
+**A worker may delegate** parts of its task to sub workers it spawns with `comos_spawn` (same
+`cwd`, no `worktree`): tier fast (Haiku) for light work such as searching, reading logs or
+running a test, tier standard (Sonnet) for a well-scoped piece of code it then reviews. It keeps
+the hard reasoning and the final commit, gives each a narrow prompt, checks the result and kills
+it with `comos_kill` when done.
 
 On a paired host that allows it, `comos_spawn` takes `host` and a `cwd` on that machine. Name its
 workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_steer`, `comos_approve`,
