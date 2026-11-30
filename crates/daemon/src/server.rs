@@ -26,6 +26,7 @@ mod nudge;
 mod policy;
 mod stats;
 mod warm;
+mod user_mcp;
 
 pub use policy::{Subject, subject};
 

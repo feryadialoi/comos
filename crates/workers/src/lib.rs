@@ -37,8 +37,19 @@ pub struct Mcp {
     pub env: Vec<(String, String)>,
 }
 
+/// What a worker is told about the MCP servers in its CLI's own config, of which it starts
+/// only those the user chose. How each kind is told is its driver's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UserMcp {
+    /// claude, which starts none of them: a file defining those it keeps.
+    pub config: Option<PathBuf>,
+    /// The other kinds, which start all of them: the names to leave out.
+    pub off: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Spec {
+    pub user_mcp: UserMcp,
     /// The worker's name, which its process and all it runs get as `COMOS_WORKER`.
     pub name: String,
     pub kind: AgentKind,
@@ -588,6 +599,53 @@ mod tests {
         Cmd(Command),
     }
 
+    /// Each kind is told in its own way to leave the user's other MCP servers out.
+    #[test]
+    fn only_the_chosen_mcp_servers_of_the_users_start() {
+        let told = |kind, user_mcp| {
+            let spec = Spec {
+                user_mcp,
+                ..spec(kind)
+            };
+            let p = protocol(&spec);
+            (p.args().join(" "), p.env())
+        };
+        let kept = || UserMcp {
+            config: Some("/h/worker-mcp/w.json".into()),
+            off: Vec::new(),
+        };
+        let off = || UserMcp {
+            config: None,
+            off: vec!["discord".into(), "chrome-devtools".into()],
+        };
+        let (args, _) = told(AgentKind::Claude, UserMcp::default());
+        assert!(args.contains("--strict-mcp-config"), "{args}");
+        assert!(!args.contains("--mcp-config"), "{args}");
+        let (args, _) = told(AgentKind::Claude, kept());
+        assert!(args.contains("--mcp-config /h/worker-mcp/w.json"), "{args}");
+
+        let (args, _) = told(AgentKind::Codex, off());
+        assert!(
+            args.starts_with(
+                "-c mcp_servers.discord.enabled=false -c mcp_servers.chrome-devtools.enabled=false"
+            ),
+            "{args}"
+        );
+        let (args, _) = told(AgentKind::Pi, off());
+        assert!(
+            args.contains("--exclude-tools mcp__discord__*,mcp__chrome_devtools__*"),
+            "{args}"
+        );
+        let (_, env) = told(AgentKind::Opencode, off());
+        let [(name, config)] = &env[..] else {
+            panic!("{env:?}")
+        };
+        assert_eq!(name, "OPENCODE_CONFIG_CONTENT");
+        let config: Value = serde_json::from_str(config).expect("json");
+        assert_eq!(config["mcp"]["discord"]["enabled"], false);
+        assert_eq!(told(AgentKind::Opencode, UserMcp::default()).1, Vec::new());
+    }
+
     pub(crate) fn spec(kind: AgentKind) -> Spec {
         Spec {
             name: format!("{kind}.w.w1"),
@@ -598,6 +656,7 @@ mod tests {
             effort: None,
             resume: None,
             mcp: None,
+            user_mcp: UserMcp::default(),
         }
     }
 

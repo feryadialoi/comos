@@ -1,0 +1,309 @@
+//! Which of the user's own MCP servers a worker starts (DESIGN.md section 9.9): none, besides
+//! those `[workers] mcp` names. Every other server costs each spawn its start and each turn its
+//! tool definitions. Each kind has its own config and its own way to leave a server out.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+
+use comos_proto::AgentKind;
+use comos_workers::UserMcp;
+use serde_json::{Map, Value, json};
+
+/// Where the CLIs keep their configs: the daemon's environment, which the workers get too.
+pub(super) struct Env<'a> {
+    pub var: &'a dyn Fn(&str) -> Option<OsString>,
+}
+
+impl Env<'_> {
+    fn home(&self) -> PathBuf {
+        PathBuf::from((self.var)("HOME").unwrap_or_default())
+    }
+
+    /// The directory `var` names, else `fallback` under the home directory.
+    fn dir(&self, var: &str, fallback: &str) -> PathBuf {
+        match (self.var)(var).filter(|v| !v.is_empty()) {
+            Some(dir) => dir.into(),
+            None => self.home().join(fallback),
+        }
+    }
+}
+
+/// What a worker of `kind` in `cwd` is to be told, and the names in `keep` that its config does
+/// not have. Claude's definitions of the kept servers go to `file`, which only the user can
+/// read, as they may hold tokens that must not show in a process list.
+pub(super) fn plan(
+    env: &Env,
+    kind: AgentKind,
+    cwd: &Path,
+    keep: &[String],
+    file: &Path,
+) -> std::io::Result<(UserMcp, Vec<String>)> {
+    // comos is attached apart from these, or comes with the kind's own config.
+    let keep: BTreeSet<&str> = keep
+        .iter()
+        .map(String::as_str)
+        .filter(|name| *name != "comos")
+        .collect();
+    let mut plan = UserMcp::default();
+    let found: BTreeSet<String> = match kind {
+        AgentKind::Claude => {
+            let servers = claude_servers(env, cwd);
+            let kept: Map<String, Value> = servers
+                .iter()
+                .filter(|(name, _)| keep.contains(name.as_str()))
+                .map(|(name, server)| (name.clone(), server.clone()))
+                .collect();
+            if !kept.is_empty() {
+                write_private(file, &json!({ "mcpServers": kept }))?;
+                plan.config = Some(file.to_owned());
+            }
+            servers.into_keys().collect()
+        }
+        AgentKind::Codex => codex_servers(env),
+        AgentKind::Opencode => opencode_servers(env, cwd),
+        AgentKind::Pi => pi_servers(env, cwd),
+        // `agy acp` has no way to leave a configured server out for one run.
+        AgentKind::Agy => return Ok((plan, Vec::new())),
+    };
+    if kind != AgentKind::Claude {
+        plan.off = found
+            .iter()
+            .filter(|name| *name != "comos" && !keep.contains(name.as_str()))
+            .cloned()
+            .collect();
+    }
+    let missing = keep
+        .into_iter()
+        .filter(|name| !found.contains(*name))
+        .map(str::to_owned)
+        .collect();
+    Ok((plan, missing))
+}
+
+/// A file of mode 0600 in a directory of mode 0700.
+fn write_private(path: &Path, value: &Value) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+    }
+    // A new file, so the mode is the one asked for.
+    let _ = std::fs::remove_file(path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(value.to_string().as_bytes())
+}
+
+/// A JSON file, which may have comments and trailing commas. `Null` when it cannot be read.
+fn read_json(path: &Path) -> Value {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    serde_json::from_str(&plain_json(&text)).unwrap_or(Value::Null)
+}
+
+/// JSON with comments, as opencode writes its configs, made plain.
+fn plain_json(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut quoted = false;
+    while let Some(c) = chars.next() {
+        if quoted {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => quoted = false,
+                _ => {}
+            }
+            continue;
+        }
+        match (c, chars.peek()) {
+            ('/', Some('/')) => while chars.next_if(|c| *c != '\n').is_some() {},
+            ('/', Some('*')) => {
+                chars.next();
+                let mut star = false;
+                for c in chars.by_ref() {
+                    if star && c == '/' {
+                        break;
+                    }
+                    star = c == '*';
+                }
+            }
+            ('}' | ']', _) => {
+                let kept = out.trim_end().len();
+                if out[..kept].ends_with(',') {
+                    out.remove(kept - 1);
+                }
+                out.push(c);
+            }
+            _ => {
+                quoted = c == '"';
+                out.push(c);
+            }
+        }
+    }
+    out
+}
+
+/// The entries of the object at `pointer`.
+fn entries(value: &Value, pointer: &str) -> Vec<(String, Value)> {
+    let found = value.pointer(pointer).and_then(Value::as_object);
+    let found = found.into_iter().flatten();
+    found.map(|(k, v)| (k.clone(), v.clone())).collect()
+}
+
+/// Claude's servers of the user scope, and over them those of the local scope of `cwd` or the
+/// nearest directory above it, which is where claude keeps the ones added for one project.
+fn claude_servers(env: &Env, cwd: &Path) -> BTreeMap<String, Value> {
+    let file = match (env.var)("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join(".claude.json"),
+        None => env.home().join(".claude.json"),
+    };
+    let config = read_json(&file);
+    let mut servers: BTreeMap<String, Value> =
+        entries(&config, "/mcpServers").into_iter().collect();
+    let projects = config.get("projects");
+    let local = cwd.ancestors().find_map(|dir| {
+        let project = projects?.get(dir.to_str()?)?;
+        Some(entries(project, "/mcpServers"))
+    });
+    servers.extend(local.into_iter().flatten());
+    servers
+}
+
+fn codex_servers(env: &Env) -> BTreeSet<String> {
+    let file = env.dir("CODEX_HOME", ".codex").join("config.toml");
+    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let config: toml::Table = text.parse().unwrap_or_default();
+    let servers = config.get("mcp_servers").and_then(toml::Value::as_table);
+    let names = servers.into_iter().flat_map(|t| t.keys().cloned());
+    // The name goes into a dotted `-c` key, which takes no quoting.
+    names
+        .filter(|n| {
+            n.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c))
+        })
+        .collect()
+}
+
+fn opencode_servers(env: &Env, cwd: &Path) -> BTreeSet<String> {
+    let dir = env.dir("XDG_CONFIG_HOME", ".config").join("opencode");
+    let own = ["opencode.json", "opencode.jsonc", "config.json"].map(|f| dir.join(f));
+    let project = ["opencode.json", "opencode.jsonc"].map(|f| cwd.join(f));
+    own.iter()
+        .chain(&project)
+        .flat_map(|file| entries(&read_json(file), "/mcp"))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+fn pi_servers(env: &Env, cwd: &Path) -> BTreeSet<String> {
+    let own = env.dir("PI_CODING_AGENT_DIR", ".pi/agent").join("mcp.json");
+    [own, cwd.join(".pi/mcp.json")]
+        .iter()
+        .flat_map(|file| entries(&read_json(file), "/mcpServers"))
+        .map(|(name, _)| name)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    /// A home with `files` in it, and the plan for a worker of `kind` in its `work/sub`.
+    fn planned(
+        files: &[(&str, &str)],
+        kind: AgentKind,
+        keep: &[&str],
+    ) -> (UserMcp, Vec<String>, tempfile::TempDir) {
+        let home = tempfile::tempdir().expect("tempdir");
+        let at = home.path().display().to_string();
+        for (name, text) in files {
+            let path = home.path().join(name);
+            std::fs::create_dir_all(path.parent().expect("parent")).expect("dir");
+            std::fs::write(path, text.replace("$HOME", &at)).expect("write");
+        }
+        let var = |name: &str| (name == "HOME").then(|| OsString::from(&at));
+        let keep: Vec<String> = keep.iter().map(|k| (*k).to_owned()).collect();
+        let (plan, missing) = plan(
+            &Env { var: &var },
+            kind,
+            &home.path().join("work/sub"),
+            &keep,
+            &home.path().join("c/mcp/w.json"),
+        )
+        .expect("plan");
+        (plan, missing, home)
+    }
+
+    const CLAUDE: &str = r#"{
+      "mcpServers": { "memoryos": { "command": "m", "env": { "TOKEN": "t" } },
+        "discord": { "command": "d" }, "comos": { "command": "c" } },
+      "projects": { "$HOME/work": { "mcpServers": { "jira": { "url": "u" } } },
+        "/elsewhere": { "mcpServers": { "other": { "command": "o" } } } }
+    }"#;
+
+    #[test]
+    fn claude_gets_only_the_named_servers_in_a_private_file() {
+        let (plan, missing, _home) = planned(&[(".claude.json", CLAUDE)], AgentKind::Claude, &[]);
+        assert_eq!((plan, missing), (UserMcp::default(), Vec::new()));
+
+        let keep = ["memoryos", "jira", "comos", "other", "nope"];
+        let (plan, missing, _home) = planned(&[(".claude.json", CLAUDE)], AgentKind::Claude, &keep);
+        // `other` is another project's.
+        assert_eq!(missing, ["nope", "other"]);
+        assert_eq!(plan.off, Vec::<String>::new());
+        let file = plan.config.expect("a file");
+        let mode = std::fs::metadata(&file).expect("file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert_eq!(
+            read_json(&file),
+            json!({ "mcpServers": {
+                "memoryos": { "command": "m", "env": { "TOKEN": "t" } },
+                "jira": { "url": "u" },
+            }})
+        );
+    }
+
+    #[test]
+    fn the_other_kinds_turn_off_what_is_not_named() {
+        let files = [
+            (
+                ".codex/config.toml",
+                "[mcp_servers.a]\ncommand = \"x\"\n[mcp_servers.b]\ncommand = \"x\"\n\
+                 [mcp_servers.comos]\ncommand = \"x\"\n",
+            ),
+            (
+                ".config/opencode/opencode.jsonc",
+                "{ // servers\n \"mcp\": { \"a\": {}, /* b */ \"b\": {}, \"comos\": {}, }, }",
+            ),
+            (
+                ".pi/agent/mcp.json",
+                r#"{"mcpServers":{"a":{},"comos":{}}}"#,
+            ),
+            ("work/sub/.pi/mcp.json", r#"{"mcpServers":{"b":{}}}"#),
+        ];
+        for kind in [AgentKind::Codex, AgentKind::Opencode, AgentKind::Pi] {
+            let (plan, missing, _home) = planned(&files, kind, &["b", "c"]);
+            assert_eq!(plan.off, ["a"], "{kind:?}");
+            assert_eq!(plan.config, None);
+            assert_eq!(missing, ["c"], "{kind:?}");
+        }
+        let (plan, missing, _home) = planned(&files, AgentKind::Agy, &["c"]);
+        assert_eq!((plan, missing), (UserMcp::default(), Vec::new()));
+    }
+
+    #[test]
+    fn comments_and_trailing_commas_are_taken_out_but_not_from_text() {
+        let text = "{\"u\": \"http://x/*y*/\\\"//\", // gone\n \"l\": [1, 2,\n ], }";
+        let value: Value = serde_json::from_str(&plain_json(text)).expect("json");
+        assert_eq!(value, json!({ "u": "http://x/*y*/\"//", "l": [1, 2] }));
+    }
+}

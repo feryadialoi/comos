@@ -42,6 +42,10 @@
 //! [metrics]             # DESIGN.md section 16.6
 //! keep_days = 30        # drop measures older than this, at start and once a day (0 keeps all)
 //!
+//! [workers]             # DESIGN.md section 9.9
+//! # Workers start none of the MCP servers in the CLI's own config but these (and comos).
+//! mcp = ["memoryos"]
+//!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
@@ -196,11 +200,20 @@ impl Default for MetricsConfig {
     }
 }
 
+/// What workers start with (DESIGN.md section 9.9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkersConfig {
+    /// Names of servers in the CLI's own MCP config that workers keep.
+    pub mcp: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub daemon: DaemonConfig,
     pub metrics: MetricsConfig,
+    pub workers: WorkersConfig,
     pub mesh: MeshConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,

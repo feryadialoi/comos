@@ -634,6 +634,47 @@ event travels over the mesh and that host runs its own `[notify]` command.
   who was above the worker now holding the task's worker name, so a host whose worker reused a
   name could watch an earlier worker's tasks.
 
+- A prompt sent to a claude worker is acted on (fixed 2026-11-30; a task once sat 27 minutes
+  after `started`). When a command left in the background ends, Claude Code starts a turn of its
+  own. A permission request in it reached the daemon with no task running and was only logged, so
+  the CLI waited for good and the next prompt queued behind it until a steer interrupted. Now a
+  request that comes with no task, or while the done check runs, is denied at once with a note
+  saying why, for every kind. The same turn's `result` could also end a task the CLI had not yet
+  read: the driver passes `--replay-user-messages`, and a `task-notification` result that comes
+  before the echo of what was sent does not end the task.
+
+### 9.9 The MCP servers a worker starts (2026-11-30)
+
+A worker starts comos and none of the servers in the user's own MCP config, besides those
+`[workers] mcp = ["memoryos"]` names (default none). Every server costs
+its processes in each worker, and its tools in each turn's context.
+
+| Kind | How | Limits |
+|---|---|---|
+| claude | `--strict-mcp-config`, with comos as `--mcp-config`. Kept servers are looked up in `.claude.json` (user scope, and the local scope of the cwd or the nearest directory above it) and written to `$COMOS_HOME/worker-mcp/<worker>.json` (0600, as they may hold tokens that must not show in `ps`), removed when the worker exits | Also leaves out plugin servers and claude.ai connectors, which cannot be named here; project `.mcp.json` servers cannot either |
+| codex | `-c mcp_servers.<name>.enabled=false` for each other server of `config.toml` | Servers that plugins or codex itself add are not in `config.toml` and stay |
+| opencode | `OPENCODE_CONFIG_CONTENT` replaces each other server of its configs with a switched-off stand-in (it takes only whole entries) | Only configs in `$XDG_CONFIG_HOME/opencode` and the cwd are read for names |
+| pi | `--exclude-tools 'mcp__<server>__*'` for each other server of `mcp.json` | The servers still start: pi can only leave all out (`--no-mcp`, which would take comos too) or hide tools |
+| agy | nothing | `agy acp` has no per-run switch; `agy mcp disable` would change the user's config |
+
+A name the kind's config does not have is skipped, with a `note` event on the worker. A kept
+server's tools ask for approval as the user's own permission settings say. Woken turns (section
+7) are not workers and are as before.
+
+Measured 2026-11-30 on the Mac, Claude Code 2.1.332 on the fast tier, three runs each:
+
+| | all servers | none but comos | and memoryos |
+|---|---|---|---|
+| MCP servers / tools / of them MCP | 30 / 256 / 222 | 1 / 47 / 16 | not counted |
+| child processes of the worker | 7 | 1 | 2 |
+| input tokens of a one-word first turn | 54,259 to 59,811 | 52,016 to 52,023 | 52,357 |
+| spawn to idle | 1.33 to 1.63 s | 1.27 to 2.63 s | 1.26 to 1.97 s |
+| dispatch to done, that turn | 2.6 to 3.2 s | 2.2 to 2.5 s | 1.8 to 2.0 s |
+
+Spawn to idle did not change: claude is ready before its servers are. The token count with all
+servers varies with how many had connected by the turn; it was 59,785 with 25 s to connect,
+against 51,990 for comos alone.
+
 ## 10. Loop and cost safety
 
 Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:

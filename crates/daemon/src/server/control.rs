@@ -15,6 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 
+/// What a worker is told when it asks for approval and no turn of a task is running.
+const NO_TASK_TO_ASK_FOR: &str = "No task is running, so nobody can approve this. End your \
+    turn now; do it in your next task if that one still needs it.";
+
 /// The time limit of a done check on a task without `wall_s`.
 const CHECK_TIMEOUT_S: u64 = 600;
 
@@ -1215,7 +1219,17 @@ impl Daemon {
         // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
+        let var = |name: &str| std::env::var_os(name);
+        let (user_mcp, missing) = user_mcp::plan(
+            &user_mcp::Env { var: &var },
+            row.kind,
+            std::path::Path::new(&row.cwd),
+            &self.cfg.workers.mcp,
+            &Paths::new(&self.home).worker_mcp(&row.name),
+        )
+        .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
         let spec = Spec {
+            user_mcp,
             name: row.name.clone(),
             kind: row.kind,
             program: self.cfg.program(row.kind),
@@ -1289,6 +1303,14 @@ impl Daemon {
             self.stop_tree(&row.name, "comosd");
             self.store().delete_worker(&row.name).map_err(store_err)?;
         }
+        if !missing.is_empty() {
+            let text = format!(
+                "[workers] mcp names servers {}'s MCP config does not have: {}",
+                row.kind.as_str(),
+                missing.join(", ")
+            );
+            self.event(None, &row.name, "note", json!({ "text": text }));
+        }
         let d = self.clone();
         let mut events = handle.events;
         let worker = row.name.clone();
@@ -1345,8 +1367,21 @@ impl Daemon {
                 detail,
                 full,
             } => {
-                let Some(task) = current else {
-                    eprintln!("comosd: {name} asked approval outside a task");
+                // A CLI can start a turn of its own, as claude does when a command it left in
+                // the background ends. With no task, or with the task's turn over and its
+                // check running, nobody will answer, and the CLI waits for good: the next
+                // prompt only queues behind that turn.
+                let running = self.workers().get(name).is_some_and(|w| w.check.is_none());
+                let Some(task) = current.filter(|_| running) else {
+                    if let Some(w) = self.workers().get(name) {
+                        let _ = w.commands.send(Command::Answer {
+                            request,
+                            allow: false,
+                            note: Some(NO_TASK_TO_ASK_FOR.into()),
+                        });
+                    }
+                    let text = format!("denied {tool}, asked while no task was running: {detail}");
+                    self.event(None, name, "note", json!({ "text": text }));
                     return;
                 };
                 let task_row = self.store().task(task).ok().flatten();
@@ -1543,6 +1578,8 @@ impl Daemon {
             );
         }
         eprintln!("comosd: {why}");
+        // It may hold tokens, and the next start writes it again.
+        let _ = std::fs::remove_file(Paths::new(&self.home).worker_mcp(name));
         let _ = self.store().set_worker_exited(name, true);
         // Only what `mark_exited` reserved, which with no worker of the name was nothing. Freed
         // before the `exited` event, so whoever sees that event can have the name.
