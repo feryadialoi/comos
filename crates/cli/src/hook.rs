@@ -271,12 +271,17 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
     );
     let mut asks = 0;
     for m in messages {
-        let mut kind = m["kind"].as_str().unwrap_or("message");
-        if kind == "ask" {
+        let base = m["kind"].as_str().unwrap_or("message");
+        let mut kind = base.to_owned();
+        if base == "ask" {
             asks += 1;
             if m.get("reply_to").is_some_and(|r| !r.is_null()) {
-                kind = "follow-up ask";
+                kind = "follow-up ask".into();
             }
+        }
+        // A reply that says no, and an error, name how: `reply (declined)`, `error (timeout)`.
+        if let Some(how) = m["status"].as_str().or(m["code"].as_str()) {
+            kind = format!("{base} ({how})");
         }
         out.push_str(&format!(
             "\n{kind} from {from} (message_id {id}, thread {thread}):\n---\n{body}\n---\n",
@@ -289,7 +294,8 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
     if asks > 0 {
         out.push_str(
             "\nAnswer each ask with the comos_reply tool, arguments message_id (the id above) and \
-             text (your answer): the sender is waiting for it. On a long one, comos_progress \
+             text (your answer): the sender is waiting for it. status declined (you will not) \
+             or busy (not now) says no, with the reason as text. On a long one, comos_progress \
              (message_id, one line) tells it how far you are. A tell, reply or error needs no \
              answer.",
         );
@@ -321,6 +327,20 @@ mod tests {
         let t = text("e", &[tell.clone(), tell]);
         assert!(t.starts_with("ComOS: 2 new messages"));
         assert!(!t.contains("comos_reply"));
+    }
+
+    #[test]
+    fn text_names_a_follow_up_a_reply_status_and_an_error_code() {
+        let follow = json!({ "kind": "ask", "from": "a", "id": "i", "thread": "t",
+                             "reply_to": "r", "body": { "text": "and then?" } });
+        let no = json!({ "kind": "reply", "from": "b", "id": "j", "thread": "t",
+                         "status": "declined", "body": { "text": "not mine" } });
+        let err = json!({ "kind": "error", "from": "c", "id": "k", "thread": "t",
+                          "code": "timeout", "body": { "text": "too late" } });
+        let t = text("e", &[follow, no, err]);
+        assert!(t.contains("\nfollow-up ask from a (message_id i"), "{t}");
+        assert!(t.contains("\nreply (declined) from b"), "{t}");
+        assert!(t.contains("\nerror (timeout) from c"), "{t}");
     }
 
     #[test]

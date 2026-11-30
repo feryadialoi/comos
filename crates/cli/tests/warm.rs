@@ -43,6 +43,12 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_send\",\"arguments\":{\"to\":\"pi.w.1\",\"text\":\"relayed\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done ;;
         esac
+        case "$line" in *decline-it*)
+          id=$((n+300))
+          mid=$(printf '%s' "$line" | sed -n 's/.*message_id \([0-9a-f-]*\).*/\1/p')
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_reply\",\"arguments\":{\"message_id\":\"$mid\",\"text\":\"not mine\",\"status\":\"declined\"}}}" >&3
+          until grep -q "\"id\":$id" "$out"; do sleep 0.05; done ;;
+        esac
         case "$line" in *report-progress*)
           id=$((n+200))
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_progress\",\"arguments\":{\"text\":\"half way\"}}}" >&3
@@ -208,7 +214,7 @@ fn the_next_ask_goes_to_the_same_warm_process() {
     );
     assert_eq!(told["isError"], json!(true), "{told}");
     let why = told["content"][0]["text"].as_str().expect("text");
-    assert_eq!(why, format!("{endpoint} is not live"));
+    assert_eq!(why, format!("no_live_endpoint: {endpoint} is not live"));
 
     // Permissions are those of the headless turn: an approval request is denied, unless it is
     // for a comos tool.
@@ -304,6 +310,33 @@ fn a_warm_answerer_reports_progress_on_the_ask_it_answers() {
         .asker
         .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
     assert_eq!(warm(&back["messages"][0]).1, 2, "{back}");
+}
+
+#[test]
+fn a_woken_answerer_declines_with_comos_reply_and_its_final_text_is_not_sent_too() {
+    let mut s = setup("serve", "");
+    let first = ask(&mut s.asker, "claude", "one");
+    let endpoint = first["from"].as_str().expect("from").to_owned();
+    let declined = ask(&mut s.asker, &endpoint, "decline-it");
+    assert_eq!(declined["status"], json!("declined"), "{declined}");
+    assert_eq!(declined["text"], json!("not mine"));
+    let thread = declined["thread"].clone();
+
+    // Asks to one endpoint are answered in order: once the next one is answered, the declined
+    // turn has ended, and its final text was not posted as a second reply.
+    let next = ask(&mut s.asker, &endpoint, "three");
+    assert_eq!(warm(&next).1, 3);
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let log = rt
+        .block_on(Client::new(Paths::new(&s.home)).call("log", json!({ "thread": thread })))
+        .expect("log");
+    let replies = log
+        .as_array()
+        .expect("list")
+        .iter()
+        .filter(|m| m["kind"] != json!("ask"))
+        .count();
+    assert_eq!(replies, 1, "{log}");
 }
 
 #[test]

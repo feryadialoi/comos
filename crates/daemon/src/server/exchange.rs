@@ -1,10 +1,22 @@
 //! The message plane beyond send and reply, DESIGN.md sections 5.1 and 5.2: where an ask is
 //! (its state and progress), and the receipts that carry both back to the host that asked.
 
-use comos_proto::AskState;
+use comos_proto::{AskState, ReplyStatus};
 use comos_store::StoredMessage;
 
 use super::*;
+
+/// A reply's `status` argument: `ok` (or none) is a plain answer.
+pub(super) fn reply_status(s: Option<&str>) -> Result<Option<ReplyStatus>, RpcError> {
+    match s {
+        None | Some("ok") => Ok(None),
+        Some("declined") => Ok(Some(ReplyStatus::Declined)),
+        Some("busy") => Ok(Some(ReplyStatus::Busy)),
+        Some(other) => Err(RpcError::invalid_params(format!(
+            "status is ok, declined or busy, not {other}"
+        ))),
+    }
+}
 
 /// Longest progress line kept, in characters.
 pub(super) const PROGRESS_MAX: usize = 200;
@@ -139,6 +151,11 @@ impl Daemon {
         };
         self.receipt(&ask, None, Some(&text));
         Ok(json!({ "id": ask.id }))
+    }
+
+    /// Whether an ask was answered or failed already.
+    pub(super) fn ask_ended(&self, id: Uuid) -> bool {
+        matches!(self.store().message(id), Ok(Some(m)) if m.state.is_some_and(|s| !s.is_open()))
     }
 
     /// The target took these messages (a wait, an inbox, a nudge): an ask among them that came

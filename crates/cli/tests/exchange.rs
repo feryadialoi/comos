@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 const CLAUDE: &str = r#"#!/bin/sh
 prompt="$*"
 gate=$(printf '%s' "$prompt" | sed -n 's/.*gate:\([a-z0-9]*\).*/\1/p' | head -1)
+case "$prompt" in *fail-now*) echo "no such model" >&2; exit 1 ;; esac
 if [ -n "$gate" ]; then
   until [ -e "$DIR/$gate" ]; do sleep 0.05; done
 fi
@@ -290,4 +291,55 @@ fn a_follow_up_to_a_woken_agent_resumes_its_session() {
     assert_eq!(reply["from"], from, "the same endpoint answers: {again}");
     let text = reply["text"].as_str().expect("text");
     assert!(text.starts_with("resume=s-"), "resumed on its session: {text}");
+}
+
+#[test]
+fn a_reply_can_decline_or_be_busy_and_an_error_names_its_code() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    for (status, reason) in [("declined", "not my repo"), ("busy", "in a release, ask at 5")] {
+        let sent = s
+            .asker
+            .tool("comos_ask", json!({ "to": "codex.w.1", "text": "do it" }));
+        let id = b.tool("comos_inbox", json!({}))["messages"][0]["id"].clone();
+        b.tool(
+            "comos_reply",
+            json!({ "message_id": id, "text": reason, "status": status }),
+        );
+        let got = common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("reply");
+        assert_eq!(got["kind"], json!("reply"), "{got}");
+        assert_eq!(got["status"], json!(status), "{got}");
+        assert_eq!(got["text"], json!(reason));
+    }
+    // A plain answer carries no status.
+    let sent = s
+        .asker
+        .tool("comos_ask", json!({ "to": "codex.w.1", "text": "q" }));
+    let id = b.tool("comos_inbox", json!({}))["messages"][0]["id"].clone();
+    let why = refused(
+        &mut b,
+        "comos_reply",
+        json!({ "message_id": id, "text": "x", "status": "maybe" }),
+    );
+    assert!(why.contains("ok, declined or busy"), "{why}");
+    b.tool("comos_reply", json!({ "message_id": id, "text": "a", "status": "ok" }));
+    let got = common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("reply");
+    assert!(got.get("status").is_none(), "{got}");
+
+    // A woken turn that fails is an error with a stable code, not only text.
+    let failed = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "fail-now", "wait_s": 50 }),
+    );
+    let err = &failed["messages"][0];
+    assert_eq!(err["kind"], json!("error"), "{failed}");
+    assert_eq!(err["code"], json!("wake_failed"), "{failed}");
+
+    // A refused tool call leads with its code too.
+    let why = refused(
+        &mut s.asker,
+        "comos_send",
+        json!({ "to": "claude.w.1", "text": "fyi" }),
+    );
+    assert!(why.starts_with("no_live_endpoint: "), "{why}");
 }

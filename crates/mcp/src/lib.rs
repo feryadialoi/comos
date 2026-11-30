@@ -265,6 +265,7 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             let p = json!({
                 "message_id": str_arg(&args, "message_id")?,
                 "text": str_arg(&args, "text")?,
+                "status": args.get("status"),
             });
             state.call_as("reply", p).await
         }
@@ -290,7 +291,16 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         }
         other => return Err(format!("unknown tool {other}")),
     };
-    r.map_err(|e| e.to_string())
+    // A refusal leads with its stable code, as an error message carries `code`.
+    r.map_err(|e| match &e {
+        ClientError::Rpc(rpc) => match rpc.reason() {
+            Some(code) if !rpc.message.starts_with(&format!("{code}:")) => {
+                format!("{code}: {}", rpc.message)
+            }
+            _ => rpc.message.clone(),
+        },
+        _ => e.to_string(),
+    })
 }
 
 /// A timestamp to the second: `2026-11-30T02:20:08.842138Z` becomes `2026-11-30T02:20:08Z`.
@@ -332,6 +342,7 @@ fn lean_message(m: &Value) -> Value {
         "reply_to": m.get("reply_to"),
         "from": m["from"],
         "kind": m["kind"],
+        "status": m.get("status"),
         "code": m.get("code"),
         "text": m["body"]["text"],
         "created_at": at,
@@ -487,7 +498,11 @@ fn tools() -> Value {
         tool(
             "comos_reply",
             "Answer a message sent to you; it goes to the sender on the same thread.",
-            json!({ "message_id": s(), "text": s() }),
+            json!({
+                "message_id": s(),
+                "text": text("The answer, or why not."),
+                "status": { "type": "string", "enum": ["ok", "declined", "busy"], "description": "declined: you will not; busy: not now. Default ok." },
+            }),
             &["message_id", "text"],
         ),
         tool(

@@ -233,8 +233,9 @@ Found by running the real CLIs, not from docs:
   enables it for one run. pi's default `codemode` exposure hides MCP tools behind a code tool
   that small models do not find; `"exposure": "direct"` lists them as normal tools.
 - A woken turn told to answer in its final message may still call `comos_reply` (Claude did once).
-  comosd refuses `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the sender
-  gets one reply, and the wake prompt no longer shows the message id.
+  comosd refuses a plain `comos_reply` on an ask a wake is answering (`answered_by_wake`), so the
+  sender gets one reply. Only a `declined` or `busy` reply may come that way (the wake prompt
+  gives the message id for it); then the turn's final text is not sent as well.
 - MCP requires `structuredContent` to be an object. Claude and Codex accepted an array; opencode
   rejected it. Lists were wrapped as `{"items": [...]}` until section 16.1 dropped
   `structuredContent`: a result is now compact JSON in the text content only.
