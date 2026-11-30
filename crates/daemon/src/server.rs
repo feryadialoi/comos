@@ -24,6 +24,7 @@ mod exchange;
 mod mesh;
 mod nudge;
 mod policy;
+mod stats;
 mod warm;
 
 pub use policy::{Subject, subject};
@@ -65,7 +66,7 @@ struct Daemon {
     mesh: mesh::MeshState,
     /// Which endpoint a hook belongs to, and the armed idle watches (DESIGN.md section 8).
     nudges: nudge::NudgeState,
-    /// Woken agents kept up between asks (DESIGN.md section 16.2).
+    /// Woken agents kept up between asks (DESIGN.md section 16.9).
     warm: warm::WarmState,
     /// Asks whose deadline passed, for the turns answering them (DESIGN.md section 5.2).
     expired: exchange::Expired,
@@ -77,7 +78,12 @@ struct Daemon {
     activity_seq: AtomicU64,
     /// Wakes the accept loop when idle state may have changed.
     idle_notify: Notify,
+    /// The time in the local zone, which decides where a day of the token budget starts. A
+    /// field, so a test sets it.
+    clock: Clock,
 }
+
+type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 struct ConnectionGuard(Arc<Daemon>);
 
@@ -120,6 +126,16 @@ type RpcResult = Result<Value, RpcError>;
 /// When `idle_exit` is `Some` and non-zero, exits cleanly after that duration with no client
 /// connections, no live workers, and no running wakes.
 pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
+    serve_in(time::UtcOffset::UTC, paths, idle_exit).await
+}
+
+/// [`serve`] in the time zone `zone`, where a day of the token budget starts at its midnight.
+/// The caller reads it before it starts threads: the local offset cannot be read safely after.
+pub async fn serve_in(
+    zone: time::UtcOffset,
+    paths: Paths,
+    idle_exit: Option<Duration>,
+) -> Result<(), ServeError> {
     paths.ensure_home()?;
     let lock = File::options()
         .create(true)
@@ -190,11 +206,13 @@ pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), Serv
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
+        clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);
     daemon.rearm_deadlines();
     daemon.restore_queued(queued_tasks);
+    daemon.spawn_metrics_pruning();
 
     let idle_exit = idle_exit.filter(|d| !d.is_zero());
     let mut idle_deadline: Option<Instant> = None;
@@ -274,6 +292,10 @@ struct RegisterParams {
     session: Option<String>,
     cwd: Option<String>,
     name: Option<String>,
+    /// A worker's `comos mcp`: when `name` is live already (the worker has another one), use
+    /// that endpoint instead of taking a new name.
+    #[serde(default)]
+    share: bool,
     /// The registering `comos mcp`'s ancestry, nearest first, so its agent's hooks find it.
     #[serde(default)]
     pids: Vec<u32>,
@@ -422,6 +444,9 @@ impl Daemon {
                 Ok(req) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
+                    if let Err(refusal) = &out {
+                        self.measure_refusal(refusal);
+                    }
                     response(id, out)
                 }
                 Err(e) => response(
@@ -476,6 +501,7 @@ impl Daemon {
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
             "limits" => self.limits(),
+            "stats" => self.stats(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
@@ -488,8 +514,16 @@ impl Daemon {
                 format!("this connection is already {name}"),
             ));
         }
-        let ep = self
-            .store()
+        let mut store = self.store();
+        if p.share
+            && let Some(name) = p.name.as_deref()
+            && let Some(ep) = store.endpoint(name).map_err(store_err)?
+            && ep.live
+        {
+            // Not this connection's endpoint: its end leaves the endpoint live.
+            return to_value(ep);
+        }
+        let ep = store
             .register(
                 NewEndpoint {
                     kind: p.kind,
@@ -501,6 +535,7 @@ impl Daemon {
                 OffsetDateTime::now_utc(),
             )
             .map_err(store_err)?;
+        drop(store);
         eprintln!("comosd: {} registered", ep.name);
         self.nudges.registered(&ep.name, p.pids);
         *registered = Some(ep.name.clone());
@@ -689,7 +724,7 @@ impl Daemon {
         let (to_endpoint, wake) = {
             let mut store = self.store();
             let (to_endpoint, wake) = match self.resolve(&store, &env.to, caller.unwrap_or("")) {
-                // Live only as a warm answerer (DESIGN.md 16.2): an ask is its next turn, and
+                // Live only as a warm answerer (DESIGN.md 16.9): an ask is its next turn, and
                 // a tell finds nobody, as it would without the warm process.
                 Ok(name) if self.warm.has(&name) => {
                     if env.kind != MessageKind::Ask {
@@ -728,6 +763,7 @@ impl Daemon {
         self.arm_deadline(env);
         let woken = wake.is_some();
         if let Some(job) = wake {
+            self.wake_queued(env.id, job.kind);
             self.waking
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -866,8 +902,12 @@ impl Daemon {
         let outcome = tokio::select! {
             outcome = self.wake_turn(&job, &ask) => outcome,
             // Its deadline passed: dropping the turn kills it (kill_on_drop).
-            _ = self.expired.of(ask.id) => return,
+            _ = self.expired.of(ask.id) => {
+                self.wake_ended(ask.id, Some(exchange::DEADLINE_PASSED));
+                return;
+            }
         };
+        self.wake_ended(ask.id, outcome.as_ref().err().map(String::as_str));
         self.finish_wake(&job, &ask, outcome);
     }
 
@@ -934,9 +974,11 @@ impl Daemon {
         ask: &Envelope,
     ) -> Result<adapters::Outcome, String> {
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
+        // Its deadline passed while it waited for the slot: no process starts.
         if self.ask_ended(ask.id) {
-            return Err("the ask ended while it waited for a wake slot".into());
+            return Err(format!("{} while it waited for a wake slot", exchange::DEADLINE_PASSED));
         }
+        self.wake_started(ask.id);
         // The turn's own MCP server would otherwise see this ask in its inbox and reply twice.
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
@@ -995,11 +1037,13 @@ impl Daemon {
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.cfg.program(job.kind)))?;
         let wall = Duration::from_secs(u64::from(self.cfg.limits.wake_wall_s));
-        let out = tokio::time::timeout(wall, child.wait_with_output())
+        let (out, first_output) = tokio::time::timeout(wall, stats::output_timed(child))
             .await
             .map_err(|_| format!("timed out after {}s", wall.as_secs()))?
             .map_err(|e| e.to_string())?;
+        self.wake_first_output(ask.id, job.kind, first_output);
         let stdout = String::from_utf8_lossy(&out.stdout);
+        self.wake_usage(ask.id, model.model.as_deref(), adapters::usage(job.kind, &stdout));
         adapters::parse(job.kind, &stdout).map_err(|e| {
             let stderr = String::from_utf8_lossy(&out.stderr);
             let tail: String = stderr
@@ -1111,7 +1155,7 @@ impl Daemon {
                 }
                 continue;
             }
-            // First what a nudge showed cut (DESIGN.md 16.1), whole; then the unread mail.
+            // First what a nudge showed cut (DESIGN.md 16.8), whole; then the unread mail.
             let mut msgs = self.nudges.take_kept(&p.caller, p.thread);
             msgs.extend(
                 self.store()

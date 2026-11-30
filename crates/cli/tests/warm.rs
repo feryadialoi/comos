@@ -1,4 +1,4 @@
-//! Warm answerers (DESIGN.md section 16.2): a woken agent's process is kept for the next ask.
+//! Warm answerers (DESIGN.md section 16.9): a woken agent's process is kept for the next ask.
 //!
 //! The daemon, the asker's `comos mcp` and the answerer's `comos mcp` are real. The answering
 //! CLI is a script set through `[programs]` that speaks Claude's stream-json when started as a
@@ -358,6 +358,16 @@ fn a_warm_turn_past_its_deadline_is_cancelled_and_the_process_stays_warm() {
     let next = ask(&mut s.asker, &endpoint, "three");
     assert_eq!(warm(&next), (pid, 3), "the same process took the next ask");
     assert!(log_lines(&s.log).contains(&"interrupted".to_owned()));
+
+    // Every warm turn is measured as a wake that started and ended: three wakes, the one cut
+    // at its deadline a failure (outcome timeout), and a turn time for the others.
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    let stats = rt
+        .block_on(Client::new(Paths::new(&s.home)).call("stats", json!({ "since": "1h" })))
+        .expect("stats");
+    let wakes = &stats["wakes"];
+    assert_eq!((&wakes["count"], &wakes["failures"]), (&json!(3), &json!(1)), "{wakes}");
+    assert!(wakes["p50_ms"].as_i64().is_some(), "{wakes}");
 }
 
 #[test]

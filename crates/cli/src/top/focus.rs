@@ -336,6 +336,7 @@ mod tests {
             Update {
                 workers,
                 limits: None,
+                stats: None,
                 peers: Vec::new(),
                 approvals: app.approvals.clone(),
                 tasks: Some(tasks),

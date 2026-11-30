@@ -24,7 +24,7 @@ use tokio::sync::oneshot;
 use super::*;
 use crate::lineage;
 
-/// Longest body of a nudged message or a supervisor mail, in characters (DESIGN.md 16.1).
+/// Longest body of a nudged message or a supervisor mail, in characters (DESIGN.md 16.8).
 pub(super) const BODY_MAX: usize = 2000;
 
 /// `text` as it is, or cut so that what is kept and the note after it fit in `max`

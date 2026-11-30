@@ -34,6 +34,9 @@ pub struct Config {
     pub cwd: Option<String>,
     /// Name comosd gave a woken turn (COMOS_ENDPOINT), claimed at registration.
     pub endpoint: Option<String>,
+    /// Whether this server runs inside a worker (COMOS_WORKER): `endpoint` is then the worker,
+    /// and a second server of that worker shares the name instead of taking a new one.
+    pub worker: bool,
     /// Hops this turn inherits (COMOS_HOPS); every send from it carries them.
     pub hops: u8,
 }
@@ -60,6 +63,7 @@ impl State {
                 "session": self.cfg.session,
                 "cwd": self.cfg.cwd,
                 "name": self.cfg.endpoint,
+                "share": self.cfg.worker,
                 "pids": comos_daemon::lineage::ancestry(),
             }),
         )
@@ -303,6 +307,10 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             }
             state.call_as(method, p).await
         }
+        "comos_stats" => {
+            state.name().await.map_err(|e| e.to_string())?; // starts the daemon if needed
+            state.client.call("stats", json!({ "since": args.get("since") })).await
+        }
         other => return Err(format!("unknown tool {other}")),
     };
     // A refusal leads with its stable code, as an error message carries `code`.
@@ -429,7 +437,7 @@ fn lean_watch(v: &mut Value) {
     }
 }
 
-/// Cut a daemon answer down to what the model needs to act (DESIGN.md section 16.1). The
+/// Cut a daemon answer down to what the model needs to act (DESIGN.md section 16.8). The
 /// daemon's own answers stay whole for the CLI, `comos top` and paired hosts.
 fn lean(tool: &str, mut v: Value) -> Value {
     match tool {
@@ -483,7 +491,7 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 
 fn tools() -> Value {
     // Every character here is in every session's context: say what is needed to choose and
-    // call the tool, once (DESIGN.md section 16.1). `host` is explained in INSTRUCTIONS.
+    // call the tool, once (DESIGN.md section 16.8). `host` is explained in INSTRUCTIONS.
     let s = || json!({ "type": "string" });
     let int = || json!({ "type": "integer" });
     let secs = || json!({ "type": "integer", "minimum": 0, "maximum": 50 });
@@ -503,7 +511,7 @@ fn tools() -> Value {
         tool("comos_whoami", "Your endpoint name, kind and project.", json!({}), &[]),
         tool(
             "comos_peers",
-            "Endpoints, live or not; with host, a paired machine's (use their address).",
+            "Endpoints, live or not; with host, a paired machine's (use address).",
             json!({ "kind": kind(), "project": s(), "host": s() }),
             &[],
         ),
@@ -517,10 +525,10 @@ fn tools() -> Value {
             "comos_ask",
             "Ask an agent (an idle one is woken). Returns the thread; with wait_s the reply too, or pending: then comos_wait on it.",
             json!({
-                "to": text("claude.comos.1, codex@comos, pi, pi@@vps (host vps). Up to 5, comma-separated, for one thread."),
+                "to": text("claude.comos.1, codex@comos, pi, pi@@vps (host vps); up to 5, comma-separated."),
                 "text": s(),
-                "thread": text("Follow up there; to defaults to who answered you."),
-                "refs": refs("Instead of pasting: {path, lines?}, {commit} or {task}."),
+                "thread": text("Follow up there (to: who answered you)."),
+                "refs": refs("{path, lines?}, {commit} or {task}, not pasted text."),
                 "expects": { "type": "string", "enum": ["json"], "description": "Answer as JSON data." },
                 "shape": text("Its shape, briefly."),
                 "deadline_s": { "type": "integer", "minimum": 1, "description": "Unanswered by then: fails with code timeout." },
@@ -532,7 +540,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Wait up to timeout_s (max 50, default 30) for messages to you (on thread, if given) and mark them read. pending=true: none yet; state, progress, waiting_on say where your asks are.",
+            "Wait up to timeout_s (max 50, default 30) for messages to you, on thread if given; marks them read. pending=true: none yet (see state, progress, waiting_on).",
             json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end.") }),
             &[],
         ),
@@ -545,13 +553,13 @@ fn tools() -> Value {
                 "text": text("The answer, or why not."),
                 "refs": refs("As in comos_ask."),
                 "status": { "type": "string", "enum": ["ok", "declined", "busy"], "description": "declined: will not; busy: not now." },
-                "data": text("JSON answer (as text), if the ask expects json."),
+                "data": text("JSON answer (as text) if the ask expects json."),
             }),
             &["message_id", "text"],
         ),
         tool(
             "comos_progress",
-            "On a long answer: one line on how far you are, shown to the waiting asker. Not mail.",
+            "On a long answer: one line on how far you are, for the waiting asker. Not mail.",
             json!({ "message_id": text("Default: the ask you are answering."), "text": s() }),
             &["text"],
         ),
@@ -562,7 +570,7 @@ fn tools() -> Value {
                 "kind": kind(),
                 "tier": tier("As in comos_ask."),
                 "model": s(),
-                "cwd": text("Default: yours; with host, a directory there."),
+                "cwd": text("Default yours; with host, a dir there."),
                 "host": s(),
                 "worktree": flag("In a new git worktree."),
             }),
@@ -574,10 +582,10 @@ fn tools() -> Value {
             json!({
                 "worker": text("<worker>, or <worker>@<host>."),
                 "prompt": s(),
-                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests; supervisor (default) is you, with comos_approve." },
-                "policy": { "type": "string", "enum": ["worktree"], "description": "The daemon allows edits in its directory and safe shell commands." },
+                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests: supervisor (you, default) or human." },
+                "policy": { "type": "string", "enum": ["worktree"], "description": "The daemon allows edits in its dir and safe shell commands." },
                 "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
-                "check": text("Shell command run in its directory after a done turn; failing fails the task."),
+                "check": text("Shell command run in its dir after a done turn; failing fails the task."),
             }),
             &["worker", "prompt"],
         ),
@@ -589,7 +597,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_watch",
-            "A task's events after cursor since (tool calls, approval_needed, turn_ended with final text); blocks up to timeout_s (max 50). Pass back the cursor.",
+            "A task's events after cursor since (tool calls, approvals, turn_ended with final text); blocks up to timeout_s (max 50). Pass back the cursor.",
             json!({ "task": s(), "since": int(), "timeout_s": secs(), "host": s() }),
             &["task"],
         ),
@@ -601,7 +609,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_approve",
-            "Answer a worker's permission request (request_id from its mail). Allow only what you would run yourself.",
+            "Answer a worker's permission request (request_id from its mail); allow only what you would run.",
             json!({
                 "request_id": s(),
                 "allow": { "type": "boolean" },
@@ -615,14 +623,14 @@ fn tools() -> Value {
             "Cancel a queued or running task; the worker stays.",
             json!({
                 "task": s(),
-                "wrap_up": flag("First let the worker commit and write a handoff note (the task's handoff)."),
+                "wrap_up": flag("First the worker commits and writes a handoff note (task's handoff)."),
                 "host": s(),
             }),
             &["task"],
         ),
         tool(
             "comos_handover",
-            "Move an unfinished task to another worker: the old one commits and writes a handoff note for the new one. Keep answering the old task's approvals.",
+            "Move an unfinished task to another worker; the old one commits and leaves a handoff note. Keep answering the old task's approvals.",
             json!({
                 "task": s(),
                 "to": text("A kind (spawned in the same directory) or a worker."),
@@ -636,6 +644,12 @@ fn tools() -> Value {
             "Stop a worker. Its unfinished tasks fail.",
             json!({ "worker": s() }),
             &["worker"],
+        ),
+        tool(
+            "comos_stats",
+            "Speed and cost here: asks, wakes, tasks, approvals (p50/p95 ms), tokens and cost by model and top supervisor, refusals.",
+            json!({ "since": text("1h, 24h (default), 7d.") }),
+            &[],
         ),
     ])
 }

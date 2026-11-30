@@ -15,12 +15,18 @@ pub(super) struct Expired {
 
 impl Expired {
     fn mark(&self, id: Uuid) {
-        self.ids.lock().unwrap_or_else(|p| p.into_inner()).insert(id);
+        self.ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(id);
         self.notify.notify_waiters();
     }
 
     fn forget(&self, id: Uuid) {
-        self.ids.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        self.ids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&id);
     }
 
     /// Resolves once `id` has expired: race a turn against it.
@@ -29,13 +35,22 @@ impl Expired {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.ids.lock().unwrap_or_else(|p| p.into_inner()).contains(&id) {
+            if self
+                .ids
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&id)
+            {
                 return;
             }
             notified.await;
         }
     }
 }
+
+/// Why a wake ended at its ask's deadline. It starts as a wall-clock timeout does, so the
+/// wake's measure counts it as `timeout` (stats::wake_ended).
+pub(super) const DEADLINE_PASSED: &str = "timed out: the ask's deadline passed";
 
 /// Most targets one fan-out ask has (DESIGN.md section 5.2).
 pub(super) const MAX_TARGETS: usize = 5;
@@ -197,7 +212,9 @@ impl Daemon {
             return Err(RpcError::invalid_params("a fan-out has a list of targets"));
         };
         if p.kind != MessageKind::Ask {
-            return Err(RpcError::invalid_params("only an ask goes to several targets"));
+            return Err(RpcError::invalid_params(
+                "only an ask goes to several targets",
+            ));
         }
         if p.thread.is_some() {
             return Err(RpcError::invalid_params("a follow-up goes to one target"));
@@ -253,7 +270,8 @@ impl Daemon {
             .store()
             .log(Some(thread), u32::MAX)
             .map_err(store_err)?;
-        let mine = |a: &Address| matches!(a, Address::Endpoint { name, host: None } if name == caller);
+        let mine =
+            |a: &Address| matches!(a, Address::Endpoint { name, host: None } if name == caller);
         if !log
             .iter()
             .any(|m| m.to_endpoint == caller || mine(&m.envelope.from))
@@ -316,9 +334,12 @@ impl Daemon {
             self.check_caller(&store, &p.caller)?;
             let id = match p.message_id {
                 Some(id) => id,
-                None => store.answering(&p.caller).map_err(store_err)?.ok_or_else(|| {
-                    RpcError::app("no_open_ask", "you are answering no ask; give message_id")
-                })?,
+                None => store
+                    .answering(&p.caller)
+                    .map_err(store_err)?
+                    .ok_or_else(|| {
+                        RpcError::app("no_open_ask", "you are answering no ask; give message_id")
+                    })?,
             };
             let ask = store
                 .message(id)
@@ -401,7 +422,11 @@ impl Daemon {
 
     /// The working directory an endpoint registered with.
     pub(super) fn cwd_of(&self, name: &str) -> Option<String> {
-        self.store().endpoint(name).ok().flatten().and_then(|e| e.cwd)
+        self.store()
+            .endpoint(name)
+            .ok()
+            .flatten()
+            .and_then(|e| e.cwd)
     }
 
     /// Whether an ask was answered or failed already.

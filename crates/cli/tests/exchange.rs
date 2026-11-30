@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{DaemonGuard, Mcp, write_script};
+use comos_daemon::{Client, Paths};
 use serde_json::{Value, json};
 
 /// A headless `claude -p`: waits for the gate file named after `gate:` in its prompt (if any),
@@ -205,7 +206,10 @@ fn progress_shows_in_the_askers_wait_and_is_not_mail() {
     // Without message_id it is the ask being answered; the latest line wins.
     b.tool("comos_progress", json!({ "text": "tests pass" }));
     assert_eq!(peek(&mut s.asker, &thread)["progress"], json!("tests pass"));
-    assert_eq!(s.asker.tool("comos_inbox", json!({})), json!({ "pending": true }));
+    assert_eq!(
+        s.asker.tool("comos_inbox", json!({})),
+        json!({ "pending": true })
+    );
 
     // Only the target may report on an ask, and only while it is open.
     let refused = s.asker.request(
@@ -242,11 +246,18 @@ fn a_follow_up_goes_to_who_answered_with_reply_to_set() {
     let thread = sent["thread"].clone();
 
     // Nobody answered yet: a follow-up needs `to`.
-    let why = refused(&mut s.asker, "comos_ask", json!({ "thread": thread, "text": "q2" }));
+    let why = refused(
+        &mut s.asker,
+        "comos_ask",
+        json!({ "thread": thread, "text": "q2" }),
+    );
     assert!(why.contains("give `to`"), "{why}");
 
     let ask = b.tool("comos_inbox", json!({}))["messages"][0].clone();
-    let reply = b.tool("comos_reply", json!({ "message_id": ask["id"], "text": "a1" }));
+    let reply = b.tool(
+        "comos_reply",
+        json!({ "message_id": ask["id"], "text": "a1" }),
+    );
     common::wait_reply(&mut s.asker, &thread, 1).expect("a1");
 
     let again = s
@@ -260,19 +271,38 @@ fn a_follow_up_goes_to_who_answered_with_reply_to_set() {
     assert_eq!(follow["reply_to"], reply["id"]);
 
     // `to` picks another agent on the same thread; then the thread has two answerers.
-    b.tool("comos_reply", json!({ "message_id": follow["id"], "text": "a2" }));
-    s.asker
-        .tool("comos_ask", json!({ "thread": thread, "to": "opencode.w.1", "text": "q3" }));
+    b.tool(
+        "comos_reply",
+        json!({ "message_id": follow["id"], "text": "a2" }),
+    );
+    s.asker.tool(
+        "comos_ask",
+        json!({ "thread": thread, "to": "opencode.w.1", "text": "q3" }),
+    );
     let third = c.tool("comos_inbox", json!({}))["messages"][0].clone();
     assert_eq!(third["thread"], thread);
-    assert!(third.get("reply_to").is_none(), "c never answered here: {third}");
-    c.tool("comos_reply", json!({ "message_id": third["id"], "text": "a3" }));
-    let why = refused(&mut s.asker, "comos_ask", json!({ "thread": thread, "text": "q4" }));
+    assert!(
+        third.get("reply_to").is_none(),
+        "c never answered here: {third}"
+    );
+    c.tool(
+        "comos_reply",
+        json!({ "message_id": third["id"], "text": "a3" }),
+    );
+    let why = refused(
+        &mut s.asker,
+        "comos_ask",
+        json!({ "thread": thread, "text": "q4" }),
+    );
     assert!(why.contains("several agents answered"), "{why}");
 
     // A thread the caller is not on cannot be followed up.
     let mut d = s.endpoint("agy");
-    let why = refused(&mut d, "comos_ask", json!({ "thread": thread, "text": "x" }));
+    let why = refused(
+        &mut d,
+        "comos_ask",
+        json!({ "thread": thread, "text": "x" }),
+    );
     assert!(why.contains("no messages on thread"), "{why}");
 }
 
@@ -294,14 +324,20 @@ fn a_follow_up_to_a_woken_agent_resumes_its_session() {
     let reply = &again["messages"][0];
     assert_eq!(reply["from"], from, "the same endpoint answers: {again}");
     let text = reply["text"].as_str().expect("text");
-    assert!(text.starts_with("resume=s-"), "resumed on its session: {text}");
+    assert!(
+        text.starts_with("resume=s-"),
+        "resumed on its session: {text}"
+    );
 }
 
 #[test]
 fn a_reply_can_decline_or_be_busy_and_an_error_names_its_code() {
     let mut s = Setup::new("");
     let mut b = s.endpoint("codex");
-    for (status, reason) in [("declined", "not my repo"), ("busy", "in a release, ask at 5")] {
+    for (status, reason) in [
+        ("declined", "not my repo"),
+        ("busy", "in a release, ask at 5"),
+    ] {
         let sent = s
             .asker
             .tool("comos_ask", json!({ "to": "codex.w.1", "text": "do it" }));
@@ -326,7 +362,10 @@ fn a_reply_can_decline_or_be_busy_and_an_error_names_its_code() {
         json!({ "message_id": id, "text": "x", "status": "maybe" }),
     );
     assert!(why.contains("ok, declined or busy"), "{why}");
-    b.tool("comos_reply", json!({ "message_id": id, "text": "a", "status": "ok" }));
+    b.tool(
+        "comos_reply",
+        json!({ "message_id": id, "text": "a", "status": "ok" }),
+    );
     let got = common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("reply");
     assert!(got.get("status").is_none(), "{got}");
 
@@ -366,7 +405,11 @@ fn refs_reach_the_receiver_as_short_lines_with_paths_made_absolute() {
     let abs = s.work.canonicalize().expect("cwd").join("src/parse.rs");
     assert_eq!(
         got["refs"],
-        json!([format!("{}:10-80", abs.display()), "commit abc123", "task 0193-task"])
+        json!([
+            format!("{}:10-80", abs.display()),
+            "commit abc123",
+            "task 0193-task"
+        ])
     );
 
     // A reply carries refs too; a tell as well.
@@ -405,7 +448,11 @@ fn refs_reach_the_receiver_as_short_lines_with_paths_made_absolute() {
 fn texts(r: &Value) -> Vec<String> {
     let mut t: Vec<String> = r["messages"]
         .as_array()
-        .map(|a| a.iter().filter_map(|m| m["text"].as_str().map(str::to_owned)).collect())
+        .map(|a| {
+            a.iter()
+                .filter_map(|m| m["text"].as_str().map(str::to_owned))
+                .collect()
+        })
         .unwrap_or_default();
     t.sort();
     t
@@ -456,15 +503,21 @@ fn a_fan_out_asks_several_on_one_thread_and_waits_for_any_or_all() {
     );
     let thread = sent["thread"].clone();
     answer(&mut b, "b2");
-    let partial = s
-        .asker
-        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 1, "all": true }));
-    assert_eq!(texts(&partial), ["b2"], "at the timeout, what came: {partial}");
+    let partial = s.asker.tool(
+        "comos_wait",
+        json!({ "thread": thread, "timeout_s": 1, "all": true }),
+    );
+    assert_eq!(
+        texts(&partial),
+        ["b2"],
+        "at the timeout, what came: {partial}"
+    );
     assert_eq!(partial["waiting_on"][0]["to"], json!("opencode.w.1"));
     answer(&mut c, "c2");
-    let rest = s
-        .asker
-        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50, "all": true }));
+    let rest = s.asker.tool(
+        "comos_wait",
+        json!({ "thread": thread, "timeout_s": 50, "all": true }),
+    );
     assert_eq!(texts(&rest), ["c2"]);
 }
 
@@ -477,7 +530,10 @@ fn a_fan_out_with_wait_s_returns_every_reply_in_one_call() {
     );
     assert_eq!(r["to"], json!(["claude.w.1", "claude.w.2"]), "{r}");
     assert_eq!(texts(&r), ["same", "same"], "{r}");
-    assert!(r.get("pending").is_none() && r.get("waiting_on").is_none(), "{r}");
+    assert!(
+        r.get("pending").is_none() && r.get("waiting_on").is_none(),
+        "{r}"
+    );
 }
 
 #[test]
@@ -492,7 +548,9 @@ fn a_fan_out_reports_a_target_it_cannot_ask_and_keeps_the_rest() {
     let failed = &sent["failed"][0];
     assert_eq!(failed["to"], json!("nobody.w.9"));
     assert!(
-        failed["error"].as_str().is_some_and(|e| e.starts_with("unknown_endpoint: ")),
+        failed["error"]
+            .as_str()
+            .is_some_and(|e| e.starts_with("unknown_endpoint: ")),
         "{sent}"
     );
     let why = refused(
@@ -549,7 +607,11 @@ fn an_ask_that_expects_json_gets_data_or_data_null_with_a_note() {
         "comos_ask",
         json!({ "to": "claude", "text": "check", "expects": "json", "shape": "{ok: bool}", "wait_s": 50 }),
     );
-    assert_eq!(woken["messages"][0]["data"], json!({ "ok": true }), "{woken}");
+    assert_eq!(
+        woken["messages"][0]["data"],
+        json!({ "ok": true }),
+        "{woken}"
+    );
     assert!(woken["messages"][0].get("note").is_none(), "{woken}");
 }
 
@@ -576,7 +638,11 @@ fn an_ask_past_its_deadline_fails_with_timeout_and_is_withdrawn() {
     let id = b.tool("comos_inbox", json!({}))["messages"][0]["id"].clone();
     let err = common::wait_reply(&mut s.asker, &sent["thread"], 1).expect("timeout");
     assert_eq!(err["code"], json!("timeout"));
-    let why = refused(&mut b, "comos_reply", json!({ "message_id": id, "text": "late" }));
+    let why = refused(
+        &mut b,
+        "comos_reply",
+        json!({ "message_id": id, "text": "late" }),
+    );
     assert!(why.starts_with("expired: "), "{why}");
 
     let why = refused(
@@ -608,8 +674,54 @@ fn a_woken_turn_past_the_deadline_is_stopped() {
     }
     // And only the timeout came back: no second answer when the turn was stopped.
     assert_eq!(
-        s.asker
-            .tool("comos_wait", json!({ "thread": r["thread"], "timeout_s": 0 })),
+        s.asker.tool(
+            "comos_wait",
+            json!({ "thread": r["thread"], "timeout_s": 0 })
+        ),
         json!({ "pending": true })
+    );
+}
+
+/// The daemon's `stats` report for the last hour.
+fn stats(home: &Path) -> Value {
+    let rt = tokio::runtime::Runtime::new().expect("runtime");
+    rt.block_on(Client::new(Paths::new(home)).call("stats", json!({ "since": "1h" })))
+        .expect("stats")
+}
+
+#[test]
+fn a_wake_ended_by_its_deadline_is_measured_whether_it_ran_or_waited_for_a_slot() {
+    let mut s = Setup::new("[limits]\nmax_concurrent_wakes = 1");
+    // The only slot is taken by a turn that waits for its gate.
+    let first = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "gate:one answer:first" }),
+    );
+    until(
+        &mut s.asker,
+        &first["thread"],
+        "the first turn to start",
+        |r| r["state"] == json!("read"),
+    );
+    // The second waits for that slot and its deadline passes there.
+    let queued = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "answer:never", "deadline_s": 1, "wait_s": 50 }),
+    );
+    assert_eq!(queued["messages"][0]["code"], json!("timeout"), "{queued}");
+    s.open("one");
+    common::wait_reply(&mut s.asker, &first["thread"], 2).expect("first reply");
+    // A third runs and is stopped at its deadline.
+    let ran = s.asker.tool(
+        "comos_ask",
+        json!({ "to": "claude", "text": "gate:two", "deadline_s": 1, "wait_s": 50 }),
+    );
+    assert_eq!(ran["messages"][0]["code"], json!("timeout"), "{ran}");
+
+    let wakes = &stats(&s.home)["wakes"];
+    assert_eq!(
+        (&wakes["count"], &wakes["failures"]),
+        (&json!(3), &json!(2)),
+        "{wakes}"
     );
 }

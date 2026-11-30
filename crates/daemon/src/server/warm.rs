@@ -1,4 +1,4 @@
-//! Warm answerers, DESIGN.md section 16.2: a woken agent that stays up between asks.
+//! Warm answerers, DESIGN.md section 16.9: a woken agent that stays up between asks.
 //!
 //! An ask to an agent with no live session starts a headless CLI, and the next ask a few
 //! seconds later paid that cold start again. For a kind that can keep today's behaviour as a
@@ -210,6 +210,7 @@ impl Daemon {
                 break;
             };
             let outcome = self.warm_turn(&mut job, &mut proc, &ask).await;
+            self.wake_ended(ask.id, outcome.as_ref().err().map(String::as_str));
             self.finish_wake(&job, &ask, outcome);
             drop(guard);
             // A burst of asks to a bare kind starts one process each; keep only so many.
@@ -235,8 +236,9 @@ impl Daemon {
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
         // Its deadline passed while it was queued here: nothing to answer.
         if self.ask_ended(ask.id) {
-            return Err("the ask ended while it was queued".into());
+            return Err(format!("{} while it was queued", exchange::DEADLINE_PASSED));
         }
+        self.wake_started(ask.id);
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
             .map_err(|e| e.to_string())?;
@@ -254,7 +256,7 @@ impl Daemon {
                     p.stop(&self.warm, &job.endpoint);
                 }
                 match failed {
-                    Failed::Expired { .. } => Err("cancelled at its deadline".into()),
+                    Failed::Expired { .. } => Err(exchange::DEADLINE_PASSED.into()),
                     Failed::TimedOut(msg) => Err(msg),
                     Failed::Warm(why) => {
                         eprintln!(
@@ -317,7 +319,10 @@ impl Daemon {
                 if let Some(g) = handle.pgid {
                     lock(&self.warm.groups).insert(job.endpoint.clone(), g);
                 }
-                proc.insert(Proc { handle, model })
+                proc.insert(Proc {
+                    handle,
+                    model: model.clone(),
+                })
             }
         };
         p.handle
@@ -367,8 +372,17 @@ impl Daemon {
                 Event::TurnEnded {
                     outcome: Outcome::Done,
                     text,
-                    ..
+                    usage,
                 } if !text.trim().is_empty() => {
+                    // As a headless wake's: the turn's tokens count in comos stats.
+                    let usage = usage.map(|u| adapters::Usage {
+                        input_tokens: u.input_tokens,
+                        output_tokens: u.output_tokens,
+                        cached_tokens: u.cached_tokens,
+                        cost_usd: u.cost_usd,
+                        model: None,
+                    });
+                    self.wake_usage(ask.id, model.model.as_deref(), usage);
                     return Ok(adapters::Outcome {
                         text: text.trim().to_owned(),
                         session: job.resume.clone(),

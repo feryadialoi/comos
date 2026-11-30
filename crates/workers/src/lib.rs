@@ -316,7 +316,7 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
 }
 
 /// Like [`spawn`], for a process that answers asks and is no worker (a warm answerer, DESIGN.md
-/// section 16.2): it gets no `COMOS_WORKER`, so the `comos` CLI in it does not act as one.
+/// section 16.9): it gets no `COMOS_WORKER`, so the `comos` CLI in it does not act as one.
 pub fn spawn_answerer(spec: &Spec) -> std::io::Result<Handle> {
     spawn_as(spec, false)
 }

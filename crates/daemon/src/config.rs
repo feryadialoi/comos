@@ -16,7 +16,8 @@
 //! max_depth = 3                  # DESIGN.md section 10: workers supervising workers
 //! max_workers_per_supervisor = 6 # live ones
 //! max_workers = 10               # live ones on this machine
-//! subtree_token_budget = 2000000 # unset by default, which is off
+//! subtree_token_budget = 2000000 # tokens a day per root supervisor; unset by default: off
+//! budget_window = "day"          # or "total": all the tokens ever, which never resets
 //!
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"
@@ -38,10 +39,15 @@
 //! # when there is one. Killed after 30 s.
 //! command = ["/home/me/bin/comos-notify"]
 //!
+//! [metrics]             # DESIGN.md section 16.6
+//! keep_days = 30        # drop measures older than this, at start and once a day (0 keeps all)
+//!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
 //! hold = ["\\bgit\\s+push\\b"]
+//! # Tool names allowed without asking under `policy: "worktree"`, matched exactly. Default none.
+//! allow_tools = ["mcp__memoryos__commit_facts", "mcp__memoryos__recall_candidates"]
 //! ```
 
 use std::collections::HashMap;
@@ -58,7 +64,7 @@ pub struct WakeConfig {
     /// Kinds the user registered `comos mcp` for in their own MCP config.
     pub registered: Vec<AgentKind>,
     /// Seconds a woken agent's process is kept after its last turn, so the next ask to it
-    /// skips the cold start (DESIGN.md section 16.2). 0 turns it off.
+    /// skips the cold start (DESIGN.md section 16.9). 0 turns it off.
     pub warm_s: u64,
 }
 
@@ -113,12 +119,15 @@ pub struct NotifyConfig {
 pub struct PolicyConfig {
     /// Regexes matched against shell commands; any match holds the request for the supervisor.
     pub hold: Vec<String>,
+    /// Tool names the policy allows without asking, matched exactly.
+    pub allow_tools: Vec<String>,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
             hold: default_hold_rules(),
+            allow_tools: Vec::new(),
         }
     }
 }
@@ -173,10 +182,25 @@ impl Default for DaemonConfig {
     }
 }
 
+/// How long telemetry is kept (DESIGN.md section 16.6).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MetricsConfig {
+    /// Days of `metrics` rows to keep; 0 keeps every row.
+    pub keep_days: u32,
+}
+
+impl Default for MetricsConfig {
+    fn default() -> Self {
+        MetricsConfig { keep_days: 30 }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub daemon: DaemonConfig,
+    pub metrics: MetricsConfig,
     pub mesh: MeshConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,
@@ -301,6 +325,10 @@ mod tests {
             (3, 6, 10)
         );
         assert_eq!(def.subtree_token_budget, None);
+        assert_eq!(def.budget_window, comos_proto::BudgetWindow::Day);
+        let total: Config = toml::from_str("[limits]\nbudget_window = \"total\"\n").expect("parse");
+        assert_eq!(total.limits.budget_window, comos_proto::BudgetWindow::Total);
+        assert!(toml::from_str::<Config>("[limits]\nbudget_window = \"week\"\n").is_err());
         let one: Config = toml::from_str("[limits]\nmax_depth = 5\n").expect("parse");
         assert_eq!(
             one.limits,
@@ -358,6 +386,12 @@ mod tests {
         let custom: Config =
             toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
         assert_eq!(custom.policy.hold, vec!["custom-rule"]);
+        assert!(def.policy.allow_tools.is_empty() && custom.policy.allow_tools.is_empty());
+        let tools: Config =
+            toml::from_str("[policy]\nallow_tools = [\"mcp__memoryos__commit_facts\"]\n")
+                .expect("parse");
+        assert_eq!(tools.policy.allow_tools, vec!["mcp__memoryos__commit_facts"]);
+        assert!(!tools.policy.hold.is_empty(), "the default hold rules stay");
         assert!(toml::from_str::<Config>("[policy]\nunknown = []\n").is_err());
     }
 
@@ -369,5 +403,13 @@ mod tests {
         let disabled: Config = toml::from_str("[daemon]\nidle_exit_s = 0\n").expect("parse");
         assert_eq!(disabled.daemon.idle_exit_s, 0);
         assert!(toml::from_str::<Config>("[daemon]\nunknown = 1\n").is_err());
+    }
+
+    #[test]
+    fn metrics_config_defaults_and_override() {
+        assert_eq!(Config::default().metrics.keep_days, 30);
+        let all: Config = toml::from_str("[metrics]\nkeep_days = 0\n").expect("parse");
+        assert_eq!(all.metrics.keep_days, 0);
+        assert!(toml::from_str::<Config>("[metrics]\nkeep = 1\n").is_err());
     }
 }
