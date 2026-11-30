@@ -65,10 +65,13 @@ flowchart LR
 curl -fsSL https://raw.githubusercontent.com/feryadialoi/comos/main/install.sh | sh
 ```
 
-Or from a checkout: `./install.sh`. It needs `cargo` ([rustup.rs](https://rustup.rs)) and `jq`.
+It downloads the latest prebuilt `comos` for macOS (arm64, x86_64) or Linux (x86_64, arm64),
+checks its SHA-256, and puts it in `~/.cargo/bin` when an earlier install is there, else in
+`~/.local/bin`. Then it sets up every agent it finds. It needs `curl` and `jq`; no Rust. Restart
+running agent sessions afterwards; Codex asks you once to trust the new hooks.
 
-The script builds `comos` into `~/.cargo/bin`, then sets up every agent it finds. Restart running
-agent sessions afterwards; Codex asks you once to trust the new hooks.
+From a checkout, `./install.sh` builds that source instead, and `--build` builds main; both need
+`cargo` ([rustup.rs](https://rustup.rs)). A machine with no prebuilt binary builds too.
 
 ### What each agent gets
 
@@ -90,6 +93,8 @@ supervise workers.
 - Each config file it edits is copied to `<file>.bak-comos` first. Running it again changes
   nothing that is already in place.
 - `--no-agents` installs only the binary; `--agents "claude pi"` picks agents.
+- Every merge to main publishes the binaries as the latest GitHub release
+  (`.github/workflows/release.yml`); a pull request builds them without publishing.
 - State lives in `~/.comos` (or `COMOS_HOME`). A daemon the first session starts exits after
   600 s with no connections, live workers or running wakes (`[daemon] idle_exit_s` in
   `config.toml`, `0` for never). A daemon you run with `comos daemon`, or as a service, stays up.
@@ -103,8 +108,9 @@ supervise workers.
 comos update
 ```
 
-Re-runs `install.sh` to install the latest binary and refresh the hooks, plugins and skill (pass
-`--from <checkout>` to build a local checkout, or `--no-agents` for the binary alone). If the
+Re-runs `install.sh` to download the latest binary and refresh the hooks, plugins and skill, in
+seconds and without Rust (pass `--from <checkout>` to build a local checkout, or `--no-agents` for
+the binary alone). If the
 daemon is running and no worker is busy, it restarts `comosd` so the new binary takes over; idle
 workers resume and live sessions reconnect by themselves. When a task is in flight, it leaves the
 daemon running and tells you which workers are busy; pass `--force` to restart anyway.

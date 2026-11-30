@@ -1,0 +1,90 @@
+# Prebuilt comos binaries, so installing and updating need no Rust toolchain.
+#
+# Each target is compiled once, in release mode. On a pull request that is all, to show it
+# builds and how long it takes. On main the binaries become the latest GitHub release, which
+# install.sh downloads.
+name: release
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push makes an older run pointless.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-apple-darwin
+            os: macos-15
+          # musl: one static binary for any Linux, whatever its glibc.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+      - name: musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          # Only main's runs write the cache; a pull request reads it.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Build
+        env:
+          CARGO_INCREMENTAL: "0"
+        run: cargo build --locked --release --bin comos --target ${{ matrix.target }}
+      - name: Package
+        run: |
+          dir=target/${{ matrix.target }}/release
+          tar -czf comos-${{ matrix.target }}.tar.gz -C "$dir" comos
+          if command -v sha256sum >/dev/null; then sum=sha256sum; else sum="shasum -a 256"; fi
+          $sum comos-${{ matrix.target }}.tar.gz > comos-${{ matrix.target }}.tar.gz.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: comos-${{ matrix.target }}
+          path: comos-${{ matrix.target }}.tar.gz*
+          retention-days: 7
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The pipeline names the build: the run number, and the commit it is of.
+          tag="build-${{ github.run_number }}"
+          gh release create "$tag" dist/* \
+            --repo "${{ github.repository }}" \
+            --target "${{ github.sha }}" \
+            --title "comos $tag" \
+            --notes "Built from ${{ github.sha }}." \
+            --latest

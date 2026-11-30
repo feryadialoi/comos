@@ -2,7 +2,9 @@
 # Install ComOS and connect it to the coding agents on this machine.
 #
 #   curl -fsSL https://raw.githubusercontent.com/feryadialoi/comos/main/install.sh | sh
+#                                    # the latest prebuilt binary for this machine
 #   ./install.sh                     # from a checkout: builds this source
+#   ./install.sh --build             # builds main with cargo instead of downloading
 #   ./install.sh --no-agents         # only the binary
 #   ./install.sh --agents "claude pi"
 #
@@ -20,7 +22,9 @@ usage() {
 Install ComOS and connect it to the coding agents on this machine.
 
   curl -fsSL https://raw.githubusercontent.com/feryadialoi/comos/main/install.sh | sh
+                                                       the latest prebuilt binary
   curl -fsSL .../install.sh | sh -s -- --no-agents     only the binary
+  curl -fsSL .../install.sh | sh -s -- --build         build main with cargo instead
   ./install.sh                                         from a checkout: builds this source
   ./install.sh --agents "claude pi"                    only these agents
 
@@ -31,14 +35,16 @@ nothing that is already in place.
 USAGE
 }
 
-REPO="https://github.com/feryadialoi/comos"
+REPO="${COMOS_REPO:-https://github.com/feryadialoi/comos}"
 RAW="https://raw.githubusercontent.com/feryadialoi/comos/main"
 AGENTS="claude codex agy opencode pi"
 SETUP_AGENTS=1
+BUILD=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-agents) SETUP_AGENTS=0 ;;
+        --build) BUILD=1 ;;
         --agents) shift; AGENTS="${1:?--agents needs a list, such as \"claude pi\"}" ;;
         -h|--help) usage; exit 0 ;;
         *) echo "comos install: unknown option $1" >&2; exit 2 ;;
@@ -52,8 +58,6 @@ die() { printf 'comos install: %s\n' "$*" >&2; exit 1; }
 
 # --- 1. The binary -----------------------------------------------------------------------------
 
-command -v cargo >/dev/null 2>&1 || die "cargo is required: install Rust from https://rustup.rs"
-
 SRC=""
 case "$0" in
     */install.sh|install.sh)
@@ -62,17 +66,76 @@ case "$0" in
         ;;
 esac
 
-step "Installing the comos binary"
-if [ -n "$SRC" ]; then
-    say "from $SRC"
-    CARGO_INCREMENTAL=0 cargo install --locked --force --path "$SRC/crates/cli"
+# Where comos goes: where cargo put it before, so the hooks already written keep their path;
+# else ~/.local/bin.
+CARGO_BIN="${CARGO_HOME:-$HOME/.cargo}/bin"
+if [ -x "$CARGO_BIN/comos" ] || { [ -n "$SRC" ] || [ "$BUILD" = 1 ]; }; then
+    BIN="$CARGO_BIN/comos"
 else
-    say "from $REPO"
-    CARGO_INCREMENTAL=0 cargo install --locked --force --git "$REPO" comos
+    BIN="$HOME/.local/bin/comos"
 fi
-BIN="${CARGO_HOME:-$HOME/.cargo}/bin/comos"
-[ -x "$BIN" ] || die "cargo did not install $BIN"
+
+# The release target of this machine, or nothing when no binary is built for it.
+target() {
+    case "$(uname -s)-$(uname -m)" in
+        Darwin-arm64) echo aarch64-apple-darwin ;;
+        Darwin-x86_64) echo x86_64-apple-darwin ;;
+        Linux-x86_64) echo x86_64-unknown-linux-musl ;;
+        Linux-aarch64|Linux-arm64) echo aarch64-unknown-linux-musl ;;
+    esac
+}
+
+sha256() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
+}
+
+# Download the latest release's binary for this machine into $BIN, checked against its sum.
+# Fails, changing nothing, when there is none or it does not match.
+download() {
+    t=$(target)
+    [ -n "$t" ] || { say "no prebuilt binary for $(uname -s) $(uname -m)"; return 1; }
+    command -v curl >/dev/null 2>&1 || { say "curl is needed to download comos"; return 1; }
+    tmp=$(mktemp -d)
+    url="$REPO/releases/latest/download/comos-$t.tar.gz"
+    say "downloading $url"
+    if ! curl -fsSL "$url" -o "$tmp/comos.tar.gz" || ! curl -fsSL "$url.sha256" -o "$tmp/sum"; then
+        rm -rf "$tmp"; say "download failed"; return 1
+    fi
+    if [ "$(sha256 "$tmp/comos.tar.gz")" != "$(cut -d' ' -f1 < "$tmp/sum")" ]; then
+        rm -rf "$tmp"; say "checksum mismatch, not installing it"; return 1
+    fi
+    tar -xzf "$tmp/comos.tar.gz" -C "$tmp"
+    mkdir -p "$(dirname "$BIN")"
+    # A rename, so a running comos (this update's own) keeps its file until it exits.
+    cp "$tmp/comos" "$BIN.new-comos" && chmod 755 "$BIN.new-comos" && mv -f "$BIN.new-comos" "$BIN"
+    rm -rf "$tmp"
+}
+
+build() {
+    command -v cargo >/dev/null 2>&1 || die "cargo is required to build: install Rust from https://rustup.rs"
+    if [ -n "$SRC" ]; then
+        say "building $SRC"
+        CARGO_INCREMENTAL=0 cargo install --locked --force --path "$SRC/crates/cli"
+    else
+        say "building $REPO"
+        CARGO_INCREMENTAL=0 cargo install --locked --force --git "$REPO" comos
+    fi
+}
+
+step "Installing the comos binary"
+if [ -n "$SRC" ] || [ "$BUILD" = 1 ]; then
+    build
+elif ! download; then
+    say "building from source instead"
+    BIN="$CARGO_BIN/comos"
+    build
+fi
+[ -x "$BIN" ] || die "no comos at $BIN"
 say "installed $BIN"
+case ":$PATH:" in
+    *":$(dirname "$BIN"):"*) ;;
+    *) say "note: $(dirname "$BIN") is not on PATH; add it to use comos from a shell" ;;
+esac
 
 [ "$SETUP_AGENTS" = 1 ] || { say "Skipping agent setup (--no-agents)."; exit 0; }
 command -v jq >/dev/null 2>&1 || die "jq is required to edit agent configs (brew install jq, apt install jq), or pass --no-agents"
