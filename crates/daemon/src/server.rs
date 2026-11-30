@@ -322,6 +322,8 @@ struct RegisterParams {
     /// The registering `comos mcp`'s ancestry, nearest first, so its agent's hooks find it.
     #[serde(default)]
     pids: Vec<u32>,
+    /// The terminal pane the agent runs in, for a pane nudge (nudge.rs).
+    pane: Option<nudge::Pane>,
 }
 
 #[derive(Deserialize)]
@@ -560,7 +562,7 @@ impl Daemon {
             .map_err(store_err)?;
         drop(store);
         eprintln!("comosd: {} registered", ep.name);
-        self.nudges.registered(&ep.name, p.pids);
+        self.nudges.registered(&ep.name, p.pids, p.pane);
         *registered = Some(ep.name.clone());
         to_value(ep)
     }
@@ -808,6 +810,9 @@ impl Daemon {
             }
         }
         self.notify.notify_waiters();
+        if !woken && env.kind == MessageKind::Ask {
+            self.poke_pane(&to_endpoint);
+        }
         Ok((to_endpoint, woken))
     }
 

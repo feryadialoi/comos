@@ -40,6 +40,19 @@ impl Mcp {
         Self::spawn_with(cmd, home, cwd, &env)
     }
 
+    /// Like `start`, with extra environment, such as the pane variables of a terminal.
+    pub fn start_with_env(
+        home: &Path,
+        kind: &str,
+        project: &str,
+        cwd: &Path,
+        env: &[(&str, &str)],
+    ) -> Mcp {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
+        cmd.args(["mcp", "--kind", kind, "--project", project]);
+        Self::spawn_with(cmd, home, cwd, env)
+    }
+
     /// Like `start`, but with a shell between this process and `comos mcp`, as an agent that
     /// runs its MCP servers through a shell would have.
     pub fn start_under_shell(home: &Path, kind: &str, project: &str, cwd: &Path) -> Mcp {

@@ -65,6 +65,7 @@ impl State {
                 "name": self.cfg.endpoint,
                 "share": self.cfg.worker,
                 "pids": comos_daemon::lineage::ancestry(),
+                "pane": pane(),
             }),
         )
         .await?;
@@ -95,6 +96,19 @@ impl State {
             "could not re-register with comosd".into(),
         ))
     }
+}
+
+/// The terminal pane this session's agent runs in, from the environment it passed down: a Rex
+/// block or a tmux pane. comosd types a nudge there for an agent that cannot wake itself.
+fn pane() -> Value {
+    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    json!({
+        "rex_block": var("REX_BLOCK"),
+        "rex_server": var("REX_SERVER"),
+        "tmux_pane": var("TMUX_PANE"),
+        // TMUX is "<socket>,<pid>,<session>".
+        "tmux_socket": var("TMUX").and_then(|t| t.split(',').next().map(str::to_owned)),
+    })
 }
 
 /// Keep this session registered: when comosd goes away (stopped, restarted, upgraded), start it

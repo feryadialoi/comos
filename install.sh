@@ -155,9 +155,12 @@ setup_agy() {
     else agy mcp add comos "$BIN" mcp --kind agy >/dev/null; say "MCP server: registered"; fi
 
     f="$HOME/.gemini/config/hooks.json"
-    if [ -f "$f" ] && grep -q 'comos hook --kind agy' "$f"; then say "hooks: already in $f"
+    # PreInvocation marks the session busy, so comosd types a nudge into its pane only while idle.
+    if [ -f "$f" ] && grep -q 'hook --kind agy active' "$f"; then say "hooks: already in $f"
     else
-        jq_edit "$f" '.comos = {Stop: [{type: "command", command: ($bin + " hook --kind agy stop"), timeout: 10}]}'
+        jq_edit "$f" '.comos = {
+            PreInvocation: [{type: "command", command: ($bin + " hook --kind agy active"), timeout: 10}],
+            Stop: [{type: "command", command: ($bin + " hook --kind agy stop"), timeout: 10}]}'
         say "hooks: added to $f"
     fi
     # The same rule a woken agy gets through --settings; `mcp(comos)` alone does not match the tools.

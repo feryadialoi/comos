@@ -10,7 +10,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use common::{DaemonGuard, Mcp};
+use common::{DaemonGuard, Mcp, write_script};
 use serde_json::{Value, json};
 
 fn hook_cmd(home: &Path, args: &[&str]) -> Command {
@@ -231,4 +231,108 @@ fn hook_without_a_daemon_is_silent() {
     let o = hook(dir.path(), &["--kind", "codex", "stop"]);
     assert_eq!(out(&o), (Some(0), String::new(), String::new()));
     assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+/// An agy cannot wake itself while idle, so an ask to it types a nudge into its Rex pane: once
+/// per idle period, and never while a turn runs (agy's PreInvocation hook sends `active`).
+#[test]
+fn an_ask_to_an_idle_agy_nudges_its_pane_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
+
+    // A stand-in rex that records each call, one line per call.
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("bin");
+    let calls = dir.path().join("rex-calls");
+    write_script(
+        &bin.join("rex"),
+        &format!(
+            "#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho \"server=$REX_SERVER\" >> '{}'\n",
+            calls.display(),
+            calls.display()
+        ),
+    );
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    // The first comos mcp starts comosd, which inherits this PATH.
+    let mut a = Mcp::start_with_env(
+        &home,
+        "agy",
+        "p",
+        dir.path(),
+        &[
+            ("PATH", &path),
+            ("REX_BLOCK", "block:7"),
+            ("REX_SERVER", "unix:///x.sock"),
+        ],
+    );
+    let mut b = Mcp::start_under_shell(&home, "claude", "q", dir.path());
+    assert_eq!(a.tool("comos_whoami", json!({}))["name"], json!("agy.p.1"));
+    b.tool("comos_whoami", json!({}));
+
+    let read = || std::fs::read_to_string(&calls).unwrap_or_default();
+    let wait_lines = |n: usize| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while read().lines().count() < n {
+            assert!(Instant::now() < end, "expected {n} nudges, got: {}", read());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        // Room for a wrong extra one to show up.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(read().lines().count(), n, "{}", read());
+    };
+
+    // Idle since it registered: the first ask types the line and Enter into block:7.
+    ask(&mut b, "agy.p.1", "one");
+    wait_lines(1);
+    let first = read();
+    assert!(
+        first.starts_with("send|-b|block:7|You have a ComOS message. Call comos_inbox"),
+        "{first}"
+    );
+    assert!(first.contains("comos_reply.\r|"), "{first}");
+    assert!(first.contains("server=unix:///x.sock"), "{first}");
+
+    // Still the same idle period: no second nudge.
+    ask(&mut b, "agy.p.1", "two");
+    wait_lines(1);
+
+    // A turn runs: active prints {} for agy and marks it busy, so an ask types nothing.
+    let (code, stdout, _) = out(&hook(&home, &["--kind", "agy", "active"]));
+    assert_eq!((code, stdout.trim()), (Some(0), "{}"));
+    ask(&mut b, "agy.p.1", "three");
+    wait_lines(1);
+
+    // A stop that hands over mail keeps the turn going; one with none ends it.
+    let (_, stdout, _) = out(&hook(&home, &["--kind", "agy", "stop"]));
+    assert!(stdout.contains("\"continue\""), "{stdout}");
+    ask(&mut b, "agy.p.1", "four");
+    wait_lines(1);
+    out(&hook(&home, &["--kind", "agy", "stop"]));
+    let (_, stdout, _) = out(&hook(&home, &["--kind", "agy", "stop"]));
+    assert_eq!(stdout, "");
+
+    // Idle again: the next ask nudges once more.
+    ask(&mut b, "agy.p.1", "five");
+    wait_lines(2);
+
+    // A Claude session wakes itself and is never typed into, pane or not.
+    let mut c = Mcp::start_with_env(
+        &home,
+        "claude",
+        "r",
+        dir.path(),
+        &[("REX_BLOCK", "block:9")],
+    );
+    c.tool("comos_whoami", json!({}));
+    ask(&mut b, "claude.r.1", "hi");
+    wait_lines(2);
+
+    drop((a, b, c));
 }
