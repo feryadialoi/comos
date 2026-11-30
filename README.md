@@ -383,6 +383,11 @@ comos pair mac <mac fingerprint> --control                             # on the 
 comos spawn --host vps --kind claude --tier fast --cwd /home/me/work   # on the laptop
 ```
 
+From the other machine, `status`, `tasks` and `watch` show only what is yours there: the workers
+your side spawned, everything those workers spawned, and their tasks. `status` gives each
+worker's `depth` and `supervisor`, and `tasks` gives `depth` and `worker_supervisor` while the
+worker is still known, so you can draw the tree.
+
 On a server, run `comos daemon` as a service (for example a systemd user unit with your login
 `PATH`, so it can start the agent CLIs).
 

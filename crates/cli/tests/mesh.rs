@@ -382,31 +382,88 @@ fn a_remote_supervisor_controls_what_its_worker_spawned() {
     });
     let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
     let cwd = dir.path().to_str().expect("utf8");
+
+    // A worker of vps's own human, with a task, gone before `mac` takes its name.
+    let spawn = ["spawn", "--kind", "claude", "--cwd", cwd];
+    let old = comos(&b_home, &spawn)["name"].clone();
+    let old = old.as_str().expect("name");
+    let old_task = comos(&b_home, &["dispatch", old, "private"])["task"].clone();
+    comos(&b_home, &["kill", old]);
+    // The name is free a moment after the exit shows, so a spawn may still get the next one.
     let args = json!({ "host": "vps", "kind": "claude", "cwd": cwd });
-    let lead = a.tool("comos_spawn", args)["name"].clone();
-    let lead = lead.as_str().expect("name").trim_end_matches("@vps");
-    // What the lead's own shell does over there.
-    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
-        .args(["spawn", "--kind", "claude", "--cwd", cwd])
-        .env("COMOS_HOME", &b_home)
-        .env("COMOS_WORKER", lead)
-        .output()
-        .expect("run comos");
-    assert!(out.status.success(), "{out:?}");
-    let sub: Value = serde_json::from_slice(&out.stdout).expect("json output");
-    let sub = sub["name"].as_str().expect("name");
-    let task = comos(&b_home, &["dispatch", sub, "work"])["task"].clone();
+    let lead = format!("{old}@vps");
+    until("mac to get the old worker's name", 40, || {
+        let name = a.tool("comos_spawn", args.clone())["name"].clone();
+        if name == json!(lead) {
+            return true;
+        }
+        a.tool("comos_kill", json!({ "worker": name }));
+        false
+    });
+    let lead = old;
+    // What a worker's own shell does over there.
+    let spawned_by = |worker: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .args(spawn)
+            .env("COMOS_HOME", &b_home)
+            .env("COMOS_WORKER", worker)
+            .output()
+            .expect("run comos");
+        assert!(out.status.success(), "{out:?}");
+        let new: Value = serde_json::from_slice(&out.stdout).expect("json output");
+        new["name"].as_str().expect("name").to_owned()
+    };
+    let sub = spawned_by(lead);
+    let leaf = spawned_by(&sub);
+    let theirs = comos(&b_home, &spawn)["name"].clone();
+    let theirs = theirs.as_str().expect("name");
+    comos(&b_home, &["dispatch", theirs, "private too"]);
+    let task = comos(&b_home, &["dispatch", &leaf, "work"])["task"].clone();
+
+    // The whole subtree, down to level 3, with what a tree is drawn from.
+    let at = |name: &str| format!("{name}@vps");
+    let status = a.tool("comos_status", json!({ "host": "vps" }));
+    let mut tree: Vec<(Value, Value, Value)> = status["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|w| w["state"] != json!("exited"))
+        .map(|w| (w["name"].clone(), w["depth"].clone(), w["supervisor"].clone()))
+        .collect();
+    tree.sort_by_key(|w| w.1.as_u64());
+    let expected = [
+        (json!(at(lead)), json!(1), json!("claude.p.1@mac")),
+        (json!(at(&sub)), json!(2), json!(at(lead))),
+        (json!(at(&leaf)), json!(3), json!(at(&sub))),
+    ];
+    assert_eq!(tree, expected, "{status}");
+    let one = a.tool("comos_status", json!({ "worker": at(&leaf) }));
+    assert_eq!(names(&one["items"], "name"), [at(&leaf)]);
+
+    // Only the leaf's task: neither the live nor the gone task of vps's own human's workers,
+    // though the gone one's worker had the name the lead has now. Limited after the filter.
+    for limit in ["50", "1"] {
+        let tasks = comos(&a_home, &["tasks", "--host", "vps", "--limit", limit]);
+        assert_eq!(names(&tasks, "id"), [task.as_str().expect("id")], "{tasks}");
+        assert_eq!(tasks[0]["worker"], json!(at(&leaf)), "{tasks}");
+        assert_eq!(tasks[0]["depth"], json!(3), "{tasks}");
+        assert_eq!(tasks[0]["worker_supervisor"], json!(at(&sub)), "{tasks}");
+        assert_eq!(tasks[0]["supervisor"], json!("human"), "{tasks}");
+    }
+    let args = json!({ "host": "vps", "task": old_task, "timeout_s": 0 });
+    let said = refused(&mut a, "comos_watch", args);
+    assert!(said.contains("supervised by human"), "{said}");
 
     // The task is the human's over there, but the worker is under a caller on `mac`.
     let args = json!({ "host": "vps", "task": task, "timeout_s": 0 });
     let seen = a.tool("comos_watch", args);
     assert_eq!(
         seen["task"]["worker"],
-        json!(format!("{sub}@vps")),
+        json!(at(&leaf)),
         "{seen}"
     );
-    let killed = a.tool("comos_kill", json!({ "worker": format!("{lead}@vps") }));
-    let order = [format!("{sub}@vps"), format!("{lead}@vps")];
+    let killed = a.tool("comos_kill", json!({ "worker": at(lead) }));
+    let order = [at(&leaf), at(&sub), at(lead)];
     assert_eq!(killed["stopped"], json!(order), "{killed}");
 }
 

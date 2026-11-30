@@ -637,6 +637,16 @@ impl Store {
         Ok(())
     }
 
+    /// The root recorded by [`Store::set_task_root`], if the task has one.
+    pub fn task_root(&self, id: Uuid) -> Result<Option<String>> {
+        let root = self.conn.query_row(
+            "SELECT root FROM tasks WHERE id = ?1",
+            params![id.to_string()],
+            |r| r.get(0),
+        );
+        Ok(root.optional()?.flatten())
+    }
+
     /// Every token of the tasks under the root supervisor `root`, the cached ones too.
     pub fn root_tokens(&self, root: &str) -> Result<u64> {
         let total: i64 = self.conn.query_row(

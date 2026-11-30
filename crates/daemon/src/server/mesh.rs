@@ -178,9 +178,15 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
             }
         }
         "status" | "tasks" => {
-            let key = if method == "status" { "name" } else { "worker" };
+            let (key, above) = match method {
+                "status" => ("name", "supervisor"),
+                _ => ("worker", "worker_supervisor"),
+            };
             for item in answer.as_array_mut().into_iter().flatten() {
                 at(item.get_mut(key));
+                // A supervisor without a host is a worker over there.
+                let above = item.get_mut(above);
+                at(above.filter(|s| s.as_str().is_some_and(|s| !s.contains('@'))));
             }
         }
         "watch" => {
@@ -462,7 +468,7 @@ impl Daemon {
     /// A control call from the paired host `from`, allowed only if it was paired with
     /// `--control`. It runs as a local call would, for the caller `<endpoint>@<from>`: the host
     /// is the one the connection proved, never one the params claim. That host sees only the
-    /// workers and tasks its own callers supervise.
+    /// subtrees of its own callers: their workers, all under those, and the tasks of both.
     async fn on_control(
         self: &Arc<Self>,
         from: &str,
@@ -496,14 +502,17 @@ impl Daemon {
 
         if method == "watch"
             && let Some(id) = p["task"].as_str().and_then(|t| t.parse().ok())
-            && let Some(task) = self.store().task(id).map_err(store_err)?
-            && !supervised_from(&task.supervisor, from)
-            && !self.has_supervisor_from(&task.worker, from)
         {
-            return Err(RpcError::app(
-                "not_supervisor",
-                format!("task {id} is supervised by {}", task.supervisor),
-            ));
+            // A statement of its own, so the store is unlocked for the check.
+            let task = self.store().task(id).map_err(store_err)?;
+            if let Some(task) = task
+                && !self.task_seen_from(&task, from)?
+            {
+                return Err(RpcError::app(
+                    "not_supervisor",
+                    format!("task {id} is supervised by {}", task.supervisor),
+                ));
+            }
         }
         // The limit counts that host's tasks, so apply it after leaving out the others.
         let mut limit = usize::MAX;
@@ -512,17 +521,52 @@ impl Daemon {
             p["limit"] = json!(u32::MAX);
         }
         let mut answer = self.run_control(&method, p).await?;
-        if matches!(method.as_str(), "status" | "tasks")
-            && let Some(items) = answer.as_array_mut()
-        {
-            items.retain(|i| {
-                i["supervisor"]
-                    .as_str()
-                    .is_some_and(|s| supervised_from(s, from))
-            });
-            items.drain(..items.len().saturating_sub(limit));
+        if let Some(items) = answer.as_array_mut() {
+            match method.as_str() {
+                "status" => items.retain(|i| {
+                    i["name"]
+                        .as_str()
+                        .is_some_and(|w| self.has_supervisor_from(w, from))
+                }),
+                "tasks" => {
+                    *items = self.tasks_seen_from(std::mem::take(items), from)?;
+                    items.drain(..items.len().saturating_sub(limit));
+                }
+                _ => {}
+            }
         }
         Ok(answer)
+    }
+
+    /// Whether the paired host `host` may see `task`: a caller there dispatched it, or is above
+    /// the worker it was given to. A caller on another host is no worker here, so it is above
+    /// one only as the root of its chain. The task keeps that root, so a later worker of the
+    /// same name does not show it.
+    fn task_seen_from(&self, task: &comos_store::Task, host: &str) -> Result<bool, RpcError> {
+        if supervised_from(&task.supervisor, host) {
+            return Ok(true);
+        }
+        let root = self.store().task_root(task.id).map_err(store_err)?;
+        Ok(root.is_some_and(|r| supervised_from(&r, host)))
+    }
+
+    /// The `tasks` that `host` may see, each with its worker's `depth` and `worker_supervisor`
+    /// while that worker is known.
+    fn tasks_seen_from(&self, tasks: Vec<Value>, host: &str) -> Result<Vec<Value>, RpcError> {
+        let mut seen = Vec::new();
+        for mut item in tasks {
+            let task = comos_store::Task::deserialize(&item)
+                .map_err(|e| RpcError::app("internal", e.to_string()))?;
+            if !self.task_seen_from(&task, host)? {
+                continue;
+            }
+            if let Some((depth, above)) = self.place_of(&task.worker, task.created_at) {
+                item["depth"] = json!(depth);
+                item["worker_supervisor"] = json!(above);
+            }
+            seen.push(item);
+        }
+        Ok(seen)
     }
 
     /// A control call from the socket: run it here, or on the paired host it names.

@@ -462,9 +462,18 @@ Without the flag the host is refused with `control_not_allowed`.
 The receiving daemon names the caller `<endpoint>@<from-host>`, taking the host from the
 certificate the connection proved, never from the params. So a remote supervisor controls only
 its own workers and those under them (section 10), and cannot answer `human` approvals.
-`status` and `tasks` show a remote host only what its own callers supervise directly; `watch`
-also shows a task of a worker under one of its callers. A control call is not queued: if the host is
-not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
+`status`, `tasks` and `watch` show a remote host the subtrees of its own callers (since
+2026-11-30; before, `status` and `tasks` listed only what they supervised directly). `status`
+lists every worker with one of those callers anywhere above it, with its `depth` and
+`supervisor`; a supervisor that is a worker there is named `<worker>@<host>` too, so the entries
+form a tree. `tasks` and `watch` cover a task that one of those callers dispatched, or that went
+to a worker under one. That is judged from the root stored with the task, as a caller on another
+host is always a root: the task stays visible when its worker is gone, and a later worker of the
+same name does not reveal an earlier one's tasks. Each entry of a remote `tasks` also has the
+worker's `depth` and `worker_supervisor` (`supervisor` stays who dispatched the task), except
+once the daemon has forgotten the worker (its name reused, or ended before a restart). A control
+call is not queued: if the host is not connected it fails with `host_unreachable`, and a call
+whose answer was lost may have run.
 
 ### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
 
@@ -547,6 +556,10 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - `comos update [--from <checkout>] [--no-agents] [--force]`: runs `install.sh`, then restarts
   `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
   `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
+- A paired host's `status` and `tasks` list its callers' whole subtrees, not only their direct
+  workers (added 2026-11-30, section 9.6). This also closes a hole in `watch`, which looked up
+  who was above the worker now holding the task's worker name, so a host whose worker reused a
+  name could watch an earlier worker's tasks.
 
 ## 10. Loop and cost safety
 

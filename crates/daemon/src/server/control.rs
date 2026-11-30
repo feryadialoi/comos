@@ -791,6 +791,14 @@ impl Daemon {
         lineage.is_some_and(|l| l.iter().any(|a| super::mesh::supervised_from(a, host)))
     }
 
+    /// The depth and supervisor of the worker that a task made at `made` was given to, or
+    /// `None` once it is forgotten: a worker started after the task only has its name.
+    pub(super) fn place_of(&self, worker: &str, made: OffsetDateTime) -> Option<(usize, String)> {
+        let workers = self.workers();
+        let info = &workers.get(worker)?.info;
+        (info.started_at <= made).then(|| (info.depth, info.supervisor.clone()))
+    }
+
     /// Stop the live workers under `name`, and `name` itself if it is one, deepest first: each
     /// depth is gone before the one above is told to stop, so none is left without its
     /// supervisor. Their stored rows go, so a restart brings none back; `name`'s own row is
