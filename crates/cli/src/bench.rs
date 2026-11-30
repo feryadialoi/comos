@@ -321,13 +321,42 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
         two_calls.push(t.elapsed().as_secs_f64() * 1000.0);
     }
 
+    // The same exchange with one call on the asking side: comos_ask with wait_s.
+    let mut one_call = Vec::with_capacity(rounds as usize);
+    for _ in 0..rounds {
+        let t = Instant::now();
+        let asking = a.tool(
+            "comos_ask",
+            json!({ "to": b_name, "text": ask_text, "wait_s": 10 }),
+        );
+        let answering = async {
+            let (_, got) = b.tool("comos_wait", json!({ "timeout_s": 10 })).await?;
+            b.tool(
+                "comos_reply",
+                json!({ "message_id": got["messages"][0]["id"], "text": "97" }),
+            )
+            .await
+        };
+        let (asked, answered) = tokio::join!(asking, answering);
+        answered?;
+        let (r, back) = asked?;
+        if back["messages"][0]["text"] != json!("97") {
+            return Err(format!("comos_ask with wait_s lost its reply: {back}"));
+        }
+        one_call.push(t.elapsed().as_secs_f64() * 1000.0);
+        size(&mut sizes, "comos_ask (wait_s, reply)", &r);
+    }
+
     let total: usize = sizes
         .values()
         .filter_map(|v| v["bytes"].as_u64())
         .sum::<u64>() as usize;
     Ok(json!({
         "rounds": rounds,
-        "round_trip": { "ask_then_wait": percentiles(two_calls) },
+        "round_trip": {
+            "ask_then_wait": percentiles(two_calls),
+            "ask_wait_s": percentiles(one_call),
+        },
         "tools_list": {
             "bytes": listed.to_string().len(),
             "tools": tools.len(),

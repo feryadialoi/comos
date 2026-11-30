@@ -188,9 +188,11 @@ Found by running the real CLIs, not from docs:
 - A woken turn gets `COMOS_ENDPOINT` (it registers under the name comosd gave it, so it is the same
   endpoint) and `COMOS_HOPS` (every send it makes carries the hop count, so wake chains stay bounded).
 
-`comos_ask` returns at once with the thread id. `comos_wait` blocks up to its timeout and can
-be called again. This keeps every tool call under MCP client timeouts (Claude Code defaults to
-60 s per tool call unless `MCP_TOOL_TIMEOUT` is raised).
+`comos_ask` returns at once with the thread id, or with `wait_s` (up to 50) blocks for the reply
+and returns it in the same call (`pending: true` with the thread when it did not come in time).
+`comos_wait` blocks up to its timeout and can be called again. This keeps every tool call under
+MCP client timeouts (Claude Code defaults to 60 s per tool call unless `MCP_TOOL_TIMEOUT` is
+raised).
 
 ## 7. MCP tools exposed by `comos mcp`
 
@@ -201,7 +203,7 @@ Message plane (the control tools are in section 9.4):
 | `comos_whoami` | | own endpoint name, kind and project |
 | `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
 | `comos_send` | `to`, `text`, `tier?`, `model?` | message id (`tell`) |
-| `comos_ask` | `to`, `text`, `tier?`, `model?` | thread id |
+| `comos_ask` | `to`, `text`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` |
 | `comos_wait` | `thread?`, `timeout_s` (max 50) | unread messages (on that thread), or `pending` |
 | `comos_inbox` | | unread messages, marked read |
 | `comos_reply` | `message_id`, `text` | message id |
@@ -673,3 +675,15 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
 | 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |
+
+## 16. Hardening
+
+### 16.1 Speed and token cost of an exchange (built 2026-11-30)
+
+`comos bench` measures it on a temp home with two real `comos mcp` processes: the ask to reply
+round trip (p50, p95 over 200 round trips), the bytes of each tool result and of `tools/list`.
+The byte counts are also checked by `crates/cli/tests/bench.rs`.
+
+- **One call instead of two.** `comos_ask` takes `wait_s` (0 to 50, default 0). The daemon's
+  `send` then waits on the new thread exactly as `wait` does (woken by the reply, no polling) and
+  returns the reply, or `pending: true` with the thread. A simple ask is one tool call.

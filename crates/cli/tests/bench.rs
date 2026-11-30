@@ -23,6 +23,7 @@ fn check(r: &Value, rounds: u64) {
     assert_eq!(r["rounds"].as_u64(), Some(rounds), "{r}");
     let modes = r["round_trip"].as_object().expect("round trips");
     assert!(modes.contains_key("ask_then_wait"), "{r}");
+    assert!(modes.contains_key("ask_wait_s"), "{r}");
     for (mode, p) in modes {
         let (p50, p95) = (p["p50_ms"].as_f64(), p["p95_ms"].as_f64());
         assert!(p50 > Some(0.0) && p95 >= p50, "{mode}: {p}");

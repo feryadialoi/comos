@@ -257,8 +257,9 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 "tier": args.get("tier"),
                 "model": args.get("model"),
                 "hops": state.cfg.hops,
+                "wait_s": if kind == "ask" { args.get("wait_s").and_then(Value::as_u64).unwrap_or(0) } else { 0 },
             });
-            state.call_as("send", p).await
+            state.call_as("send", p).await.map(summarize)
         }
         "comos_reply" => {
             let p = json!({
@@ -361,10 +362,13 @@ fn tools() -> Value {
         },
         {
             "name": "comos_ask",
-            "description": "Ask another agent something. Returns a thread id at once; call comos_wait with that thread to get the reply.",
+            "description": "Ask another agent something. With wait_s it blocks up to that long and returns the reply in messages; without it, or when pending=true comes back, call comos_wait with the returned thread to get the reply.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "to": to, "text": { "type": "string" }, "tier": tier, "model": model },
+                "properties": {
+                    "to": to, "text": { "type": "string" }, "tier": tier, "model": model,
+                    "wait_s": { "type": "integer", "minimum": 0, "maximum": 50, "description": "Seconds to wait for the reply in this call (default 0: return at once)." },
+                },
                 "required": ["to", "text"],
             },
         },

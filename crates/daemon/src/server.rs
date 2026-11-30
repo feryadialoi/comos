@@ -287,6 +287,10 @@ struct SendParams {
     model: Option<String>,
     /// Hops inherited by a woken turn (COMOS_HOPS), so a chain of wakes stays bounded.
     hops: Option<u8>,
+    /// An ask only: block up to this many seconds (capped like `wait`) for the answer on the
+    /// new thread, so asking and collecting the reply is one call.
+    #[serde(default)]
+    wait_s: u64,
 }
 
 #[derive(Deserialize)]
@@ -423,7 +427,7 @@ impl Daemon {
             "hosts" => self.hosts(),
             "pair" => self.pair(req.params),
             "unpair" => self.unpair(req.params),
-            "send" => self.send(params(req.params)?),
+            "send" => self.send(params(req.params)?).await,
             "reply" => self.reply(params(req.params)?),
             "wait" => self.wait(params(req.params)?).await,
             "inbox" => {
@@ -528,7 +532,20 @@ impl Daemon {
         }
     }
 
-    fn send(self: &Arc<Self>, p: SendParams) -> RpcResult {
+    async fn send(self: &Arc<Self>, p: SendParams) -> RpcResult {
+        let wait = (p.kind == MessageKind::Ask && p.wait_s > 0).then(|| (p.caller.clone(), p.wait_s));
+        let mut sent = self.send_now(p)?;
+        if let Some((caller, timeout_s)) = wait {
+            // The same wait as `wait` on that thread: woken by the reply, never polling.
+            let thread = serde_json::from_value(sent["thread"].clone()).ok();
+            let got = self.wait(WaitParams { caller, thread, timeout_s }).await?;
+            sent["pending"] = got["pending"].clone();
+            sent["messages"] = got["messages"].clone();
+        }
+        Ok(sent)
+    }
+
+    fn send_now(self: &Arc<Self>, p: SendParams) -> RpcResult {
         if !matches!(p.kind, MessageKind::Tell | MessageKind::Ask) {
             return Err(RpcError::invalid_params(
                 "send kind must be tell or ask; use reply",

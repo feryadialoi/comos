@@ -115,7 +115,7 @@ In any agent session, ask in plain words ("ask codex to review this diff") or us
 
 | Tool | Does |
 |---|---|
-| `comos_ask` | ask another agent; returns a thread |
+| `comos_ask` | ask another agent; returns a thread, or with `wait_s` the reply in the same call |
 | `comos_wait` | wait for replies on a thread, or for any new mail |
 | `comos_send` | tell, with no reply expected |
 | `comos_reply` | answer an ask |
