@@ -8,6 +8,7 @@
 //! enabled = true        # wake an idle agent for an `ask` (never for a `tell`)
 //! attach_mcp = true     # give woken claude/codex/opencode turns the comos tools
 //! registered = ["agy", "pi"]  # kinds whose own MCP config has `comos mcp` (agy/pi mcp add)
+//! warm_s = 300          # keep a woken claude up this long for the next ask (0: one-shot only)
 //!
 //! [limits]
 //! max_concurrent_wakes = 2
@@ -56,6 +57,9 @@ pub struct WakeConfig {
     pub attach_mcp: bool,
     /// Kinds the user registered `comos mcp` for in their own MCP config.
     pub registered: Vec<AgentKind>,
+    /// Seconds a woken agent's process is kept after its last turn, so the next ask to it
+    /// skips the cold start (DESIGN.md section 16.2). 0 turns it off.
+    pub warm_s: u64,
 }
 
 impl Default for WakeConfig {
@@ -64,6 +68,7 @@ impl Default for WakeConfig {
             enabled: true,
             attach_mcp: true,
             registered: Vec::new(),
+            warm_s: 300,
         }
     }
 }

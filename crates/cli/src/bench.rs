@@ -368,6 +368,53 @@ async fn measure(exe: &Path, root: &Path, rounds: u32) -> Res<Value> {
     }))
 }
 
+/// `--wake <kind>`: asks that wake the real CLI of `kind` (from PATH, fast tier), each answered
+/// by the woken agent. Three asks in a row, once with `[wake] warm_s = 0` (every ask a cold
+/// one-shot turn) and once with the default warm_s (the second and third go to the warm
+/// process). Each ask is timed from `comos_ask` to its reply, in one call (`wait_s`).
+async fn measure_wake(exe: &Path, root: &Path, kind: &str) -> Res<Value> {
+    let mut report = serde_json::Map::new();
+    for (label, warm_s) in [("one_shot", 0), ("warm", 300)] {
+        let home = root.join(format!("c{warm_s}"));
+        let cwd = root.join(format!("w{warm_s}"));
+        std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&cwd).map_err(|e| e.to_string())?;
+        std::fs::write(
+            home.join("config.toml"),
+            format!("[wake]\nwarm_s = {warm_s}\n"),
+        )
+        .map_err(|e| e.to_string())?;
+        // Stops this round's daemon (and with it any warm process) before the next round.
+        struct Stop(PathBuf);
+        impl Drop for Stop {
+            fn drop(&mut self) {
+                if let Ok(pid) = std::fs::read_to_string(self.0.join("comosd.lock")) {
+                    let _ = std::process::Command::new("kill").arg(pid.trim()).status();
+                }
+            }
+        }
+        let _daemon = Stop(home.clone());
+        let mut a = Endpoint::start(exe, &home, "pi", &cwd).await?;
+        let mut ms = Vec::new();
+        for n in 1..=3 {
+            let t = Instant::now();
+            let (_, back) = a
+                .tool(
+                    "comos_ask",
+                    json!({ "to": kind, "tier": "fast", "wait_s": 50,
+                            "text": format!("Bench ask {n}: reply with the word ok only.") }),
+                )
+                .await?;
+            if back["messages"][0]["kind"] != json!("reply") {
+                return Err(format!("{label} ask {n}: no reply in 50 s: {back}"));
+            }
+            ms.push((t.elapsed().as_secs_f64() * 1000.0).round());
+        }
+        report.insert(label.to_owned(), json!({ "warm_s": warm_s, "ask_ms": ms }));
+    }
+    Ok(json!({ "wake": kind, "results": report }))
+}
+
 /// Characters of description text in one tool: its own and its parameters'.
 fn describe_chars(tool: &Value) -> usize {
     let own = tool["description"]
@@ -409,7 +456,7 @@ fn print_table(r: &Value) {
     println!("  {:<28} {:>6}", "total", r["tool_results_total_bytes"]);
 }
 
-pub async fn run(rounds: u32, as_json: bool) -> ExitCode {
+pub async fn run(rounds: u32, wake: Option<String>, as_json: bool) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => {
@@ -423,9 +470,16 @@ pub async fn run(rounds: u32, as_json: bool) -> ExitCode {
     // Short and under /tmp: a unix socket path has a length limit.
     let root = PathBuf::from(format!("/tmp/comos-bench-{}-{stamp}", std::process::id()));
     let guard = Home(root.clone());
-    let report = measure(&exe, &root, rounds).await;
+    let report = match &wake {
+        Some(kind) => measure_wake(&exe, &root, kind).await,
+        None => measure(&exe, &root, rounds).await,
+    };
     drop(guard);
     match report {
+        Ok(r) if wake.is_some() => {
+            println!("{r}");
+            ExitCode::SUCCESS
+        }
         Ok(r) if as_json => {
             println!("{r}");
             ExitCode::SUCCESS

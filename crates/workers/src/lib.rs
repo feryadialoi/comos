@@ -254,6 +254,21 @@ pub struct Handle {
     pub commands: mpsc::UnboundedSender<Command>,
     pub events: mpsc::UnboundedReceiver<Event>,
     pub kill: tokio::sync::oneshot::Sender<()>,
+    /// The process group the agent and its children run in (its own, on unix).
+    pub pgid: Option<u32>,
+}
+
+/// End a process group now, for a caller that cannot wait on its driver (the daemon stopping):
+/// TERM, then KILL whatever is left after `wait`.
+#[cfg(unix)]
+pub fn reap_group(pgid: u32, wait: Duration) {
+    let pgid = Some(pgid);
+    kill_group(pgid, rustix::process::Signal::TERM);
+    let end = std::time::Instant::now() + wait;
+    while group_alive(pgid) && std::time::Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    kill_group(pgid, rustix::process::Signal::KILL);
 }
 
 #[cfg(unix)]
@@ -297,6 +312,16 @@ async fn flush_out(
 }
 
 pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
+    spawn_as(spec, true)
+}
+
+/// Like [`spawn`], for a process that answers asks and is no worker (a warm answerer, DESIGN.md
+/// section 16.2): it gets no `COMOS_WORKER`, so the `comos` CLI in it does not act as one.
+pub fn spawn_answerer(spec: &Spec) -> std::io::Result<Handle> {
+    spawn_as(spec, false)
+}
+
+fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
     let mut cmd = tokio::process::Command::new(&spec.program);
     cmd.args(proto.args())
@@ -305,12 +330,16 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
         .env("PWD", &spec.cwd)
         // Driven by comosd: `comos hook` stays quiet in it (DESIGN.md section 8).
         .env("COMOS_MANAGED", "1")
-        // The `comos` CLI in its shells and tools acts as this worker (DESIGN.md section 10).
-        .env("COMOS_WORKER", &spec.name)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if worker {
+        // The `comos` CLI in its shells and tools acts as this worker (DESIGN.md section 10).
+        cmd.env("COMOS_WORKER", &spec.name);
+    } else {
+        cmd.env_remove("COMOS_WORKER");
+    }
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
@@ -461,6 +490,7 @@ pub fn spawn(spec: &Spec) -> std::io::Result<Handle> {
         commands: cmd_tx,
         events: ev_rx,
         kill: kill_tx,
+        pgid,
     })
 }
 

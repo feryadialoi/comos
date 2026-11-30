@@ -228,6 +228,10 @@ enum Cmd {
     Bench {
         #[arg(long, default_value_t = 200)]
         rounds: u32,
+        /// Instead: time three asks that wake this kind's real CLI (fast tier), one-shot
+        /// versus warm. Uses that CLI's login and model quota.
+        #[arg(long)]
+        wake: Option<String>,
         /// Print the report as one JSON object.
         #[arg(long)]
         json: bool,
@@ -257,8 +261,8 @@ fn main() -> ExitCode {
         // Reads the local time offset and then builds its own runtime.
         Cmd::Top { once, focus } => top::run(once, focus),
         // Uses its own temp home, never $COMOS_HOME.
-        Cmd::Bench { rounds, json } => match tokio::runtime::Runtime::new() {
-            Ok(rt) => rt.block_on(bench::run(rounds, json)),
+        Cmd::Bench { rounds, wake, json } => match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt.block_on(bench::run(rounds, wake, json)),
             Err(e) => fail(e),
         },
         cmd => match runtime(&cmd) {

@@ -142,6 +142,10 @@ weighs it like one.
 | Codex | waits for the next prompt | mail is added at the next prompt or when the turn ends |
 | agy | waits | mail is added when the turn ends |
 
+An ask to an agent that is not running starts it headless for that ask. A woken Claude is then
+kept up for 5 minutes (`[wake] warm_s` in `config.toml`, `0` to turn it off), so the next ask
+to it skips the cold start: in a test with the fast tier, about 2 s instead of 6 to 8 s.
+
 A hook finds its session through the comos MCP server its agent started, so register
 `comos mcp` as a direct command, not through a wrapper shell. Each hook nudge also reports the
 session's current model, so `comos peers` and `comos top` show which model each supervisor runs.

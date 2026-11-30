@@ -2161,6 +2161,7 @@ mod tests {
             workers: Mutex::default(),
             mesh,
             nudges: nudge::NudgeState::default(),
+            warm: warm::WarmState::default(),
             policy_hold: Vec::new(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),

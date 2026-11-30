@@ -718,3 +718,41 @@ The byte counts are also checked by `crates/cli/tests/bench.rs`.
   its next `comos_inbox` or `comos_wait` returns it whole, once; a later nudge does not repeat
   it. The kept list is in memory: after a daemon restart the text is still in the message store
   (`comos log --thread`).
+
+### 16.2 Warm answerers (built 2026-11-30)
+
+An ask to a kind with no live session started a headless CLI per ask, and a second ask a few
+seconds later paid that cold start again. Now a woken claude runs in the claude worker driver
+(stream-json, one `Command` in, `Event` out) and is kept for `[wake] warm_s` seconds (default
+300, `0` turns it off) after its last turn. The next ask to that endpoint, by name or by the
+bare kind (its comos server holds the endpoint live), is one more prompt to that process.
+
+- One actor task per endpoint owns the process and takes its asks from a queue: one at a time,
+  in the order they were sent.
+- Permissions are those of the headless turn: the same flags (`--allowedTools mcp__comos`, the
+  comos server in `--mcp-config`), and every approval request, which `-p` would deny, is
+  answered `deny`, except for the comos tools.
+- It holds a `max_concurrent_wakes` slot only while it runs a turn. When more warm processes
+  are up than that limit, the one that just answered stops.
+- `answered_by_wake` holds as before (the ask is in `waking` for its turn). Its comos server
+  outlives one ask, so the daemon gives each send it makes during a turn that ask's hops plus
+  one, never fewer than the server's own floor of 1.
+- A tell to a warm endpoint finds nobody, as it would without the warm process: the endpoint
+  is live only as an answerer.
+- It runs in its own process group with no `COMOS_WORKER`. After `warm_s` idle seconds it is
+  stopped and its endpoint marked idle at once (so no send lands in a dying inbox); the next
+  ask wakes it again on its session. When the daemon stops, every warm process group is
+  ended (TERM, then KILL after 2 s).
+- A failure of the warm process (it cannot start, exits, or ends a turn without text) answers
+  that ask with the one-shot headless turn. A turn past `wake_wall_s` fails as before.
+- Only claude is kept warm. codex: its app-server driver runs `workspace-write` with approval
+  policy `untrusted`, where the headless turn is `-s read-only`; denying approvals does not make
+  a read-only sandbox. opencode runs tools by its own permission config without asking a host,
+  which is not shown to equal `opencode run`. agy takes the comos server from the user's config
+  and `agy acp` does not take the per-run `--settings` allow rule. pi in rpc mode passes no
+  endpoint name or hops to its comos server, so `answered_by_wake` and the hop limit would not
+  hold. These stay one-shot.
+
+`comos bench --wake claude` times three asks in a row that wake the real CLI (fast tier), with
+`warm_s = 0` and with the default. One run on 2026-11-30: one-shot 6654, 5949 and 8642 ms;
+warm 4808 ms for the first ask, then 2198 and 1866 ms.
