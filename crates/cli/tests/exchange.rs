@@ -175,3 +175,43 @@ fn comos_ask_with_wait_s_returns_the_state_when_the_reply_is_not_there_yet() {
     assert_eq!(r["pending"], json!(true), "{r}");
     assert_eq!(r["state"], json!("delivered"), "{r}");
 }
+
+#[test]
+fn progress_shows_in_the_askers_wait_and_is_not_mail() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let sent = s
+        .asker
+        .tool("comos_ask", json!({ "to": "codex.w.1", "text": "q" }));
+    let thread = sent["thread"].clone();
+    let ask_id = b.tool("comos_inbox", json!({}))["messages"][0]["id"].clone();
+
+    b.tool(
+        "comos_progress",
+        json!({ "message_id": ask_id, "text": "read the code" }),
+    );
+    assert_eq!(
+        peek(&mut s.asker, &thread),
+        json!({ "pending": true, "state": "read", "progress": "read the code" })
+    );
+    // Without message_id it is the ask being answered; the latest line wins.
+    b.tool("comos_progress", json!({ "text": "tests pass" }));
+    assert_eq!(peek(&mut s.asker, &thread)["progress"], json!("tests pass"));
+    assert_eq!(s.asker.tool("comos_inbox", json!({})), json!({ "pending": true }));
+
+    // Only the target may report on an ask, and only while it is open.
+    let refused = s.asker.request(
+        "tools/call",
+        json!({ "name": "comos_progress", "arguments": { "message_id": ask_id, "text": "x" } }),
+    );
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    b.tool("comos_reply", json!({ "message_id": ask_id, "text": "a" }));
+    let late = b.request(
+        "tools/call",
+        json!({ "name": "comos_progress", "arguments": { "message_id": ask_id, "text": "x" } }),
+    );
+    assert_eq!(late["isError"], json!(true), "{late}");
+    let got = peek(&mut s.asker, &thread);
+    assert_eq!(got["messages"][0]["text"], json!("a"));
+    assert!(got.get("progress").is_none(), "{got}");
+}

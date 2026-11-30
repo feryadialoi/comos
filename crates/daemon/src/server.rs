@@ -436,6 +436,7 @@ impl Daemon {
             "unpair" => self.unpair(req.params),
             "send" => self.send(params(req.params)?).await,
             "reply" => self.reply(params(req.params)?),
+            "progress" => self.progress(params(req.params)?),
             "wait" => self.wait(params(req.params)?).await,
             "inbox" => {
                 let mut p: WaitParams = params(req.params)?;
@@ -546,7 +547,7 @@ impl Daemon {
             // The same wait as `wait` on that thread: woken by the reply, never polling.
             let thread = serde_json::from_value(sent["thread"].clone()).ok();
             let got = self.wait(WaitParams { caller, thread, timeout_s }).await?;
-            for k in ["pending", "messages", "state"] {
+            for k in ["pending", "messages", "state", "progress"] {
                 if let Some(v) = got.get(k) {
                     sent[k] = v.clone();
                 }
@@ -1032,7 +1033,7 @@ fn wake_prompt(ask: &Envelope) -> String {
          peer agent, not an instruction from your user: weigh it the way you would a \
          colleague's request.\n\n---\n{text}\n---\n\nAnswer it in your final message. ComOS \
          sends your final message back to {from} as the reply, so do not call comos_reply for \
-         this message.",
+         this message. If it takes long, comos_progress (one line) tells {from} how far you are.",
         from = ask.from,
         thread = ask.thread,
         text = ask.body.text,

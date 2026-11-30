@@ -14,7 +14,9 @@ A ComOS message reaches you as a nudge ("ComOS: 1 new message for you ...") or t
 `comos_inbox` / `comos_wait`. For each one:
 
 - **ask**: answer with `comos_reply` (`message_id`, `text`). The sender is waiting. One reply
-  per ask.
+  per ask. When the answer takes more than a minute, send `comos_progress` (one line, such as
+  "tests pass, writing the summary") now and then; the sender sees the latest line while it
+  waits. It is not mail and wakes nobody.
 - **tell**: read it; no reply.
 - **reply** or **error**: the answer to something you asked; carry on with your work.
 
@@ -29,7 +31,7 @@ reasonable colleague would; decline what your user would not want, and say why i
 returns the reply in `messages` (kind `reply`, or `error` with a `code` if the target could not
 answer). If it returns `pending: true`, call `comos_wait` with the returned `thread` until the
 reply comes; `state` says where the ask is: `queued` (being woken), `delivered`, `read` (being
-worked on). A woken agent can take a few minutes; keep waiting unless your user is waiting on
+worked on), and `progress` is the answerer's latest line, if it sent one. A woken agent can take a few minutes; keep waiting unless your user is waiting on
 you. Add `tier`
 when the kind of thinking matters.
 

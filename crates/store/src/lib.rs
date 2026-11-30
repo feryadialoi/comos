@@ -53,6 +53,9 @@ pub struct StoredMessage {
     /// An ask's delivery state (DESIGN.md section 5.1); none for other kinds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<AskState>,
+    /// The answerer's latest progress line on an open ask.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
 }
 
 /// One unit of work dispatched to a worker. DESIGN.md section 9.3.
@@ -226,7 +229,8 @@ CREATE TABLE IF NOT EXISTS messages (
     to_endpoint TEXT NOT NULL,
     read_at     TEXT,
     envelope    TEXT NOT NULL,
-    state       TEXT
+    state       TEXT,
+    progress    TEXT
 );
 CREATE INDEX IF NOT EXISTS messages_inbox ON messages (to_endpoint, read_at);
 CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread);
@@ -303,6 +307,7 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("tasks", "root", "TEXT")?;
     add("endpoints", "model", "TEXT")?;
     add("messages", "state", "TEXT")?;
+    add("messages", "progress", "TEXT")?;
     Ok(())
 }
 
@@ -789,6 +794,35 @@ impl Store {
         Ok(true)
     }
 
+    /// Set the progress line of an open ask. Returns false for an unknown id, a message that
+    /// is no ask, or an ask that has ended.
+    pub fn set_progress(&self, id: Uuid, text: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "UPDATE messages SET progress = ?2
+             WHERE id = ?1 AND state IN ('queued', 'delivered', 'read')",
+            params![id.to_string(), text],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// The ask `to` is answering: the latest one sent to it that it has read and not answered.
+    pub fn answering(&self, to: &str) -> Result<Option<Uuid>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM messages WHERE to_endpoint = ?1 AND state = 'read'
+                 ORDER BY seq DESC LIMIT 1",
+                params![to],
+                |r| r.get(0),
+            )
+            .optional()?;
+        id.map(|s| {
+            s.parse()
+                .map_err(|e: uuid::Error| StoreError::Invalid(e.to_string()))
+        })
+        .transpose()
+    }
+
     /// The asks `from` sent on `thread`, oldest first.
     pub fn asks_from(&self, thread: Uuid, from: &str) -> Result<Vec<StoredMessage>> {
         Ok(self
@@ -1053,7 +1087,7 @@ fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<Strin
 }
 
 /// The columns [`message_row`] reads, in its order.
-const COLUMNS: &str = "envelope, to_endpoint, read_at, state";
+const COLUMNS: &str = "envelope, to_endpoint, read_at, state, progress";
 
 /// The SET clause that moves an ask still before `read` to `read` (DESIGN.md section 5.1).
 const READ_STATE: &str = "state = CASE WHEN state IN ('queued', 'delivered') THEN 'read' ELSE state END";
@@ -1063,6 +1097,7 @@ struct MessageRow {
     to_endpoint: String,
     read_at: Option<String>,
     state: Option<String>,
+    progress: Option<String>,
 }
 
 fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
@@ -1071,6 +1106,7 @@ fn message_row(row: &Row<'_>) -> rusqlite::Result<MessageRow> {
         to_endpoint: row.get(1)?,
         read_at: row.get(2)?,
         state: row.get(3)?,
+        progress: row.get(4)?,
     })
 }
 
@@ -1084,6 +1120,7 @@ fn decode(r: MessageRow) -> Result<StoredMessage> {
             .map(|s| s.parse())
             .transpose()
             .map_err(|e: comos_proto::ProtoError| StoreError::Invalid(e.to_string()))?,
+        progress: r.progress,
     })
 }
 
@@ -1359,6 +1396,30 @@ mod tests {
         s.insert(&other.error(ep("z.p.1"), "wake_failed", "no"), "x.p.1")
             .expect("error");
         assert_eq!(state(&s, other.id), Some(AskState::Failed));
+    }
+
+    #[test]
+    fn progress_is_kept_on_an_open_ask_and_answering_finds_the_ask_being_worked_on() {
+        let mut s = Store::open_in_memory().expect("open");
+        let older = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q1");
+        let newer = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Ask, "q2");
+        let tell = Envelope::new(ep("x.p.1"), ep("y.p.1"), MessageKind::Tell, "t");
+        for e in [&older, &newer, &tell] {
+            s.insert(e, "y.p.1").expect("insert");
+        }
+        assert_eq!(s.answering("y.p.1").expect("q"), None, "nothing read yet");
+        s.take_unread("y.p.1", None, now()).expect("take");
+        assert_eq!(s.answering("y.p.1").expect("q"), Some(newer.id));
+
+        assert!(s.set_progress(newer.id, "half way").expect("set"));
+        assert!(!s.set_progress(tell.id, "x").expect("a tell has none"));
+        let m = s.message(newer.id).expect("q").expect("stored");
+        assert_eq!(m.progress.as_deref(), Some("half way"));
+
+        s.insert(&newer.reply(ep("y.p.1"), "a"), "x.p.1")
+            .expect("reply");
+        assert!(!s.set_progress(newer.id, "late").expect("ended"));
+        assert_eq!(s.answering("y.p.1").expect("q"), Some(older.id));
     }
 
     #[test]

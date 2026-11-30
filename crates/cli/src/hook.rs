@@ -286,7 +286,8 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
     if asks > 0 {
         out.push_str(
             "\nAnswer each ask with the comos_reply tool, arguments message_id (the id above) and \
-             text (your answer): the sender is waiting for it. A tell, reply or error needs no \
+             text (your answer): the sender is waiting for it. On a long one, comos_progress \
+             (message_id, one line) tells it how far you are. A tell, reply or error needs no \
              answer.",
         );
     }

@@ -50,7 +50,7 @@ fn check(r: &Value, rounds: u64) {
     // The tool list is in every session's context: 8819 bytes and 5073 description
     // characters before it was tightened.
     let list = &r["tools_list"];
-    assert_eq!(list["tools"].as_u64(), Some(16), "{r}");
+    assert_eq!(list["tools"].as_u64(), Some(17), "{r}");
     assert!(list["description_chars"].as_u64() < Some(2600), "{r}");
     assert!(list["bytes"].as_u64() < Some(6400), "{r}");
     // Budgets (DESIGN.md section 16.1). Before the results were made lean, the same calls

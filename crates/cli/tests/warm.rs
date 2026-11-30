@@ -43,6 +43,12 @@ fn claude_script(dir: &Path, home: &Path, persistent: &str) -> PathBuf {
           printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_send\",\"arguments\":{\"to\":\"pi.w.1\",\"text\":\"relayed\"}}}" >&3
           until grep -q "\"id\":$id" "$out"; do sleep 0.05; done ;;
         esac
+        case "$line" in *report-progress*)
+          id=$((n+200))
+          printf '%s\n' "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"comos_progress\",\"arguments\":{\"text\":\"half way\"}}}" >&3
+          until grep -q "\"id\":$id" "$out"; do sleep 0.05; done
+          until [ -e "$DIR/progress-gate" ]; do sleep 0.05; done ;;
+        esac
         case "$line" in *use-tools*)
           verdicts=""
           for tool in Bash mcp__comos__comos_peers; do
@@ -274,6 +280,30 @@ fn the_next_ask_goes_to_the_same_warm_process() {
     until("the warm process group to end with the daemon", || {
         !alive(&group)
     });
+}
+
+#[test]
+fn a_warm_answerer_reports_progress_on_the_ask_it_answers() {
+    let mut s = setup("serve", "");
+    let first = ask(&mut s.asker, "claude", "one");
+    let endpoint = first["from"].as_str().expect("from").to_owned();
+    let sent = s.asker.tool(
+        "comos_ask",
+        json!({ "to": endpoint, "text": "report-progress" }),
+    );
+    let thread = sent["thread"].clone();
+    let peek = |m: &mut Mcp| m.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }));
+    // Its comos server names no ask: the one its current turn answers is meant.
+    until("the progress line", || {
+        peek(&mut s.asker)["progress"] == json!("half way")
+    });
+    assert_eq!(peek(&mut s.asker)["state"], json!("read"));
+    let gate = s.log.parent().expect("dir").join("progress-gate");
+    std::fs::write(gate, "").expect("gate");
+    let back = s
+        .asker
+        .tool("comos_wait", json!({ "thread": thread, "timeout_s": 50 }));
+    assert_eq!(warm(&back["messages"][0]).1, 2, "{back}");
 }
 
 #[test]

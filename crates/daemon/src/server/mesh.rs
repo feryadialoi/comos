@@ -407,6 +407,10 @@ impl Daemon {
         {
             let _ = store.set_state(id, s);
         }
+        if let Some(p) = req["progress"].as_str() {
+            let p: String = p.chars().take(super::exchange::PROGRESS_MAX).collect();
+            let _ = store.set_progress(id, &p);
+        }
         json!({ "ok": true })
     }
 

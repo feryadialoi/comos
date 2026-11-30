@@ -17,7 +17,7 @@ const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
 const INSTRUCTIONS: &str = "ComOS connects you to other coding agents (claude, codex, agy, opencode, pi). \
 comos_peers shows who is live; comos_ask asks one (wait_s returns the reply in the same call, else comos_wait \
-on the thread); comos_inbox or comos_wait read your mail; comos_reply answers an ask. \
+on the thread); comos_inbox or comos_wait read your mail; comos_reply answers an ask, comos_progress reports on a long one. \
 Paired machines are reached by host: pi@@vps asks a pi on host vps. Where a host lets this one \
 control its workers, comos_spawn takes host, its workers are named <worker>@<host>, and a tool \
 given one of their tasks or request_ids takes that host too. \
@@ -262,6 +262,10 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
             });
             state.call_as("reply", p).await
         }
+        "comos_progress" => {
+            let p = json!({ "message_id": args.get("message_id"), "text": str_arg(&args, "text")? });
+            state.call_as("progress", p).await
+        }
         "comos_wait" => {
             let timeout = args.get("timeout_s").and_then(Value::as_u64).unwrap_or(30);
             let p = json!({ "thread": args.get("thread"), "timeout_s": timeout });
@@ -336,8 +340,10 @@ fn lean_mail(v: &Value, out: &mut Value) {
         out["messages"] = msgs.iter().map(lean_message).collect();
     }
     // Where the caller's open ask on the thread is (DESIGN.md section 5.1).
-    if let Some(x) = v.get("state") {
-        out["state"] = x.clone();
+    for k in ["state", "progress"] {
+        if let Some(x) = v.get(k) {
+            out[k] = x.clone();
+        }
     }
 }
 
@@ -392,6 +398,7 @@ fn lean(tool: &str, mut v: Value) -> Value {
             v = out;
         }
         "comos_reply" => v = json!({ "id": v["id"] }),
+        "comos_progress" => v = json!({}),
         "comos_peers" => {
             if let Some(peers) = v.as_array_mut() {
                 for p in peers {
@@ -465,7 +472,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Block up to timeout_s (max 50, default 30) for unread messages to you, on one thread if given; marks them read. pending=true: nothing yet (state: where your ask is), call again.",
+            "Block up to timeout_s (max 50, default 30) for unread messages to you, on one thread if given; marks them read. pending=true: nothing yet (state and progress: where your ask is), call again.",
             json!({ "thread": s(), "timeout_s": secs() }),
             &[],
         ),
@@ -475,6 +482,12 @@ fn tools() -> Value {
             "Answer a message sent to you; it goes to the sender on the same thread.",
             json!({ "message_id": s(), "text": s() }),
             &["message_id", "text"],
+        ),
+        tool(
+            "comos_progress",
+            "While answering a long ask: one line on how far you are, shown to the asker waiting on it. Not mail.",
+            json!({ "message_id": text("Default: the ask you are answering."), "text": s() }),
+            &["text"],
         ),
         tool(
             "comos_spawn",

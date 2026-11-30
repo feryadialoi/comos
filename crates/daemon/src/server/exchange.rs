@@ -6,6 +6,18 @@ use comos_store::StoredMessage;
 
 use super::*;
 
+/// Longest progress line kept, in characters.
+pub(super) const PROGRESS_MAX: usize = 200;
+
+#[derive(Deserialize)]
+pub(super) struct ProgressParams {
+    #[serde(rename = "as")]
+    caller: String,
+    /// Default: the ask the caller is answering.
+    message_id: Option<Uuid>,
+    text: String,
+}
+
 impl Daemon {
     /// What a waiter on `thread` learns about its asks there that are still open: their
     /// `state`, for one ask (DESIGN.md section 5.1).
@@ -22,8 +34,44 @@ impl Daemon {
         let mut out = serde_json::Map::new();
         if let [one] = open.as_slice() {
             out.insert("state".into(), json!(one.state));
+            if let Some(p) = &one.progress {
+                out.insert("progress".into(), json!(p));
+            }
         }
         Ok(out)
+    }
+
+    /// `comos_progress`: the answerer's latest line on an ask it is working on (DESIGN.md
+    /// section 5.1). Not mail: it wakes nobody and ends no wait.
+    pub(super) fn progress(self: &Arc<Self>, p: ProgressParams) -> RpcResult {
+        let text: String = p.text.trim().chars().take(PROGRESS_MAX).collect();
+        let ask = {
+            let store = self.store();
+            self.check_caller(&store, &p.caller)?;
+            let id = match p.message_id {
+                Some(id) => id,
+                None => store.answering(&p.caller).map_err(store_err)?.ok_or_else(|| {
+                    RpcError::app("no_open_ask", "you are answering no ask; give message_id")
+                })?,
+            };
+            let ask = store
+                .message(id)
+                .map_err(store_err)?
+                .filter(|m| m.envelope.kind == MessageKind::Ask)
+                .ok_or_else(|| RpcError::app("unknown_message", format!("no ask {id}")))?;
+            if ask.to_endpoint != p.caller {
+                return Err(RpcError::app(
+                    "not_addressed_to_you",
+                    format!("ask {id} was sent to {}", ask.to_endpoint),
+                ));
+            }
+            if !store.set_progress(id, &text).map_err(store_err)? {
+                return Err(RpcError::app("expired", format!("ask {id} has ended")));
+            }
+            ask.envelope
+        };
+        self.receipt(&ask, None, Some(&text));
+        Ok(json!({ "id": ask.id }))
     }
 
     /// The target took these messages (a wait, an inbox, a nudge): an ask among them that came

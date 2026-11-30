@@ -644,6 +644,11 @@ fn an_ask_on_a_paired_host_reports_its_state_back_by_receipt() {
     let got = b.tool("comos_inbox", json!({}));
     let ask_id = got["messages"][0]["id"].clone();
     until("the read receipt", 20, || peek(&mut a)["state"] == json!("read"));
+    // Progress travels the same way.
+    b.tool("comos_progress", json!({ "text": "on it" }));
+    until("the progress receipt", 20, || {
+        peek(&mut a)["progress"] == json!("on it")
+    });
     assert_eq!(a.tool("comos_inbox", json!({})), json!({ "pending": true }));
 
     b.tool("comos_reply", json!({ "message_id": ask_id, "text": "a" }));
