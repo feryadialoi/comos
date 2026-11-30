@@ -52,7 +52,11 @@ jobs:
       - name: Build
         env:
           CARGO_INCREMENTAL: "0"
-        run: cargo build --locked --release --bin comos --target ${{ matrix.target }}
+        run: |
+          # What `comos --version` reports: the release's name (the tag below) and its commit.
+          export COMOS_BUILD="build-${{ github.run_number }} ${GITHUB_SHA::7}"
+          echo "comos $COMOS_BUILD"
+          cargo build --locked --release --bin comos --target ${{ matrix.target }}
       - name: Package
         run: |
           dir=target/${{ matrix.target }}/release

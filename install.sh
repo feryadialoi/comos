@@ -131,7 +131,7 @@ elif ! download; then
     build
 fi
 [ -x "$BIN" ] || die "no comos at $BIN"
-say "installed $BIN"
+say "installed $BIN ($("$BIN" --version 2>/dev/null || echo "version unknown"))"
 case ":$PATH:" in
     *":$(dirname "$BIN"):"*) ;;
     *) say "note: $(dirname "$BIN") is not on PATH; add it to use comos from a shell" ;;

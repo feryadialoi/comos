@@ -14,10 +14,17 @@ use comos_daemon::{Client, Paths};
 use comos_proto::{Address, AgentKind};
 use serde_json::{Value, json};
 
+/// The release this binary is, as the GitHub release names it, and its commit: the release
+/// pipeline sets `COMOS_BUILD` (`build-<run> <commit>`). A local build is `dev`.
+const VERSION: &str = match option_env!("COMOS_BUILD") {
+    Some(build) => build,
+    None => "dev",
+};
+
 #[derive(Parser)]
 #[command(
     name = "comos",
-    version,
+    version = VERSION,
     about = "Messaging, orchestration and control mesh for coding agents"
 )]
 struct Cli {
