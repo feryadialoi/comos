@@ -1037,7 +1037,7 @@ mod tests {
             let edit = |path: &str| eval("File", &json!({ "Path": path, field: "x" }).to_string());
             assert_eq!(rule(edit(inside)), "edit_in_cwd", "{field}");
             assert_ask(edit("/opt/homebrew/lib/x.py"));
-            assert_ask(edit("/tmp/notes.txt"));
+            assert_ask(edit("/Users/tester/notes.txt"));
         }
         // A tool named as an edit is one whatever it carries, and so is a detail cut short.
         assert_ask(eval("Write", &json!({ "file_path": "/opt/homebrew/x" }).to_string()));
@@ -1101,7 +1101,7 @@ mod tests {
         assert_allow(eval("fileChange", &files(&[inside])));
         assert_allow(eval("fileChange", &files(&[inside, "/Users/tester/Project/comos/.comos/worktrees/w1/b.rs"])));
         assert_ask(eval("fileChange", &files(&[inside, outside])));
-        assert_ask(eval("fileChange", &files(&[inside, "/tmp/outside/b.txt"])));
+        assert_ask(eval("fileChange", &files(&[inside, "/Users/tester/outside/b.txt"])));
         assert_ask(eval(
             "fileChange",
             &json!({ "changes": [{ "kind": "update", "path": inside }, { "kind": "move_target", "path": outside }] }).to_string(),
