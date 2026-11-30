@@ -272,20 +272,19 @@ fn once_draws_the_workers_and_what_waits() {
         );
         line_with(&frame, "[ ] switch · esc all ─╮");
         line_with(&frame, "1 workers live · 0 waiting on you · 1.2k tokens │");
-        line_with(&frame, &format!("╭─ › π {other} · claude-haiku-5-5 "));
+        // Its card in the graph, and the panel on it.
+        line_with(&frame, &format!("╭› π {other} ─"));
+        line_with(&frame, &format!("╭─ π {other} ─"));
         let short = &built[built.len() - 8..];
         let state = line_with(&frame, &format!("task {short} Build the site"));
         assert!(state.contains("✓ done"), "{state}");
         line_with(&frame, "│ now bash make site ");
-        line_with(&frame, "│ check echo site is fine · ok: site is fine ");
+        line_with(&frame, "│ check echo site is f");
+        line_with(&frame, " · ok: site is fine ");
         line_with(&frame, "· no worktree ");
-        let call = line_with(&frame, "  tool          π ");
-        assert!(
-            call.contains(&other) && call.contains("claude-haiku-5-5"),
-            "{call}"
-        );
-        assert!(call.contains("bash make"), "{call}");
-        line_with(&frame, "  check ok      π ");
+        line_with(&frame, "│ recent ");
+        line_with(&frame, " tool bash make site ");
+        line_with(&frame, " check ok site is fine ");
         line_with(&frame, "[ ] switch · esc all · q");
         for hidden in [&lead, &helper, "cargo test", "make proj", "git push"] {
             assert!(!frame.contains(hidden), "{hidden} in {name}:\n{frame}");
@@ -297,15 +296,22 @@ fn once_draws_the_workers_and_what_waits() {
     println!("{frame}");
     line_with(&frame, "─ focus: • human · 1 of 2 ");
     line_with(&frame, "2 workers live · 1 waiting on you · 1.2k tokens │");
-    line_with(&frame, &format!("╭─ › ✻ {lead} · claude-opus-9-test "));
-    // The helper is a step in under the lead, which is what says who spawned it.
-    line_with(&frame, &format!("│ └─ ╭─ π {helper} · claude-haiku-5-5 "));
+    // The lead's card, the helper it spawned under it, and the panel on the lead.
+    let rows: Vec<&str> = frame.lines().collect();
+    let card = |title: &str| {
+        rows.iter()
+            .position(|l| l.contains(title))
+            .unwrap_or_else(|| panic!("no {title:?} in\n{frame}"))
+    };
+    assert!(card(&format!("╭› ✻ {lead} ─")) < card(&format!("╭─ π {helper} ─")), "{frame}");
+    line_with(&frame, &format!("╭─ ✻ {lead} ─"));
     assert!(!frame.contains(" · under "), "{frame}");
     line_with(&frame, "│ git push origin main ");
     line_with(&frame, "│ held: matched hold rule:");
-    line_with(&frame, "│ now bash make proj ");
-    line_with(&frame, "  tool          ✻ ");
-    line_with(&frame, "  ask           ✻ ");
+    // The helper's card says what it does now.
+    line_with(&frame, "│ bash make proj ");
+    line_with(&frame, " tool Bash cargo test ");
+    line_with(&frame, " ask git push origin main ");
     for hidden in [other.as_str(), &boss.name, "make site", "site is fine"] {
         assert!(!frame.contains(hidden), "{hidden} in\n{frame}");
     }

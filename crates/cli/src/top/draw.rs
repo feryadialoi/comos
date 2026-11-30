@@ -21,8 +21,8 @@ use crate::events::{self, fit, model_name, one_line};
 /// Event lines the open detail card asks for.
 const DETAIL_LINES: usize = 8;
 /// The graph's narrowest and widest cards.
-const CARD_MIN: usize = 24;
-const CARD_MAX: usize = 40;
+pub(super) const CARD_MIN: usize = 24;
+pub(super) const CARD_MAX: usize = 40;
 /// Columns of a tree row's state, `⏸ waiting on you 12m05s`.
 const STATE_WIDTH: usize = 23;
 const TOKENS_WIDTH: usize = 7;
@@ -147,7 +147,7 @@ pub(super) fn put(buf: &mut Buffer, area: Rect, row: u16, text: &Line) {
 /// How tall the whole frame is at `width` columns when nothing has to be cut or scrolled.
 pub fn natural_height(app: &App, width: u16, now: i64) -> u16 {
     if app.focus.is_some() {
-        return focus::natural_height(app, width);
+        return focus::natural_height(app, width, now);
     }
     let approval = if app.card_approval().is_some() {
         layout::APPROVAL_HEIGHT
@@ -853,15 +853,60 @@ fn graph_of(app: &App, now: i64) -> layout::Graph {
     layout::graph(&app.tree, &app.collapsed, width, &handed)
 }
 
+/// What one graph card shows: its title, border and three lines, and what goes dimmed after
+/// the first line where there is room.
+pub(super) struct Face {
+    pub title: String,
+    pub border: Style,
+    pub lines: [(String, Style); 3],
+    pub total: String,
+}
+
 fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     let graph = graph_of(app, now);
+    let face = |node: usize| {
+        let node_id = &app.tree.nodes[node].id;
+        let name = node_id.name();
+        let is_selected = app.selected.as_ref() == Some(node_id);
+        let waits = matches!(node_id, NodeId::Worker(_)) && app.waits(name)
+            || app.collapsed.contains(node_id) && app.rollup(node).waiting > 0;
+        let fold = match app.collapsed.contains(node_id) {
+            true => "▸ ",
+            false => "",
+        };
+        let (lines, total) = card_lines(app, node, now);
+        Face {
+            title: format!("{fold}{}", one_line(name)),
+            border: border_style(waits, is_selected),
+            lines,
+            total,
+        }
+    };
+    paint_graph(buf, area, &app.tree, &graph, app.selected.as_ref(), &face);
+}
+
+/// A card's border: amber while it waits on you, bold when selected.
+pub(super) fn border_style(waits: bool, selected: bool) -> Style {
+    match (waits, selected) {
+        (true, true) => amber().add_modifier(Modifier::BOLD),
+        (true, false) => amber(),
+        (false, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+        (false, false) => dim(),
+    }
+}
+
+/// Paint a laid-out graph of `tree`'s cards, scrolled so the selected card shows.
+pub(super) fn paint_graph(
+    buf: &mut Buffer,
+    area: Rect,
+    tree: &super::state::Tree,
+    graph: &layout::Graph,
+    selected: Option<&NodeId>,
+    face: &dyn Fn(usize) -> Face,
+) {
     let (width, height) = (usize::from(area.width), usize::from(area.height));
-    let selected = app
-        .selected
-        .as_ref()
-        .and_then(|id| app.tree.find(id))
-        .and_then(|n| graph.place(n));
-    let (from_x, from_y) = selected.map_or((0, 0), |p| {
+    let chosen = selected.and_then(|id| tree.find(id)).and_then(|n| graph.place(n));
+    let (from_x, from_y) = chosen.map_or((0, 0), |p| {
         (
             layout::pan(p.x, p.width, graph.width, width),
             layout::pan(p.y, CARD_HEIGHT, graph.height, height),
@@ -894,27 +939,17 @@ fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         paint(*x, *y, &cut(text, *room), amber());
     }
     for p in &graph.places {
-        let node = &app.tree.nodes[p.node];
+        let node = &tree.nodes[p.node];
         let name = node.id.name();
-        let is_selected = app.selected.as_ref() == Some(&node.id);
-        let waits = matches!(node.id, NodeId::Worker(_)) && app.waits(name)
-            || app.collapsed.contains(&node.id) && app.rollup(p.node).waiting > 0;
-        let border = match (waits, is_selected) {
-            (true, true) => amber().add_modifier(Modifier::BOLD),
-            (true, false) => amber(),
-            (false, true) => Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
-            (false, false) => dim(),
-        };
+        let Face {
+            title,
+            border,
+            lines,
+            total,
+        } = face(p.node);
         let (glyph, glyph_style) = mark(name);
-        let fold = match app.collapsed.contains(&node.id) {
-            true => "▸ ",
-            false => "",
-        };
-        let lead = if is_selected { "›" } else { "─" };
-        let title = cut(
-            &format!("{fold}{}", one_line(name)),
-            p.width.saturating_sub(7),
-        );
+        let lead = if selected == Some(&node.id) { "›" } else { "─" };
+        let title = cut(&title, p.width.saturating_sub(7));
         let fill = p.width.saturating_sub(columns(&title) + 7);
         paint(p.x, p.y, &format!("╭{lead} "), border);
         paint(p.x + 3, p.y, glyph, glyph_style);
@@ -925,7 +960,6 @@ fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             &format!(" {}╮", "─".repeat(fill)),
             border,
         );
-        let (lines, total) = card_lines(app, p.node, now);
         let after = columns(&lines[0].0);
         for (i, (text, style)) in lines.into_iter().enumerate() {
             let y = p.y + 1 + i;
@@ -1251,7 +1285,8 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
 fn keys(width: usize, focused: bool) -> &'static str {
     let (hints, shortest) = if focused {
         (
-            [
+            vec![
+                "←↑↓→ move · space fold · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ move · a allow · d deny · n note · c cancel · h handover   [ ] switch · esc all · q",
                 "←↑↓→ · a/d/n answer · c cancel · h handover  [ ] switch · esc all · q",
                 "a/d/n · c · h · [ ] switch · esc all · q",
@@ -1260,7 +1295,7 @@ fn keys(width: usize, focused: bool) -> &'static str {
         )
     } else {
         (
-            [
+            vec![
                 "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
                 "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
                 "g/w/t/s/k view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
@@ -1955,7 +1990,7 @@ pub(super) mod tests {
     #[test]
     fn what_a_may_answer_follows_what_each_size_shows() {
         use Sight::{Cut, Hidden, Whole};
-        // 39 columns: more than the approval card has at 60, less than any focused card.
+        // 39 columns: more than the approval card has at 60, less than the focus panel's row.
         let short = "git push --force-with-lease origin main".to_owned();
         let huge = format!("echo {}", "y".repeat(700));
         const SIZES: [(u16, u16); 6] =
@@ -1966,16 +2001,16 @@ pub(super) mod tests {
                 short,
                 [
                     [Cut, Cut, Cut, Whole, Whole, Whole],
-                    [Hidden, Whole, Whole, Hidden, Whole, Whole],
+                    [Whole; 6],
                     [Whole; 6],
                 ],
             ),
-            // At 120 columns a nested focused card has the whole row but for its indent.
+            // The focus panel wraps a held command: whole where all of its rows fit.
             (
                 PUSH.to_owned(),
                 [
                     [Cut, Cut, Cut, Whole, Whole, Whole],
-                    [Hidden, Cut, Cut, Hidden, Whole, Whole],
+                    [Cut, Cut, Whole, Cut, Whole, Whole],
                     [Whole; 6],
                 ],
             ),
@@ -1983,7 +2018,7 @@ pub(super) mod tests {
                 huge,
                 [
                     [Cut; 6],
-                    [Hidden, Cut, Cut, Hidden, Cut, Cut],
+                    [Cut, Cut, Cut, Cut, Cut, Whole],
                     [Cut, Cut, Whole, Cut, Whole, Whole],
                 ],
             ),
@@ -2040,9 +2075,16 @@ pub(super) mod tests {
                         continue;
                     }
                     wholes += 1;
+                    // Beside the graph, the focus panel is what is right of where the two
+                    // cards meet; the graph's text would come between its wrapped lines.
+                    let panel: String = frame
+                        .lines()
+                        .map(|l| l.rsplit_once("││").map_or(l, |(_, right)| right))
+                        .collect::<Vec<_>>()
+                        .join("\n");
                     // Without the borders and spaces, wrapped lines read as one text. The
                     // second cell of a wide character is empty in the text.
-                    let flat: String = frame
+                    let flat: String = panel
                         .chars()
                         .filter(|c| !c.is_whitespace() && !"│╭╮╰╯─".contains(*c))
                         .collect();

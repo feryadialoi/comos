@@ -319,6 +319,15 @@ pub struct Node {
     pub children: Vec<usize>,
 }
 
+/// What focus mode draws: the focused supervisor, its workers under it, and the agents they
+/// asked that are none of them, each under whoever asked it.
+#[derive(Debug, Clone, Default)]
+pub struct FocusTree {
+    pub tree: Tree,
+    /// The nodes that are asked agents, not workers.
+    pub asked: HashSet<usize>,
+}
+
 /// Who supervises whom. Siblings are in the order they were spawned.
 #[derive(Debug, Clone, Default)]
 pub struct Tree {
@@ -578,13 +587,14 @@ pub struct App {
     pub ask_selected: Option<String>,
     pub selected: Option<NodeId>,
     pub collapsed: HashSet<NodeId>,
+    /// What is folded in focus mode, apart from the views': a branch folded there shows whole
+    /// when focused.
+    pub focus_collapsed: HashSet<NodeId>,
     pub detail_open: bool,
     /// The supervisor whose workers are all that shows.
     pub focus: Option<String>,
     /// A name to focus once the workers are read (`--focus`).
     pub wanted_focus: Option<String>,
-    /// Focused cards side by side at the screen's width, for the up and down arrows.
-    pub per_row: usize,
     pub mode: Mode,
     /// What the last frame showed of each request's command or path.
     pub seen: Seen,
@@ -620,10 +630,10 @@ impl App {
             ask_selected: None,
             selected: None,
             collapsed: HashSet::new(),
+            focus_collapsed: HashSet::new(),
             detail_open: true,
             focus: None,
             wanted_focus: None,
-            per_row: 1,
             mode: Mode::Normal,
             seen: Seen::new(),
             reading: None,
@@ -1002,18 +1012,51 @@ impl App {
             .collect()
     }
 
-    /// How many workers are above each of the focused cards, in their order.
-    pub fn focus_depths(&self) -> Vec<usize> {
-        let mut depths: HashMap<&str, usize> = HashMap::new();
-        self.focus_cards()
-            .into_iter()
-            .map(|(worker, parent)| {
-                let above = parent.and_then(|p| depths.get(p));
-                let depth = above.map_or(0, |d| d + 1);
-                depths.insert(&worker.name, depth);
-                depth
-            })
-            .collect()
+    /// The focused subtree as a tree of its own: the supervisor at the top, its workers as
+    /// `focus_cards` orders them, and each agent one of them asked that is none of them.
+    pub fn focus_tree(&self) -> Option<FocusTree> {
+        let root = self.focus_root()?;
+        let mut out = FocusTree::default();
+        let mut at: HashMap<String, usize> = HashMap::new();
+        let add = |tree: &mut Tree, id: NodeId, parent: Option<usize>| {
+            let n = tree.nodes.len();
+            tree.nodes.push(Node {
+                id,
+                parent,
+                children: Vec::new(),
+            });
+            match parent {
+                Some(p) => tree.nodes[p].children.push(n),
+                None => tree.roots.push(n),
+            }
+            n
+        };
+        let top = add(&mut out.tree, self.tree.nodes[root].id.clone(), None);
+        at.insert(self.tree.nodes[root].id.name().to_owned(), top);
+        for (worker, parent) in self.focus_cards() {
+            let up = parent.map_or(top, |p| at[p]);
+            let n = add(&mut out.tree, NodeId::Worker(worker.name.clone()), Some(up));
+            at.insert(worker.name.clone(), n);
+        }
+        // Oldest first, so an asked agent stays where it first showed. One card per agent,
+        // under the first of them that asked it.
+        for ask in self.asks.iter().rev() {
+            let Some(&from) = at.get(&ask.from) else {
+                continue;
+            };
+            if at.contains_key(&ask.to) {
+                continue;
+            }
+            let n = add(&mut out.tree, NodeId::Supervisor(ask.to.clone()), Some(from));
+            at.insert(ask.to.clone(), n);
+            out.asked.insert(n);
+        }
+        Some(out)
+    }
+
+    /// The open asks to `name`, newest first.
+    pub fn asks_to(&self, name: &str) -> Vec<&AskRow> {
+        self.asks.iter().filter(|a| a.to == name).collect()
     }
 
     /// Which supervisor is focused, counted from 1, and how many there are.
@@ -1028,6 +1071,11 @@ impl App {
         let root = std::iter::successors(Some(at), |n| self.tree.nodes[*n].parent).last();
         if let Some(root) = root {
             self.focus = Some(self.tree.nodes[root].id.name().to_owned());
+            self.focus_collapsed.clear();
+            // From the supervisor itself: a worker of it, so the keys have one to act on.
+            if self.selected.as_ref() == Some(&self.tree.nodes[root].id) {
+                self.selected = None;
+            }
             self.keep_selection();
         }
     }
@@ -1074,6 +1122,7 @@ impl App {
         self.focus = Some(self.tree.nodes[root].id.name().to_owned());
         // Nothing selected before is in here, so a waiting card is picked, else the first.
         self.selected = None;
+        self.focus_collapsed.clear();
         self.keep_selection();
     }
 
@@ -1118,11 +1167,10 @@ impl App {
 
     /// The nodes the current view lists, in order.
     fn listed(&self) -> Vec<NodeId> {
-        if self.focus.is_some() {
-            return self
-                .focus_cards()
+        if let Some(focus) = self.focus_tree() {
+            return layout::visible(&focus.tree, &self.focus_collapsed)
                 .into_iter()
-                .map(|(w, _)| NodeId::Worker(w.name.clone()))
+                .map(|n| focus.tree.nodes[n].id.clone())
                 .collect();
         }
         let id = |n: usize| self.tree.nodes[n].id.clone();
@@ -1247,22 +1295,39 @@ impl App {
         }
     }
 
-    /// Left and right go through the focused cards in order, up and down a row of them.
+    /// The arrows move along the focused graph's edges: up to the parent, down to the first
+    /// child, left and right along the layer, across branches too.
     fn focus_arrow(&mut self, key: KeyCode) {
-        match key {
-            KeyCode::Left => self.step(-1),
-            KeyCode::Right => self.step(1),
-            KeyCode::Up | KeyCode::Down => {
-                let listed = self.listed();
-                let at = listed.iter().position(|id| Some(id) == self.selected.as_ref());
-                if let Some(at) = at {
-                    let down = key == KeyCode::Down;
-                    let slots = layout::focus_slots(&self.focus_depths(), self.per_row);
-                    let next = layout::focus_step(&slots, at, down);
-                    self.selected = listed.get(next).cloned();
-                }
+        let Some(focus) = self.focus_tree() else {
+            return;
+        };
+        let tree = &focus.tree;
+        let Some(at) = self.selected.as_ref().and_then(|id| tree.find(id)) else {
+            return;
+        };
+        let node = &tree.nodes[at];
+        let next = match key {
+            KeyCode::Up => node.parent,
+            KeyCode::Down if !self.focus_collapsed.contains(&node.id) => {
+                node.children.first().copied()
             }
-            _ => {}
+            KeyCode::Left | KeyCode::Right => {
+                let depth = |n: usize| {
+                    std::iter::successors(tree.nodes[n].parent, |p| tree.nodes[*p].parent).count()
+                };
+                let layer: Vec<usize> = layout::visible(tree, &self.focus_collapsed)
+                    .into_iter()
+                    .filter(|n| depth(*n) == depth(at))
+                    .collect();
+                let here = layer.iter().position(|n| *n == at);
+                let by = if key == KeyCode::Left { -1 } else { 1 };
+                here.and_then(|h| h.checked_add_signed(by))
+                    .and_then(|i| layer.get(i).copied())
+            }
+            _ => None,
+        };
+        if let Some(n) = next {
+            self.selected = Some(tree.nodes[n].id.clone());
         }
     }
 
@@ -1447,6 +1512,16 @@ impl App {
                 self.keep_selection();
             }
             // The graph needs the arrows to move, so it folds with the space bar.
+            KeyCode::Char(' ') if self.focus.is_some() => {
+                if let Some(focus) = self.focus_tree()
+                    && let Some(at) = self.selected.as_ref().and_then(|id| focus.tree.find(id))
+                {
+                    let node = &focus.tree.nodes[at];
+                    if !self.focus_collapsed.remove(&node.id) && !node.children.is_empty() {
+                        self.focus_collapsed.insert(node.id.clone());
+                    }
+                }
+            }
             KeyCode::Char(' ')
                 if self.focus.is_none() && matches!(self.view, View::Tree | View::Graph) =>
             {
@@ -2180,24 +2255,26 @@ pub mod tests {
     }
 
     #[test]
-    fn focused_arrows_move_between_cards_and_keys_act_on_the_selected_one() {
+    fn focused_arrows_move_along_the_graph_and_keys_act_on_the_selected_one() {
         let mut rows = family();
         rows[1] = running(rows[1].clone(), "task-codex", "busy");
         let mut app = app(rows, vec![approval("r1", "agy.p.w1", "git push")]);
         app.selected = Some(NodeId::Worker("claude.p.w1".into()));
         press(&mut app, KeyCode::Char('f'), 0);
-        app.per_row = 2;
-        // claude / codex / pi / agy, each on a row of its own as they are one subtree
+        // human > claude > (codex, pi > agy): down to the first child, along a layer, up to
+        // the parent, and the supervisor at the top is a node too.
         for (key, on) in [
-            (KeyCode::Right, "codex.p.w1"),
-            (KeyCode::Down, "pi.p.w1"),
+            (KeyCode::Down, "codex.p.w1"),
+            (KeyCode::Right, "pi.p.w1"),
+            (KeyCode::Right, "pi.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
             (KeyCode::Down, "agy.p.w1"),
-            (KeyCode::Left, "pi.p.w1"),
-            (KeyCode::Up, "codex.p.w1"),
+            (KeyCode::Up, "pi.p.w1"),
+            (KeyCode::Left, "codex.p.w1"),
             (KeyCode::Up, "claude.p.w1"),
-            (KeyCode::Up, "claude.p.w1"),
-            (KeyCode::Left, "claude.p.w1"),
+            (KeyCode::Up, "human"),
+            (KeyCode::Up, "human"),
+            (KeyCode::Down, "claude.p.w1"),
         ] {
             press(&mut app, key, 0);
             assert_eq!(selected(&app), on, "{key:?}");
@@ -2208,7 +2285,7 @@ pub mod tests {
         assert_eq!(press(&mut app, KeyCode::Char('c'), 10_000), None);
         assert_eq!(app.mode, Mode::Normal);
 
-        press(&mut app, KeyCode::Right, 0);
+        press(&mut app, KeyCode::Down, 0);
         press(&mut app, KeyCode::Char('c'), 0);
         assert_eq!(
             press(&mut app, KeyCode::Char('y'), 0),
@@ -2225,7 +2302,7 @@ pub mod tests {
                 to: "pi".into()
             })
         );
-        press(&mut app, KeyCode::Down, 0);
+        press(&mut app, KeyCode::Right, 0);
         press(&mut app, KeyCode::Down, 0);
         assert_eq!(
             press(&mut app, KeyCode::Char('d'), 10_000),
