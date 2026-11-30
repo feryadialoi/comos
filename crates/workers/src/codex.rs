@@ -26,6 +26,7 @@ pub struct Codex {
     resume: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
+    mcp_off: Vec<String>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     thread: Option<String>,
@@ -48,6 +49,7 @@ impl Codex {
             resume: spec.resume.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
+            mcp_off: spec.user_mcp.off.clone(),
             next_id: 0,
             pending: HashMap::new(),
             thread: None,
@@ -173,6 +175,9 @@ impl Protocol for Codex {
                 "-c".to_owned(),
                 r#"mcp_servers.comos.default_tools_approval_mode="approve""#.to_owned(),
             ]);
+        }
+        for name in &self.mcp_off {
+            a.extend(["-c".to_owned(), format!("mcp_servers.{name}.enabled=false")]);
         }
         a.push("app-server".to_owned());
         a

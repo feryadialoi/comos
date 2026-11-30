@@ -23,6 +23,7 @@ mod control;
 mod mesh;
 mod nudge;
 mod policy;
+mod user_mcp;
 
 pub use policy::{Subject, subject};
 

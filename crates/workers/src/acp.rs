@@ -34,6 +34,7 @@ pub struct Acp {
     resume: Option<String>,
     can_load: bool,
     mcp: Option<crate::Mcp>,
+    mcp_off: Vec<String>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
@@ -58,6 +59,7 @@ impl Acp {
             resume: spec.resume.clone(),
             can_load: false,
             mcp: spec.mcp.clone(),
+            mcp_off: spec.user_mcp.off.clone(),
             next_id: 0,
             pending: HashMap::new(),
             session: None,
@@ -286,6 +288,22 @@ fn session_model(response: &Value) -> Option<String> {
 impl Protocol for Acp {
     fn args(&self) -> Vec<String> {
         vec!["acp".into()]
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        if self.mcp_off.is_empty() {
+            return Vec::new();
+        }
+        // opencode lays this over its configs. It takes only a whole entry, which replaces the
+        // real one, so a stand-in that is switched off: nothing of the real one is copied.
+        let off = json!({ "type": "local", "command": ["true"], "enabled": false });
+        let servers: serde_json::Map<String, Value> = self
+            .mcp_off
+            .iter()
+            .map(|name| (name.clone(), off.clone()))
+            .collect();
+        let config = json!({ "mcp": servers }).to_string();
+        vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config)]
     }
 
     fn is_busy(&self) -> bool {

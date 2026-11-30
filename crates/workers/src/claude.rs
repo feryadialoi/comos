@@ -23,6 +23,7 @@ pub struct Claude {
     model: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
+    user_mcp: Option<std::path::PathBuf>,
     resume: Option<String>,
     session: Option<String>,
     ready: bool,
@@ -43,6 +44,7 @@ impl Claude {
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
+            user_mcp: spec.user_mcp.config.clone(),
             resume: spec.resume.clone(),
             session: None,
             ready: false,
@@ -148,6 +150,8 @@ impl Protocol for Claude {
             "--replay-user-messages",
             "--permission-prompt-tool",
             "stdio",
+            // None of the user's, plugins' or claude.ai's servers: only those given here.
+            "--strict-mcp-config",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -171,6 +175,9 @@ impl Protocol for Claude {
             }}});
             a.extend(["--mcp-config".into(), cfg.to_string()]);
             a.extend(["--allowedTools".into(), "mcp__comos".into()]);
+        }
+        if let Some(file) = &self.user_mcp {
+            a.extend(["--mcp-config".into(), file.display().to_string()]);
         }
         a
     }

@@ -37,6 +37,10 @@
 //! # when there is one. Killed after 30 s.
 //! command = ["/home/me/bin/comos-notify"]
 //!
+//! [workers]             # DESIGN.md section 9.9
+//! # Workers start none of the MCP servers in the CLI's own config but these (and comos).
+//! mcp = ["memoryos"]
+//!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
@@ -168,10 +172,19 @@ impl Default for DaemonConfig {
     }
 }
 
+/// What workers start with (DESIGN.md section 9.9).
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkersConfig {
+    /// Names of servers in the CLI's own MCP config that workers keep.
+    pub mcp: Vec<String>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub daemon: DaemonConfig,
+    pub workers: WorkersConfig,
     pub mesh: MeshConfig,
     pub notify: NotifyConfig,
     pub policy: PolicyConfig,

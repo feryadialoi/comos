@@ -214,6 +214,19 @@ says which limit and why, and `comos top` shows each worker's depth, which super
 and when focused the usage against the budget. The `comos` CLI run from a worker's own shell acts
 as that worker, not as you.
 
+A worker starts comos and none of the other MCP servers you have configured, which saves their
+processes and the tokens their tools take in every turn. Name the ones workers should keep, as
+your CLI's own MCP config names them:
+
+```toml
+[workers]
+mcp = ["memoryos"]
+```
+
+This is complete for claude (plugin servers and claude.ai connectors are left out too), and for
+codex and opencode as far as the servers are in their config files. pi can only hide the other
+servers' tools, and agy starts all of yours.
+
 A supervisor controls every worker below it, not only the ones it spawned itself: if your worker's
 worker spawned another, you can watch, steer, approve and kill that one too. A worker cannot
 control its siblings or anyone above it.

@@ -42,6 +42,11 @@ impl Paths {
         self.home.join("mesh")
     }
 
+    /// The MCP servers of the user's that a worker keeps, one file per worker.
+    pub fn worker_mcp(&self, worker: &str) -> PathBuf {
+        self.home.join("worker-mcp").join(format!("{worker}.json"))
+    }
+
     pub fn log(&self) -> PathBuf {
         self.home.join("comosd.log")
     }

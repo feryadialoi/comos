@@ -1112,7 +1112,17 @@ impl Daemon {
         // agy and opencode take MCP servers per ACP session; pi needs comos in its own config.
         let attach = self.cfg.wake.attach_mcp
             && (row.kind != AgentKind::Pi || self.cfg.wake.registered.contains(&AgentKind::Pi));
+        let var = |name: &str| std::env::var_os(name);
+        let (user_mcp, missing) = user_mcp::plan(
+            &user_mcp::Env { var: &var },
+            row.kind,
+            std::path::Path::new(&row.cwd),
+            &self.cfg.workers.mcp,
+            &Paths::new(&self.home).worker_mcp(&row.name),
+        )
+        .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
         let spec = Spec {
+            user_mcp,
             name: row.name.clone(),
             kind: row.kind,
             program: self.cfg.program(row.kind),
@@ -1185,6 +1195,14 @@ impl Daemon {
         if orphaned {
             self.stop_tree(&row.name, "comosd");
             self.store().delete_worker(&row.name).map_err(store_err)?;
+        }
+        if !missing.is_empty() {
+            let text = format!(
+                "[workers] mcp names servers {}'s MCP config does not have: {}",
+                row.kind.as_str(),
+                missing.join(", ")
+            );
+            self.event(None, &row.name, "note", json!({ "text": text }));
         }
         let d = self.clone();
         let mut events = handle.events;
@@ -1452,6 +1470,8 @@ impl Daemon {
             );
         }
         eprintln!("comosd: {why}");
+        // It may hold tokens, and the next start writes it again.
+        let _ = std::fs::remove_file(Paths::new(&self.home).worker_mcp(name));
         let _ = self.store().set_worker_exited(name, true);
         self.event_of(
             None,

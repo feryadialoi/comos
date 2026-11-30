@@ -24,6 +24,7 @@ pub struct Pi {
     model: Option<String>,
     effort: Option<String>,
     mcp: bool,
+    mcp_off: Vec<String>,
     turn: Turn,
     next: u64,
     error: Option<String>,
@@ -37,6 +38,7 @@ impl Pi {
             model: spec.model.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.is_some(),
+            mcp_off: spec.user_mcp.off.clone(),
             turn: Turn::default(),
             next: 0,
             error: None,
@@ -78,6 +80,19 @@ impl Protocol for Pi {
         if self.mcp {
             // comos comes from ~/.pi/agent/mcp.json; pi settings may switch MCP off.
             a.extend(["-e".to_owned(), "builtin:mcp".to_owned()]);
+        }
+        if !self.mcp_off.is_empty() {
+            // pi has no way to leave a server out of one run, only its tools: it still
+            // connects. A tool's name has `_` for whatever else is in its server's.
+            let tools: Vec<String> = self
+                .mcp_off
+                .iter()
+                .map(|name| {
+                    let name = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+                    format!("mcp__{name}__*")
+                })
+                .collect();
+            a.extend(["--exclude-tools".to_owned(), tools.join(",")]);
         }
         a
     }
