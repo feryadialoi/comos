@@ -428,6 +428,16 @@ fn abs_path_regex() -> &'static Regex {
 
 /// Extract absolute paths (including `~/...`, `$HOME/...`, `${HOME}/...`) from a shell command.
 fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
+    extract_shell_absolute_paths_with(cmd, &top_level_exists)
+}
+
+/// Whether `/<name>` exists on this machine: one metadata call.
+fn top_level_exists(name: &str) -> bool {
+    std::fs::symlink_metadata(Path::new("/").join(name)).is_ok()
+}
+
+/// [`extract_shell_absolute_paths`], with `top_level` saying whether `/<name>` exists.
+fn extract_shell_absolute_paths_with(cmd: &str, top_level: &dyn Fn(&str) -> bool) -> Vec<String> {
     // Heredoc bodies are not shell: their quotes would throw the word split off for every line
     // after them. They are scanned for paths as plain text, since a script can open what it
     // names; only the shell lines lose their scripts and patterns.
@@ -447,19 +457,32 @@ fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
         .collect();
     // A body is code, where `/` divides and `//!`, `///` and `/*` open comments: only what
     // looks like a path counts there.
-    paths.extend(tokens(&bodies.join("\n")).into_iter().filter(|p| looks_like_a_path(p)));
+    let in_bodies = tokens(&bodies.join("\n"));
+    paths.extend(in_bodies.iter().filter_map(|t| body_path(t, top_level)));
     paths
 }
 
-/// Whether a token of a heredoc body is a path and not an operator or a comment marker: `/`,
-/// `~/`, `$HOME/` or `${HOME}/`, then a path segment that starts with a name character
-/// (`/etc/hosts`, `~/.ssh/id_rsa`). `/`, `//!`, `///`, `/*` and `/=` are not.
-fn looks_like_a_path(token: &str) -> bool {
+/// The path a token of a heredoc body names, or `None` for an operator or a comment marker.
+/// A path is `/`, `~/`, `$HOME/` or `${HOME}/`, then a segment that starts with a name
+/// character (`/etc/hosts`, `~/.ssh/id_rsa`); `/`, `//!`, `///`, `/*` and `/=` are none.
+/// Two or more slashes before a name are a path too (`//etc/hosts` opens `/etc/hosts`) when
+/// the first segment is a top-level directory here, as `top_level` says, and a comment
+/// (`//TODO`) otherwise.
+fn body_path(token: &str, top_level: &dyn Fn(&str) -> bool) -> Option<String> {
+    let named = |rest: &str| {
+        rest.chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    };
+    if let Some(rest) = token.strip_prefix("//") {
+        let rest = rest.trim_start_matches('/');
+        let first = rest.split('/').next().unwrap_or("");
+        return (named(rest) && top_level(first)).then(|| format!("/{rest}"));
+    }
     let rest = ["${HOME}/", "$HOME/", "~/", "/"]
         .iter()
-        .find_map(|prefix| token.strip_prefix(prefix));
-    rest.and_then(|r| r.chars().next())
-        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        .find_map(|prefix| token.strip_prefix(prefix))?;
+    named(rest).then(|| token.to_owned())
 }
 
 /// The command with the words that are patterns rather than paths taken out: a sed or awk
@@ -892,6 +915,38 @@ mod tests {
         assert_ask(eval_bash("cd / && rm -rf *"));
         assert_ask(eval_bash("python3 - <<'EOF'\nx = a / b\nEOF\nls /"));
         assert_ask(eval_bash("ls / <<'EOF'\n//! doc\nEOF"));
+    }
+
+    /// `//etc/hosts` opens `/etc/hosts`; `//TODO` is a comment. What tells them apart is
+    /// whether the first segment is a top-level directory, here a machine with `etc` and `usr`.
+    #[test]
+    fn doubled_slashes_in_a_heredoc_body_are_a_path_under_a_top_level_directory() {
+        let top_level = |name: &str| matches!(name, "etc" | "usr");
+        let path = |token: &str| body_path(token, &top_level);
+        assert_eq!(path("//etc/hosts").as_deref(), Some("/etc/hosts"));
+        assert_eq!(path("///usr/local/x").as_deref(), Some("/usr/local/x"));
+        assert_eq!(path("//etc").as_deref(), Some("/etc"));
+        for comment in ["//TODO", "//!", "///", "//", "//todo/later", "//etcetera", "//=", "//*"] {
+            assert_eq!(path(comment), None, "{comment}");
+        }
+        // One slash, or a home prefix, needs no lookup.
+        assert_eq!(path("/opt/x").as_deref(), Some("/opt/x"));
+        assert_eq!(path("~/.ssh/id_rsa").as_deref(), Some("~/.ssh/id_rsa"));
+        for code in ["/", "/=", "/*", "~", "$HOME"] {
+            assert_eq!(path(code), None, "{code}");
+        }
+
+        let paths = |cmd: &str| extract_shell_absolute_paths_with(cmd, &top_level);
+        let body = |code: &str| paths(&format!("python3 - <<'EOF'\n{code}\nEOF"));
+        assert_eq!(body("open('//etc/hosts', 'w')"), ["/etc/hosts"]);
+        assert_eq!(body("//TODO later\n//! doc\n/// text\nopen('///usr/local/x')"), ["/usr/local/x"]);
+        assert!(body("//TODO later\n//! doc\n/// text\nx = a / b").is_empty());
+        // The path it names is then judged like any other.
+        for (raw, held) in [("/etc/hosts", true), ("/usr/local/x", false)] {
+            let outside = !is_allowed_system_path(raw, Some(test_home()))
+                && !path_inside_cwd(test_cwd(), raw, Some(test_home()));
+            assert_eq!(outside, held, "{raw}");
+        }
     }
 
     #[test]

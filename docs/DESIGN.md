@@ -725,5 +725,8 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   a script could open, and took a lone `/` (a division, `'/'`) and comment markers (`//!`,
   `///`, `/*`) for paths outside the worktree, holding harmless edits. In a body a token is now
   a path only when it looks like one: `/`, `~/` or `$HOME/` followed by a segment that starts
-  with a name character (`/etc/hosts`, `~/.ssh/id_rsa`), which is still held. On a shell line a
-  lone `/` stays a path, so `cd / && rm -rf *` is held.
+  with a name character (`/etc/hosts`, `~/.ssh/id_rsa`), which is still held. Two or more
+  slashes before a name are a path as well when the first segment is a top-level directory of
+  this machine (one metadata call on `/<segment>`): `//etc/hosts` is held as `/etc/hosts`,
+  while `//TODO` is a comment. On a shell line a lone `/` stays a path, so `cd / && rm -rf *`
+  is held.
