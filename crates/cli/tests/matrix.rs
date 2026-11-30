@@ -358,7 +358,7 @@ fn named_endpoint_resumes_its_session() {
     }
     let passed = results.iter().filter(|r| r.1).count();
     eprintln!("\nresume: {passed}/{} kinds passed", results.len());
-    if passed != results.len() {
+    if passed != results.len() || std::env::var_os("COMOS_MATRIX_KEEP").is_some() {
         eprintln!("kept {} for inspection", dir.keep().display());
     }
     assert_eq!(passed, results.len());
