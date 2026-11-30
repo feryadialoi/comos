@@ -200,12 +200,28 @@ impl Default for MetricsConfig {
     }
 }
 
-/// What workers start with (DESIGN.md section 9.9).
-#[derive(Debug, Clone, Default, Deserialize)]
+/// What workers start with (DESIGN.md section 9.9), and how their tasks are kept going.
+#[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkersConfig {
     /// Names of servers in the CLI's own MCP config that workers keep.
     pub mcp: Vec<String>,
+    /// A turn that failed on the API or the network for a moment is tried again after each of
+    /// these pauses in turn; `[]` fails the task at once.
+    pub retry_delays_s: Vec<u64>,
+    /// A worker whose context is past this many tokens gets a warning with each dispatch:
+    /// every turn pays to read all of it. `0` never warns.
+    pub context_warn_tokens: u64,
+}
+
+impl Default for WorkersConfig {
+    fn default() -> Self {
+        WorkersConfig {
+            mcp: Vec::new(),
+            retry_delays_s: vec![30, 60, 120],
+            context_warn_tokens: 150_000,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
