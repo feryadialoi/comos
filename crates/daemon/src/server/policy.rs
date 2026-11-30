@@ -274,8 +274,9 @@ fn decide_shell(cwd: &Path, detail: &str, hold: &[Regex], home: Option<&Path>) -
         Ok(c) => c,
         Err(why) => return Decision::Ask(why),
     };
+    let runs = hold_text(&cmd);
     for re in hold {
-        if re.is_match(&cmd) {
+        if re.is_match(&runs) {
             return Decision::Ask(format!("matched hold rule: {}", re.as_str()));
         }
     }
@@ -439,6 +440,80 @@ fn extract_command(detail: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
+/// The text `[policy] hold` rules are matched against: the shell a command runs, not the data
+/// it carries. Quoted text with spaces in it (a commit message, `python -c` code, an `echo`) and
+/// patterns (a grep pattern, a sed script) are left out, and so are heredoc bodies, which are
+/// data or code for another program, and paths in a temp directory, which is scratch space
+/// (`rm -rf /tmp/w1-probe` is not held). Text a shell runs stays: the script of `sh -c` or
+/// `eval`, a heredoc fed to a shell, a `$(...)` or backquoted command, and a quoted absolute
+/// path.
+fn hold_text(cmd: &str) -> String {
+    let (shell, bodies) = split_heredocs(cmd);
+    let mut out = String::new();
+    let mut nested: Vec<String> = Vec::new();
+    // Whether the current simple command runs a shell or `eval`, which runs its quoted text.
+    let mut runs_shell = false;
+    for word in script_free_words(&shell) {
+        match word {
+            Word::Separator(c) => {
+                out.push(c);
+                out.push(' ');
+                runs_shell = false;
+            }
+            Word::Text(w) => {
+                runs_shell |= is_shell(&w) || w == "eval";
+                if is_scratch_path(&w) {
+                    continue;
+                }
+                let data = w.contains(char::is_whitespace)
+                    && !w.starts_with(['/', '~', '$'])
+                    && !w.contains("$(")
+                    && !w.contains('`');
+                if !data {
+                    out.push_str(&w);
+                    out.push(' ');
+                } else if runs_shell {
+                    nested.push(w);
+                }
+            }
+        }
+    }
+    for (opener, body) in bodies {
+        let fed_to_shell = script_free_words(&opener)
+            .iter()
+            .any(|w| matches!(w, Word::Text(t) if is_shell(t)));
+        if fed_to_shell {
+            nested.push(body);
+        }
+    }
+    for text in nested {
+        out.push('\n');
+        out.push_str(&hold_text(&text));
+    }
+    out
+}
+
+/// Whether a word is a path in a temp directory, below a name of its own: `/tmp/w1-probe` and
+/// what is under it, but not `/tmp` itself, `/tmp/*`, a `..` that climbs out, or a link that
+/// leads out.
+fn is_scratch_path(word: &str) -> bool {
+    if !word.starts_with('/') {
+        return false;
+    }
+    let path = lexical_normalize(Path::new(word));
+    TEMP_DIRS.iter().any(|dir| {
+        path.strip_prefix(dir).ok().and_then(|rest| rest.components().next()).is_some_and(|first| {
+            !first.as_os_str().to_string_lossy().contains(['*', '?', '['])
+        })
+    }) && is_in_temp_dir(&path)
+}
+
+/// Whether a command word is a shell (`sh`, `/bin/bash`, `zsh` and the like).
+fn is_shell(word: &str) -> bool {
+    let name = word.rsplit('/').next().unwrap_or(word);
+    matches!(name, "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish")
+}
+
 fn url_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -487,29 +562,30 @@ fn extract_shell_absolute_paths_with(cmd: &str, top_level: &dyn Fn(&str) -> bool
         .collect();
     // A body is code, where `/` divides and `//!`, `///` and `/*` open comments: only what
     // looks like a path counts there.
+    let bodies: Vec<&str> = bodies.iter().map(|(_, body)| body.as_str()).collect();
     let in_bodies = tokens(&bodies.join("\n"));
     paths.extend(in_bodies.iter().filter_map(|t| body_path(t, top_level)));
     paths
 }
 
-/// The path a token of a heredoc body names, or `None` for an operator or a comment marker.
-/// A path is `/`, `~/`, `$HOME/` or `${HOME}/`, then a segment that starts with a name
-/// character (`/etc/hosts`, `~/.ssh/id_rsa`); `/`, `//!`, `///`, `/*` and `/=` are none.
-/// Two or more slashes before a name are a path too (`//etc/hosts` opens `/etc/hosts`) when
-/// the first segment is a top-level directory here, as `top_level` says, and a comment
-/// (`//TODO`) otherwise.
+/// The path a token of a heredoc body names, or `None` for an operator, a comment marker or a
+/// route. A path is `~/`, `$HOME/` or `${HOME}/`, then a segment that starts with a name
+/// character (`~/.ssh/id_rsa`), or one or more slashes and a name that is a top-level directory
+/// here, as `top_level` says (`/etc/hosts`, and `//etc/hosts`, which opens `/etc/hosts`). Code
+/// is full of other slashes: `//TODO`, `//!`, `///`, `/*` and `/=` are comments and operators,
+/// and `/api/users` or `</Badge>` a route or a tag, which no file on this machine can be under.
 fn body_path(token: &str, top_level: &dyn Fn(&str) -> bool) -> Option<String> {
     let named = |rest: &str| {
         rest.chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     };
-    if let Some(rest) = token.strip_prefix("//") {
+    if let Some(rest) = token.strip_prefix('/') {
         let rest = rest.trim_start_matches('/');
         let first = rest.split('/').next().unwrap_or("");
         return (named(rest) && top_level(first)).then(|| format!("/{rest}"));
     }
-    let rest = ["${HOME}/", "$HOME/", "~/", "/"]
+    let rest = ["${HOME}/", "$HOME/", "~/"]
         .iter()
         .find_map(|prefix| token.strip_prefix(prefix))?;
     named(rest).then(|| token.to_owned())
@@ -520,7 +596,19 @@ fn body_path(token: &str, top_level: &dyn Fn(&str) -> bool) -> Option<String> {
 /// Interpreter code (`python -c`, `perl -e`) stays: it can open any path it names. So does a sed
 /// script with a `w` command, which writes the file it names.
 fn without_scripts(cmd: &str) -> String {
-    let mut kept: Vec<String> = Vec::new();
+    let texts: Vec<String> = script_free_words(cmd)
+        .into_iter()
+        .filter_map(|w| match w {
+            Word::Text(t) => Some(t),
+            Word::Separator(_) => None,
+        })
+        .collect();
+    texts.join(" ")
+}
+
+/// The words of [`without_scripts`], with the separators kept.
+fn script_free_words(cmd: &str) -> Vec<Word> {
+    let mut kept: Vec<Word> = Vec::new();
     // The command word of the current simple command, and whether its script was taken.
     let mut program: Option<String> = None;
     let mut script_taken = false;
@@ -536,6 +624,7 @@ fn without_scripts(cmd: &str) -> String {
             drop_next = false;
             keep_next = false;
             maybe_suffix = false;
+            kept.push(word);
             continue;
         };
         let Some(prog) = program.clone() else {
@@ -543,13 +632,13 @@ fn without_scripts(cmd: &str) -> String {
             if !(w.contains('=') && !w.starts_with('-')) && !matches!(w.as_str(), "env" | "sudo" | "time" | "xargs") {
                 program = Some(w.rsplit('/').next().unwrap_or(&w).to_owned());
             }
-            kept.push(w);
+            kept.push(Word::Text(w));
             continue;
         };
         if maybe_suffix {
             maybe_suffix = false;
             if w.is_empty() || w.starts_with('.') {
-                kept.push(w);
+                kept.push(Word::Text(w));
                 continue;
             }
         }
@@ -562,7 +651,7 @@ fn without_scripts(cmd: &str) -> String {
         }
         if keep_next {
             keep_next = false;
-            kept.push(w);
+            kept.push(Word::Text(w));
             continue;
         }
         let script_flag = match prog.as_str() {
@@ -576,7 +665,7 @@ fn without_scripts(cmd: &str) -> String {
         }
         if matches!(prog.as_str(), "sed" | "gsed") && w == "-i" {
             maybe_suffix = true;
-            kept.push(w);
+            kept.push(Word::Text(w));
             continue;
         }
         let takes_value = match prog.as_str() {
@@ -589,7 +678,7 @@ fn without_scripts(cmd: &str) -> String {
         };
         if takes_value {
             keep_next = true;
-            kept.push(w);
+            kept.push(Word::Text(w));
             continue;
         }
         let first_operand_is_script = matches!(
@@ -602,14 +691,15 @@ fn without_scripts(cmd: &str) -> String {
                 continue;
             }
         }
-        kept.push(w);
+        kept.push(Word::Text(w));
     }
-    kept.join(" ")
+    kept
 }
 
 /// Split a command into its shell lines and its heredoc bodies (`<<EOF`, `<<'EOF'`, `<<"EOF"`,
-/// `<<-EOF`), each body ending at the line that is its delimiter.
-fn split_heredocs(cmd: &str) -> (String, Vec<String>) {
+/// `<<-EOF`), each body ending at the line that is its delimiter. A body comes with the shell
+/// line that opened it.
+fn split_heredocs(cmd: &str) -> (String, Vec<(String, String)>) {
     static START: OnceLock<Regex> = OnceLock::new();
     let start = START.get_or_init(|| {
         Regex::new(r#"<<(-?)\s*(?:'([^']+)'|"([^"]+)"|([A-Za-z_][A-Za-z0-9_]*))"#)
@@ -617,14 +707,15 @@ fn split_heredocs(cmd: &str) -> (String, Vec<String>) {
     });
     let mut shell = Vec::new();
     let mut bodies = Vec::new();
-    // Delimiters still open, in order, and whether tabs may indent the closing line.
-    let mut pending: Vec<(String, bool)> = Vec::new();
+    // Delimiters still open, in order, whether tabs may indent the closing line, and the line
+    // that opened them.
+    let mut pending: Vec<(String, bool, &str)> = Vec::new();
     let mut body: Vec<&str> = Vec::new();
     for line in cmd.lines() {
-        if let Some((delim, dash)) = pending.first() {
+        if let Some((delim, dash, opener)) = pending.first() {
             let end = if *dash { line.trim_start_matches('\t') } else { line };
             if end == delim {
-                bodies.push(body.join("\n"));
+                bodies.push(((*opener).to_owned(), body.join("\n")));
                 body.clear();
                 pending.remove(0);
             } else {
@@ -635,11 +726,13 @@ fn split_heredocs(cmd: &str) -> (String, Vec<String>) {
         shell.push(line);
         for c in start.captures_iter(line) {
             let delim = c.get(2).or(c.get(3)).or(c.get(4)).map_or("", |m| m.as_str());
-            pending.push((delim.to_owned(), !c[1].is_empty()));
+            pending.push((delim.to_owned(), !c[1].is_empty(), line));
         }
     }
-    if !body.is_empty() {
-        bodies.push(body.join("\n"));
+    if let Some((_, _, opener)) = pending.first()
+        && !body.is_empty()
+    {
+        bodies.push(((*opener).to_owned(), body.join("\n")));
     }
     (shell.join("\n"), bodies)
 }
@@ -655,8 +748,8 @@ fn writes_a_file(program: &str, script: &str) -> bool {
 
 enum Word {
     Text(String),
-    /// `;`, `&&`, `||`, `|`, `&`, `(`, `)` or a newline: the next word starts a new command.
-    Separator,
+    /// `;`, `&`, `|`, `(`, `)` or a newline (`&&` is two): the next word starts a new command.
+    Separator(char),
 }
 
 /// Split a shell command into words, honoring single and double quotes and backslashes, with
@@ -705,7 +798,7 @@ fn shell_words(cmd: &str) -> Vec<Word> {
             }
             ';' | '&' | '|' | '(' | ')' | '\n' => {
                 flush(&mut cur, &mut in_word, &mut out);
-                out.push(Word::Separator);
+                out.push(Word::Separator(c));
             }
             c if c.is_whitespace() => flush(&mut cur, &mut in_word, &mut out),
             c => {
@@ -957,8 +1050,12 @@ mod tests {
         for comment in ["//TODO", "//!", "///", "//", "//todo/later", "//etcetera", "//=", "//*"] {
             assert_eq!(path(comment), None, "{comment}");
         }
-        // One slash, or a home prefix, needs no lookup.
-        assert_eq!(path("/opt/x").as_deref(), Some("/opt/x"));
+        // One slash the same: a route or a closing tag names no top-level directory.
+        assert_eq!(path("/etc/hosts").as_deref(), Some("/etc/hosts"));
+        for code in ["/api/praja-lapor/extract", "/Badge", "/c", "/_."] {
+            assert_eq!(path(code), None, "{code}");
+        }
+        // A home prefix needs no lookup.
         assert_eq!(path("~/.ssh/id_rsa").as_deref(), Some("~/.ssh/id_rsa"));
         for code in ["/", "/=", "/*", "~", "$HOME"] {
             assert_eq!(path(code), None, "{code}");
@@ -1279,7 +1376,7 @@ mod tests {
     fn hold_rule_rm_recursive_absolute_path() {
         assert_allow(eval_bash("rm -rf target/tmp"));
         assert_allow(eval_bash("rm -r ./build"));
-        assert_ask(eval_bash("rm -r /tmp/foo"));
+        assert_ask(eval_bash("rm -r /usr/local/foo"));
         assert_ask(eval_bash(
             "rm -rf /Users/tester/Project/comos/.comos/worktrees/w1/sub",
         ));
@@ -1292,6 +1389,39 @@ mod tests {
         assert_ask(eval_bash("kill 12345"));
         assert_ask(eval_bash("pkill -f comosd"));
         assert_ask(eval_bash("killall node"));
+    }
+
+    /// Held for real on 2026-11-29 and 2026-11-30: rules matched commit messages, python code
+    /// and grep patterns, and `rm -rf` of a worker's own temp directory.
+    #[test]
+    fn hold_rules_match_what_the_shell_runs_not_the_data_it_carries() {
+        // Data: a commit message, interpreter code, a pattern, a heredoc for python or a file.
+        assert_allow(eval_bash("git commit -q -m \"Stop a worker and kill its subtree\n\nNo git push.\""));
+        assert_allow(eval_bash("python3 -c \"import os; os.kill(pid, 0)\""));
+        assert_allow(eval_bash("grep -rn kill crates/workers/src | head"));
+        assert_allow(eval_bash("python3 - <<'EOF'\np.kill()\nrun(['git', 'push'])\nEOF\ncargo test"));
+        assert_allow(eval_bash("cat > notes.md <<'EOF'\nThen sudo kill it.\nEOF"));
+        // Run by a shell: the script of sh -c or eval, a heredoc for a shell, a substitution.
+        assert_ask(eval_bash("bash -c \"cd x && kill 123\""));
+        assert_ask(eval_bash("timeout 5 sh -lc 'git push origin main'"));
+        assert_ask(eval_bash("eval \"sudo ls\""));
+        assert_ask(eval_bash("sh <<'EOF'\nkill 123\nEOF"));
+        assert_ask(eval_bash("echo \"stopped $(pgrep comosd | xargs kill)\""));
+        assert_ask(eval_bash("echo `pkill comosd`"));
+        assert_ask(eval_bash("cargo test && kill $(cat h/comosd.lock)"));
+        // A quoted absolute path with a space is still a path.
+        assert_ask(eval_bash("rm -rf \"/Users/tester/My Project\""));
+    }
+
+    #[test]
+    fn rm_of_a_temp_directory_is_scratch_work() {
+        assert_allow(eval_bash("rm -rf /tmp/comos-w1-probe && echo removed"));
+        assert_allow(eval_bash("rm -rf /private/tmp/comos-w1/home /tmp/w7-m"));
+        // The temp directory itself, a glob over it, a climb out and a path elsewhere are held.
+        assert_ask(eval_bash("rm -rf /tmp"));
+        assert_ask(eval_bash("rm -rf /tmp/*"));
+        assert_ask(eval_bash("rm -rf /tmp/x/../../usr/local"));
+        assert_ask(eval_bash("rm -rf /var/tmp/x"));
     }
 
     #[test]

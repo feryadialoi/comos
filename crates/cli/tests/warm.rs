@@ -102,12 +102,14 @@ esac
     path
 }
 
+/// Fields drop in this order: the asking `comos mcp`, then the daemon, then the directory, so
+/// no `comos mcp` is left to start a daemon in a deleted home.
 struct Setup {
-    _dir: tempfile::TempDir,
-    home: PathBuf,
-    log: PathBuf,
     asker: Mcp,
     _guard: DaemonGuard,
+    home: PathBuf,
+    log: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 fn setup(persistent: &str, config: &str) -> Setup {

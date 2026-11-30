@@ -566,7 +566,8 @@ worker's approvals itself: it allows a file edit inside the worker's directory a
 that matches no `hold` rule and names no path outside the directory (besides read-only system
 paths); everything else goes to the supervisor as before. `hold` rules are regexes in
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
-`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
+`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. They are matched against what the shell
+runs, not the data it carries (section 16.10). The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
 (decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
 commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
@@ -654,8 +655,8 @@ its processes in each worker, and its tools in each turn's context.
 | claude | `--strict-mcp-config`, with comos as `--mcp-config`. Kept servers are looked up in `.claude.json` (user scope, and the local scope of the cwd or the nearest directory above it) and written to `$COMOS_HOME/worker-mcp/<worker>.json` (0600, as they may hold tokens that must not show in `ps`), removed when the worker exits | Also leaves out plugin servers and claude.ai connectors, which cannot be named here; project `.mcp.json` servers cannot either |
 | codex | `-c mcp_servers.<name>.enabled=false` for each other server of `config.toml` | Servers that plugins or codex itself add are not in `config.toml` and stay |
 | opencode | `OPENCODE_CONFIG_CONTENT` replaces each other server of its configs with a switched-off stand-in (it takes only whole entries) | Only configs in `$XDG_CONFIG_HOME/opencode` and the cwd are read for names |
-| pi | `--exclude-tools 'mcp__<server>__*'` for each other server of `mcp.json` | The servers still start: pi can only leave all out (`--no-mcp`, which would take comos too) or hide tools |
-| agy | nothing | `agy acp` has no per-run switch; `agy mcp disable` would change the user's config |
+| pi | A config directory of its own, `$COMOS_HOME/worker-mcp/<worker>.pi` (0700), set as `PI_CODING_AGENT_DIR`: a link to each entry of the user's (auth, settings, sessions, extensions) and an `mcp.json` (0600) of only comos and the kept servers, so the others never start (since 2026-11-30; before, `--exclude-tools` hid their tools and all 33 servers here still started). Removed when the worker exits | A file pi creates new in that directory is lost with it. Servers of the project's `.pi/mcp.json` can only have their tools hidden (`--exclude-tools 'mcp__<server>__*'`) |
+| agy | nothing | `agy acp` has no per-run switch; `agy mcp disable` would change the user's config. Here it has 2 servers besides comos, so it is left as is |
 
 A name the kind's config does not have is skipped, with a `note` event on the worker. A kept
 server's tools ask for approval as the user's own permission settings say. Woken turns (section
@@ -1110,3 +1111,39 @@ bare kind (its comos server holds the endpoint live), is one more prompt to that
 `comos bench --wake claude` times three asks in a row that wake the real CLI (fast tier), with
 `warm_s = 0` and with the default. One run on 2026-11-30: one-shot 6654, 5949 and 8642 ms;
 warm 4808 ms for the first ask, then 2198 and 1866 ms.
+
+### 16.10 Hold rules match what the shell runs (2026-11-30)
+
+Hold rules were matched against the whole command text, so a commit message saying "kill", a
+python heredoc calling `p.kill()` or a grep for `push` waited for the supervisor. Of 243 held
+requests on 2026-11-29 and 2026-11-30, replaying them through the policy as it was gave 111
+still held; with this change 84 are, and every one freed was data, not a command.
+
+- Hold rules are matched against the shell text with the data taken out: quoted text with a
+  space in it (a commit message, `python -c` code, an `echo`), the patterns and scripts already
+  left out of the path check (grep, sed, awk, jq), and heredoc bodies.
+- What a shell runs stays in: the quoted script of `sh -c`, `bash -lc` or `eval`, a heredoc fed
+  to a shell (`sh <<EOF`), quoted text with a `$(...)` or a backquote in it, and quoted text
+  that starts with `/`, `~` or `$` (a path with a space).
+- A path in a temp directory below a name of its own is scratch space and is left out too, so
+  `rm -rf /tmp/w1-probe` runs. `/tmp` itself, `/tmp/*`, a `..` that climbs out and a link that
+  leads out are still held.
+- In a heredoc body a `/name` token is a path only when `/name` is a top-level directory here,
+  as `//name` already was: `/api/users` or `</Badge>` in code names no file.
+- Interpreter code can still do what a rule holds (`python3 -c "os.kill(...)"`). Hold rules
+  stop a worker's own shell commands by mistake; they never were a sandbox.
+
+### 16.11 A daemon stops when its home is deleted (2026-11-30)
+
+A full test run left daemons running, and 47 had piled up by 2026-11-30. Two test harnesses
+(`exchange.rs`, `warm.rs`) deleted the temp home before their `comos mcp` and daemon guard:
+the guard found no lock file to read the pid from, and the `comos mcp` still running started a
+second daemon, which made the home anew. Their fields now drop in the order mcp, guard,
+directory.
+
+The daemon also checks every 2 s that its lock file is still the one it locked (same device
+and inode), and stops (workers, warm answerers and mesh connections as on `SIGTERM`) when it
+is gone or made anew. That covers a test that forgets to stop its daemon, one that panics
+before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
+removed, which has no store or socket left to serve.
+

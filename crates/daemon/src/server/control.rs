@@ -1579,7 +1579,9 @@ impl Daemon {
         }
         eprintln!("comosd: {why}");
         // It may hold tokens, and the next start writes it again.
-        let _ = std::fs::remove_file(Paths::new(&self.home).worker_mcp(name));
+        let file = Paths::new(&self.home).worker_mcp(name);
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir_all(user_mcp::agent_dir(&file));
         let _ = self.store().set_worker_exited(name, true);
         // Only what `mark_exited` reserved, which with no worker of the name was nothing. Freed
         // before the `exited` event, so whoever sees that event can have the name.

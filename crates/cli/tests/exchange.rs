@@ -36,12 +36,14 @@ esac
 printf '{"result":"%s","session_id":"s-%s","is_error":false}\n' "$answer" "$$"
 "#;
 
+/// Fields drop in this order: the asking `comos mcp`, then the daemon, then the directory. With
+/// the directory first, the `comos mcp` still running started a new daemon in a new home.
 pub struct Setup {
-    pub dir: tempfile::TempDir,
-    pub home: PathBuf,
-    pub work: PathBuf,
     pub asker: Mcp,
     _guard: DaemonGuard,
+    pub home: PathBuf,
+    pub work: PathBuf,
+    pub dir: tempfile::TempDir,
 }
 
 impl Setup {
@@ -74,11 +76,11 @@ impl Setup {
         let guard = DaemonGuard::new(&home);
         let asker = Mcp::start(&home, "pi", "w", &work);
         Setup {
-            dir,
-            home,
-            work,
             asker,
             _guard: guard,
+            home,
+            work,
+            dir,
         }
     }
 

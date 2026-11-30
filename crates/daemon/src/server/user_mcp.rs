@@ -64,7 +64,22 @@ pub(super) fn plan(
         }
         AgentKind::Codex => codex_servers(env),
         AgentKind::Opencode => opencode_servers(env, cwd),
-        AgentKind::Pi => pi_servers(env, cwd),
+        AgentKind::Pi => {
+            let (own, project) = pi_servers(env, cwd, &keep, &agent_dir(file), &mut plan)?;
+            // Those of its own config that are left out are gone from its copy; a project's
+            // can only have their tools hidden.
+            plan.off = project
+                .iter()
+                .filter(|name| *name != "comos" && !keep.contains(name.as_str()))
+                .cloned()
+                .collect();
+            let missing = keep
+                .into_iter()
+                .filter(|name| !own.contains(*name) && !project.contains(*name))
+                .map(str::to_owned)
+                .collect();
+            return Ok((plan, missing));
+        }
         // `agy acp` has no way to leave a configured server out for one run.
         AgentKind::Agy => return Ok((plan, Vec::new())),
     };
@@ -81,6 +96,12 @@ pub(super) fn plan(
         .map(str::to_owned)
         .collect();
     Ok((plan, missing))
+}
+
+/// The config directory of its own a pi worker gets, beside its file of kept servers. Removed,
+/// with that file, when the worker exits.
+pub(super) fn agent_dir(file: &Path) -> PathBuf {
+    file.with_extension("pi")
 }
 
 /// A file of mode 0600 in a directory of mode 0700.
@@ -202,13 +223,40 @@ fn opencode_servers(env: &Env, cwd: &Path) -> BTreeSet<String> {
         .collect()
 }
 
-fn pi_servers(env: &Env, cwd: &Path) -> BTreeSet<String> {
-    let own = env.dir("PI_CODING_AGENT_DIR", ".pi/agent").join("mcp.json");
-    [own, cwd.join(".pi/mcp.json")]
-        .iter()
-        .flat_map(|file| entries(&read_json(file), "/mcpServers"))
-        .map(|(name, _)| name)
-        .collect()
+/// The names in pi's own `mcp.json` and in the project's. When its own has servers that are
+/// not kept, `dir` becomes a copy of its config directory without them, set in `plan`: a link
+/// to each entry (auth, settings, sessions, extensions) and an `mcp.json` of only those kept.
+/// pi has no way to leave a server out of one run, and hiding its tools still starts it.
+fn pi_servers(
+    env: &Env,
+    cwd: &Path,
+    keep: &BTreeSet<&str>,
+    dir: &Path,
+    plan: &mut UserMcp,
+) -> std::io::Result<(BTreeSet<String>, BTreeSet<String>)> {
+    let own_dir = env.dir("PI_CODING_AGENT_DIR", ".pi/agent");
+    let mut own_config = read_json(&own_dir.join("mcp.json"));
+    let own: BTreeSet<String> = entries(&own_config, "/mcpServers").into_iter().map(|(n, _)| n).collect();
+    let project = entries(&read_json(&cwd.join(".pi/mcp.json")), "/mcpServers");
+    let project = project.into_iter().map(|(name, _)| name).collect();
+    let dropped = own.iter().any(|n| n != "comos" && !keep.contains(n.as_str()));
+    if dropped && let Some(servers) = own_config.get_mut("mcpServers").and_then(Value::as_object_mut) {
+        servers.retain(|name, _| name == "comos" || keep.contains(name.as_str()));
+        if dir.symlink_metadata().is_ok() {
+            // Links and one file of the last run: removing it follows none of the links.
+            std::fs::remove_dir_all(dir)?;
+        }
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        for entry in std::fs::read_dir(&own_dir)? {
+            let name = entry?.file_name();
+            if name != "mcp.json" {
+                std::os::unix::fs::symlink(own_dir.join(&name), dir.join(&name))?;
+            }
+        }
+        write_private(&dir.join("mcp.json"), &own_config)?;
+        plan.agent_dir = Some(dir.to_owned());
+    }
+    Ok((own, project))
 }
 
 #[cfg(test)]
@@ -284,13 +332,8 @@ mod tests {
                 ".config/opencode/opencode.jsonc",
                 "{ // servers\n \"mcp\": { \"a\": {}, /* b */ \"b\": {}, \"comos\": {}, }, }",
             ),
-            (
-                ".pi/agent/mcp.json",
-                r#"{"mcpServers":{"a":{},"comos":{}}}"#,
-            ),
-            ("work/sub/.pi/mcp.json", r#"{"mcpServers":{"b":{}}}"#),
         ];
-        for kind in [AgentKind::Codex, AgentKind::Opencode, AgentKind::Pi] {
+        for kind in [AgentKind::Codex, AgentKind::Opencode] {
             let (plan, missing, _home) = planned(&files, kind, &["b", "c"]);
             assert_eq!(plan.off, ["a"], "{kind:?}");
             assert_eq!(plan.config, None);
@@ -298,6 +341,47 @@ mod tests {
         }
         let (plan, missing, _home) = planned(&files, AgentKind::Agy, &["c"]);
         assert_eq!((plan, missing), (UserMcp::default(), Vec::new()));
+    }
+
+    /// Measured 2026-11-30: a pi worker started all 33 servers of the user's `mcp.json`, as
+    /// `--exclude-tools` only hides their tools.
+    #[test]
+    fn pi_gets_a_config_directory_whose_mcp_json_has_only_the_servers_kept() {
+        let own = r#"{"autoEnableCodemode": false,
+            "mcpServers": {"a": {"command": "a"}, "b": {"env": {"T": "t"}}, "comos": {"command": "c"}}}"#;
+        let files = [
+            (".pi/agent/mcp.json", own),
+            (".pi/agent/settings.json", "{}"),
+            (".pi/agent/extensions/comos.ts", "//"),
+            ("work/sub/.pi/mcp.json", r#"{"mcpServers":{"p":{},"b":{}}}"#),
+        ];
+        let (plan, missing, home) = planned(&files, AgentKind::Pi, &["b", "c"]);
+        assert_eq!(missing, ["c"]);
+        // A project's server can only be hidden.
+        assert_eq!(plan.off, ["p"]);
+        assert_eq!(plan.config, None);
+        let dir = plan.agent_dir.expect("a directory of its own");
+        assert_eq!(dir, home.path().join("c/mcp/w.pi"));
+        let mode = std::fs::metadata(&dir).expect("dir").permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        assert_eq!(
+            read_json(&dir.join("mcp.json")),
+            json!({ "autoEnableCodemode": false,
+                "mcpServers": { "b": { "env": { "T": "t" } }, "comos": { "command": "c" } } })
+        );
+        let mode = std::fs::metadata(dir.join("mcp.json")).expect("file").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        // The rest is the user's own, linked, so a write there lands in the user's config.
+        let own_dir = home.path().join(".pi/agent");
+        for name in ["settings.json", "extensions"] {
+            assert_eq!(std::fs::read_link(dir.join(name)).expect("a link"), own_dir.join(name));
+        }
+        // The user's own mcp.json is untouched.
+        assert_eq!(std::fs::read_to_string(own_dir.join("mcp.json")).expect("read"), own);
+
+        // Keeping every server needs no directory.
+        let (plan, _, _home) = planned(&files, AgentKind::Pi, &["a", "b"]);
+        assert_eq!(plan.agent_dir, None);
     }
 
     #[test]

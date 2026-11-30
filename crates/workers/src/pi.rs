@@ -25,6 +25,7 @@ pub struct Pi {
     effort: Option<String>,
     mcp: bool,
     mcp_off: Vec<String>,
+    agent_dir: Option<std::path::PathBuf>,
     turn: Turn,
     next: u64,
     error: Option<String>,
@@ -39,6 +40,7 @@ impl Pi {
             effort: spec.effort.clone(),
             mcp: spec.mcp.is_some(),
             mcp_off: spec.user_mcp.off.clone(),
+            agent_dir: spec.user_mcp.agent_dir.clone(),
             turn: Turn::default(),
             next: 0,
             error: None,
@@ -95,6 +97,11 @@ impl Protocol for Pi {
             a.extend(["--exclude-tools".to_owned(), tools.join(",")]);
         }
         a
+    }
+
+    fn env(&self) -> Vec<(String, String)> {
+        let dir = self.agent_dir.as_ref().map(|d| d.display().to_string());
+        dir.map(|d| ("PI_CODING_AGENT_DIR".to_owned(), d)).into_iter().collect()
     }
 
     fn on_start(&mut self, out: &mut Out) {
