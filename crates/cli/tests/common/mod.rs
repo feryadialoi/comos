@@ -161,3 +161,10 @@ fn process_alive(pid: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success())
 }
+
+/// Write an executable script, such as a stand-in agent CLI for `[programs]`.
+pub fn write_script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, body).expect("write script");
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+}

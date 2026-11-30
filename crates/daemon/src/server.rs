@@ -950,10 +950,13 @@ impl Daemon {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            let msgs = self
-                .store()
-                .take_unread(&p.caller, p.thread, OffsetDateTime::now_utc())
-                .map_err(store_err)?;
+            // First what a nudge showed cut (DESIGN.md 16.1), whole; then the unread mail.
+            let mut msgs = self.nudges.take_kept(&p.caller, p.thread);
+            msgs.extend(
+                self.store()
+                    .take_unread(&p.caller, p.thread, OffsetDateTime::now_utc())
+                    .map_err(store_err)?,
+            );
             if !msgs.is_empty() || Instant::now() >= deadline {
                 return Ok(json!({ "pending": msgs.is_empty(), "messages": msgs }));
             }

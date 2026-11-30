@@ -187,6 +187,43 @@ fn hooks_hand_each_session_its_mail() {
     drop(b);
 }
 
+/// A nudge cuts a long message and points at `comos_inbox`, which then returns it whole, once.
+#[test]
+fn a_nudge_cuts_a_long_message_and_the_inbox_has_it_whole() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = DaemonGuard::new(&home);
+    let mut a = Mcp::start(&home, "claude", "p", dir.path());
+    let mut b = Mcp::start_under_shell(&home, "pi", "q", dir.path());
+    a.tool("comos_whoami", json!({}));
+
+    let long = "#".repeat(5000);
+    b.tool("comos_send", json!({ "to": "claude.p.1", "text": long }));
+    b.tool("comos_send", json!({ "to": "claude.p.1", "text": "short one" }));
+    let (code, stdout, _) = out(&hook(&home, &["--kind", "claude", "busy"]));
+    assert_eq!(code, Some(0));
+    assert!(stdout.starts_with("ComOS: 2 new messages"), "{stdout}");
+    let kept = stdout.matches('#').count();
+    assert!(kept > 1900 && kept < 2000, "{kept}");
+    let note = format!("#\n(cut, {} more characters: comos_inbox)\n---", 5000 - kept);
+    assert!(stdout.contains(&note), "{stdout}");
+    assert!(stdout.contains("---\nshort one\n---"), "{stdout}");
+
+    // The pointer holds: the cut message is in the inbox whole, the short one is not repeated.
+    let inbox = a.tool("comos_inbox", json!({}));
+    let msgs = inbox["messages"].as_array().expect("messages");
+    assert_eq!(msgs.len(), 1, "{inbox}");
+    assert_eq!(msgs[0]["text"], json!(long));
+    assert_eq!(a.tool("comos_inbox", json!({})), json!({ "pending": true }));
+    // And a later nudge has nothing to say about it.
+    assert_eq!(
+        out(&hook(&home, &["--kind", "claude", "busy"])),
+        (Some(0), String::new(), String::new())
+    );
+}
+
 #[test]
 fn hook_without_a_daemon_is_silent() {
     let dir = tempfile::tempdir().expect("tempdir");

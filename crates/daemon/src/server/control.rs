@@ -393,14 +393,34 @@ pub(super) struct KillParams {
 
 /// The body of the supervisor mail for a worker event (DESIGN.md section 9.6): one line of
 /// state, then the detail. `None` for an event the supervisor is not mailed about.
+///
+/// The body stays within [`nudge::BODY_MAX`] characters (DESIGN.md 16.1): a long final text,
+/// request detail or stderr is cut, with a note saying where the whole of it is. Only that part
+/// is cut, never the lines around it: the state, the `request_id`, why the policy held the
+/// request and how to answer.
 fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Option<String> {
     let field = |key: &str| data[key].as_str().unwrap_or("");
     let subject = match task {
         Some(id) => format!("task {id} on {worker}"),
         None => format!("worker {worker}"),
     };
-    let (state, detail) = match kind {
-        "turn_ended" => (field("outcome"), field("text").to_owned()),
+    // Where the whole text is: the task's events and result, or the worker's events.
+    let whole = match task {
+        Some(id) => format!("comos_watch {id}"),
+        None => format!("comos events --worker {worker}"),
+    };
+    // `long` between `before` and `after`, cut to what the other two leave of the cap.
+    let fit = |before: String, long: &str, after: String| {
+        let fixed = before.chars().count() + after.chars().count();
+        let long = nudge::capped(long, nudge::BODY_MAX.saturating_sub(fixed), &whole);
+        format!("{before}{long}{after}")
+    };
+    Some(match kind {
+        "turn_ended" => fit(
+            format!("{subject}: {}\n", field("outcome")),
+            field("text"),
+            String::new(),
+        ),
         "approval_needed" => {
             let id = field("request_id");
             let sup = field("supervisor");
@@ -410,26 +430,23 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
             } else {
                 format!("Answer with comos_approve: request_id {id}, allow true or false.")
             };
-            (
-                "needs approval",
-                format!(
-                    "tool: {}\ndetail: {}\nrequest_id: {id}\n{held}{answer}",
-                    field("tool"),
-                    field("detail"),
-                    held = match data["held_by_policy"].as_str() {
-                        Some(why) => format!("held by the worktree policy: {why}\n"),
-                        None => String::new(),
-                    },
-                ),
+            let held = match data["held_by_policy"].as_str() {
+                Some(why) => format!("held by the worktree policy: {why}\n"),
+                None => String::new(),
+            };
+            fit(
+                format!("{subject}: needs approval\ntool: {}\ndetail: ", field("tool")),
+                field("detail"),
+                format!("\nrequest_id: {id}\n{held}{answer}"),
             )
         }
-        "exited" => (
-            "exited",
-            format!("exit code {}: {}", data["code"], field("stderr")),
+        "exited" => fit(
+            format!("{subject}: exited\nexit code {}: ", data["code"]),
+            field("stderr"),
+            String::new(),
         ),
         _ => return None,
-    };
-    Some(format!("{subject}: {state}\n{detail}"))
+    })
 }
 
 /// Replace the prompt in a `dispatched` event's data with its length, `prompt_chars`.
@@ -2537,6 +2554,41 @@ mod tests {
         assert_eq!(of(4), ["boss", "gone", "kept", "w4"]);
         // A circle ends.
         assert_eq!(of(5), ["b"]);
+    }
+
+    #[test]
+    fn a_long_final_text_is_cut_in_the_mail_with_a_pointer_to_the_task() {
+        let id = Uuid::now_v7();
+        let text = "x".repeat(6000);
+        let data = json!({ "outcome": "done", "text": text });
+        let mail = super::mail_text(Some(id), "claude.p.w1", "turn_ended", &data).expect("mail");
+        assert_eq!(mail.chars().count(), 2000);
+        let head = format!("task {id} on claude.p.w1: done\n");
+        assert!(mail.starts_with(&head), "{mail}");
+        let kept = mail.matches('x').count();
+        let note = format!("\n(cut, {} more characters: comos_watch {id})", 6000 - kept);
+        assert!(mail.ends_with(&note), "{mail}");
+        assert_eq!(mail.chars().count(), head.chars().count() + kept + note.chars().count());
+
+        // A short one is the mail it always was.
+        let data = json!({ "outcome": "done", "text": "all green" });
+        let mail = super::mail_text(Some(id), "claude.p.w1", "turn_ended", &data).expect("mail");
+        assert_eq!(mail, format!("{head}all green"));
+    }
+
+    #[test]
+    fn a_long_request_is_cut_in_the_mail_but_never_its_request_id_or_hold_reason() {
+        let id = Uuid::now_v7();
+        let data = json!({ "tool": "Bash", "detail": "#".repeat(9000), "request_id": "req-77",
+            "approvals": "supervisor", "held_by_policy": "matched hold rule: git push" });
+        let mail = super::mail_text(Some(id), "w", "approval_needed", &data).expect("mail");
+        assert!(mail.chars().count() <= 2000, "{}", mail.chars().count());
+        let tail = "\nrequest_id: req-77\nheld by the worktree policy: matched hold rule: git push\n\
+                    Answer with comos_approve: request_id req-77, allow true or false.";
+        assert!(mail.ends_with(tail), "{mail}");
+        let kept = mail.matches('#').count();
+        let note = format!("\n(cut, {} more characters: comos_watch {id})\nrequest_id", 9000 - kept);
+        assert!(mail.contains(&note), "{mail}");
     }
 
     #[test]

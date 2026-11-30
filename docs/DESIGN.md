@@ -708,3 +708,13 @@ The byte counts are also checked by `crates/cli/tests/bench.rs`.
   explained once in the server instructions instead of in seven schemas; `comos_send` lost
   `tier` and `model`, which a tell never used (it wakes nobody). The skill
   (`integrations/skill/comos/SKILL.md`) says the rest and no longer repeats the schemas.
+- **Lean mail and nudges.** A supervisor mail carried a worker's whole final text and a nudge
+  each message whole. Both bodies are now at most 2000 characters. In a mail only the long part
+  is cut (the final text, a request's detail, an exit's stderr), and it ends with
+  `(cut, N more characters: comos_watch <task>)`; the state line, the `request_id`, the line
+  saying why the policy held a request and the line saying how to answer are never cut. The
+  whole text stays in the task (`comos_watch`, `comos tasks`). A nudge cuts a long message with
+  `(cut, N more characters: comos_inbox)` and the daemon keeps that message for the endpoint, so
+  its next `comos_inbox` or `comos_wait` returns it whole, once; a later nudge does not repeat
+  it. The kept list is in memory: after a daemon restart the text is still in the message store
+  (`comos log --thread`).
