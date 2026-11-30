@@ -288,7 +288,20 @@ impl Daemon {
         let p = match proc {
             Some(p) => p,
             None => {
+                // The same MCP servers a worker keeps (DESIGN.md section 9.9); with no plan,
+                // comos only.
+                let var = |name: &str| std::env::var_os(name);
+                let user_mcp = user_mcp::plan(
+                    &user_mcp::Env { var: &var },
+                    job.kind,
+                    std::path::Path::new(&job.cwd),
+                    &self.cfg.workers.mcp,
+                    &Paths::new(&self.home).worker_mcp(&job.endpoint),
+                )
+                .map(|(plan, _missing)| plan)
+                .unwrap_or_default();
                 let spec = Spec {
+                    user_mcp,
                     name: job.endpoint.clone(),
                     kind: job.kind,
                     program: self.cfg.program(job.kind),
