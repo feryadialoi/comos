@@ -15,6 +15,10 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::*;
 
+/// What a worker is told when it asks for approval and no turn of a task is running.
+const NO_TASK_TO_ASK_FOR: &str = "No task is running, so nobody can approve this. End your \
+    turn now; do it in your next task if that one still needs it.";
+
 /// The time limit of a done check on a task without `wall_s`.
 const CHECK_TIMEOUT_S: u64 = 600;
 
@@ -1238,8 +1242,21 @@ impl Daemon {
                 detail,
                 full,
             } => {
-                let Some(task) = current else {
-                    eprintln!("comosd: {name} asked approval outside a task");
+                // A CLI can start a turn of its own, as claude does when a command it left in
+                // the background ends. With no task, or with the task's turn over and its
+                // check running, nobody will answer, and the CLI waits for good: the next
+                // prompt only queues behind that turn.
+                let running = self.workers().get(name).is_some_and(|w| w.check.is_none());
+                let Some(task) = current.filter(|_| running) else {
+                    if let Some(w) = self.workers().get(name) {
+                        let _ = w.commands.send(Command::Answer {
+                            request,
+                            allow: false,
+                            note: Some(NO_TASK_TO_ASK_FOR.into()),
+                        });
+                    }
+                    let text = format!("denied {tool}, asked while no task was running: {detail}");
+                    self.event(None, name, "note", json!({ "text": text }));
                     return;
                 };
                 let task_row = self.store().task(task).ok().flatten();

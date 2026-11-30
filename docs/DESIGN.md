@@ -548,6 +548,15 @@ event travels over the mesh and that host runs its own `[notify]` command.
   `comosd` (through systemd when a `comosd` user unit is active on Linux, else SIGTERM and
   `ensure_running`) unless a worker is `busy`, `awaiting_approval` or `checking`.
 
+- A prompt sent to a claude worker is acted on (fixed 2026-11-30; a task once sat 27 minutes
+  after `started`). When a command left in the background ends, Claude Code starts a turn of its
+  own. A permission request in it reached the daemon with no task running and was only logged, so
+  the CLI waited for good and the next prompt queued behind it until a steer interrupted. Now a
+  request that comes with no task, or while the done check runs, is denied at once with a note
+  saying why, for every kind. The same turn's `result` could also end a task the CLI had not yet
+  read: the driver passes `--replay-user-messages`, and a `task-notification` result that comes
+  before the echo of what was sent does not end the task.
+
 ## 10. Loop and cost safety
 
 Two agents that wake each other can burn tokens forever. Hard limits, enforced in `comosd`:
