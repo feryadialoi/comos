@@ -3,6 +3,10 @@
 # Each target is compiled once, in release mode. On a pull request that is all, to show it
 # builds and how long it takes. On main the binaries become the latest GitHub release, which
 # install.sh downloads.
+#
+# Versions are semver, set here and never on a machine: major.minor from Cargo.toml's
+# workspace version, the patch one more than the last v<major>.<minor>.* release (0 for the
+# first). Raising the minor is a pull request that changes Cargo.toml.
 name: release
 
 on:
@@ -20,7 +24,24 @@ permissions:
   contents: read
 
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.next.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: next
+        run: |
+          series=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\..*"/\1/p' Cargo.toml | head -1)
+          last=$(git tag -l "v$series.*" | sed "s/^v$series\.//" | grep -E '^[0-9]+$' | sort -n | tail -1)
+          patch=$(( ${last:--1} + 1 ))
+          echo "version=$series.$patch" >> "$GITHUB_OUTPUT"
+          echo "comos $series.$patch"
+
   build:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -53,8 +74,8 @@ jobs:
         env:
           CARGO_INCREMENTAL: "0"
         run: |
-          # What `comos --version` reports: the release's name (the tag below) and its commit.
-          export COMOS_BUILD="build-${{ github.run_number }} ${GITHUB_SHA::7}"
+          # What `comos --version` reports: the release's version (its tag) and commit.
+          export COMOS_BUILD="${{ needs.version.outputs.version }} (${GITHUB_SHA::7})"
           echo "comos $COMOS_BUILD"
           cargo build --locked --release --bin comos --target ${{ matrix.target }}
       - name: Package
@@ -71,7 +92,7 @@ jobs:
 
   release:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    needs: build
+    needs: [version, build]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -84,11 +105,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          # The pipeline names the build: the run number, and the commit it is of.
-          tag="build-${{ github.run_number }}"
+          tag="v${{ needs.version.outputs.version }}"
           gh release create "$tag" dist/* \
             --repo "${{ github.repository }}" \
             --target "${{ github.sha }}" \
             --title "comos $tag" \
-            --notes "Built from ${{ github.sha }}." \
+            --generate-notes \
             --latest
