@@ -132,6 +132,9 @@ A worker is a persistent agent you drive across several tasks.
    `comos_kill` also stops every worker under it, deepest first, and returns their names in
    `stopped`; a worker that exits on its own takes them with it too. These tools work on any
    worker below you, such as one your worker spawned, never on a sibling or anyone above you.
+6. `comos_prune` forgets the exited workers below you (`older_than`, such as `30m` or `7d`,
+   keeps the recent ones) with their finished tasks and events. `comos_stats` and the token
+   budget keep what they used. Read a task's result before you prune its worker.
 
 **Permission modes.** `permissions` on `comos_spawn` sets how the worker's requests are
 answered; absent, the config `[policy] default` applies, and when that is unset, `ask`.

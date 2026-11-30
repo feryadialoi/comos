@@ -717,7 +717,9 @@ pub(super) mod tests {
 
     #[test]
     fn an_exited_worker_is_dim() {
-        let app = chain();
+        let mut app = chain();
+        // Exited workers show once asked for.
+        press(&mut app, KeyCode::Char('e'), 0);
         let mut terminal = Terminal::new(TestBackend::new(160, 60)).expect("terminal");
         terminal
             .draw(|f| {

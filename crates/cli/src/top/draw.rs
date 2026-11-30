@@ -164,7 +164,10 @@ fn main_height(app: &App, width: u16, now: i64) -> u16 {
     let main = match app.view {
         View::Tree => tree_lines(app, inner, now).0.len(),
         View::Graph => graph_of(app, now).height,
-        View::Timeline => app.workers.len() + 2,
+        View::Timeline => {
+            let nodes = app.tree.nodes.iter();
+            nodes.filter(|n| matches!(n.id, NodeId::Worker(_))).count() + 2
+        }
         // A line per ask, and the selected one's text under it.
         View::Asks => app.asks.len() + usize::from(!app.asks.is_empty()),
         // The header line and a line per task.
@@ -430,7 +433,16 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     if app.view == View::Board {
         return board_view(buf, inside, app, now);
     }
-    if app.workers.is_empty() {
+    if app.tree.nodes.is_empty() && app.exited_count() > 0 {
+        let text = format!(
+            "all exited: e shows {} · comos prune forgets them",
+            app.exited_count()
+        );
+        let text = line(vec![(text, dim())], inside.width.into());
+        put(buf, inside, 0, &text);
+        return;
+    }
+    if app.tree.nodes.is_empty() {
         let asks = format!(
             "no workers yet: comos spawn --kind <kind> · k shows {} open asks",
             app.asks.len()
@@ -1415,10 +1427,27 @@ pub(super) fn footer(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
                 let fits = hints.into_iter().find(|h| columns(h) <= width);
                 vec![(fits.unwrap_or("esc back").to_owned(), dim())]
             }
-            None => vec![(keys(width, app.focus.is_some()).to_owned(), dim())],
+            None => {
+                let exited = exited_hint(app);
+                let room = width.saturating_sub(columns(&exited));
+                let hints = keys(room, app.focus.is_some());
+                vec![(exited, amber()), (hints.to_owned(), dim())]
+            }
         },
     };
     put(buf, area, 0, &line(pieces, width));
+}
+
+/// What the footer says of exited workers, ahead of the keys: how many are hidden, and the
+/// key that shows or hides them. Nothing when there are none, or the view has no workers.
+fn exited_hint(app: &App) -> String {
+    let lists = app.focus.is_some() || !matches!(app.view, View::Stats | View::Asks);
+    match app.exited_count() {
+        0 => String::new(),
+        _ if !lists => String::new(),
+        _ if app.show_exited => "e hides exited · ".to_owned(),
+        n => format!("{n} exited hidden, e shows · "),
+    }
 }
 
 /// The key hints, shorter on a narrow screen.

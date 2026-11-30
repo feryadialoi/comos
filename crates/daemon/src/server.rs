@@ -536,6 +536,7 @@ impl Daemon {
             "asks" => self.asks(),
             "limits" => self.limits(),
             "stats" => self.stats(params(req.params)?),
+            "prune" => self.prune(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }

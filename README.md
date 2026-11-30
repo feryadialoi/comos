@@ -285,6 +285,7 @@ comos approve <request_id> --allow                       # or --deny --note "why
 comos handover <task> --to claude --kill-old
 comos status
 comos stats --since 24h                                  # how fast and how costly: see below
+comos prune --older-than 1d                              # forget exited workers; stats stay
 ```
 
 `comos events --follow` is the live view of what every worker does, each kind with its own
@@ -347,6 +348,7 @@ g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter det
 | `f`, `esc` | in the tree or graph, focus the supervisor of the selection; show everything again |
 | `[`, `]` | while focused, the previous or next supervisor |
 | `a`, `d`, `n` | allow, deny, or deny with a note the request on the "waiting on you" card. Only what is on screen is answered: `a` needs the whole command or path shown, uncut; `d` and `n` need part of it |
+| `e` | show or hide exited workers. They are hidden at first, and the footer says how many; killed ones never show |
 | `c`, `h` | cancel the selected worker's task (asks y/n), or hand it over with wrap-up to a kind or worker |
 | `q` | quit |
 

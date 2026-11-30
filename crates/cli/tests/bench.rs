@@ -50,7 +50,7 @@ fn check(r: &Value, rounds: u64) {
     // The tool list is in every session's context: 8819 bytes and 5073 description
     // characters before it was tightened.
     let list = &r["tools_list"];
-    assert_eq!(list["tools"].as_u64(), Some(19), "{r}");
+    assert_eq!(list["tools"].as_u64(), Some(20), "{r}");
     // comos_result and the dispatch's done_when, max_steps_without_change, expects and
     // shape (DESIGN.md 16.14) took 2712 description characters and 7714 bytes; spawn's
     // permissions, hold and allow_default_model and dispatch's hold (DESIGN.md 16.16) took

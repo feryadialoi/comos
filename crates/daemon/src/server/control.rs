@@ -245,6 +245,9 @@ pub(super) struct WorkerInfo {
     mcp_notes: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
+    /// Stopped by `kill`, itself or as one under what was killed: `comos top` does not show it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    killed: bool,
 }
 
 impl WorkerInfo {
@@ -602,6 +605,14 @@ async fn head_commit(cwd: &str) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+#[derive(Deserialize)]
+pub(super) struct PruneParams {
+    #[serde(rename = "as")]
+    caller: String,
+    /// Only workers that exited longer ago than this, as `30m` or `7d`; all without it.
+    older_than: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1781,6 +1792,7 @@ impl Daemon {
             done_when: None,
             mcp_notes: missing.clone(),
             started_at: row.started_at,
+            killed: false,
         };
         let mut workers = self.workers();
         // From here the slot holds the name. Released in the same locked step, and before
@@ -3263,7 +3275,119 @@ impl Daemon {
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
         // Also for one that has exited, which stops whatever is still under it.
         let stopped = self.stop_tree(&p.worker, &p.caller);
+        for (name, w) in self.workers().slots.iter_mut() {
+            if *name == p.worker || stopped.contains(name) || w.lineage.contains(&p.worker) {
+                w.info.killed = true;
+            }
+        }
         Ok(json!({ "ok": true, "stopped": stopped }))
+    }
+
+    /// Forget the exited workers below the caller (the rule of `kill`), with their finished
+    /// tasks and events. Token and cost totals stay.
+    pub(super) fn prune(self: &Arc<Self>, p: PruneParams) -> RpcResult {
+        self.actor(&p.caller)?;
+        let age = p
+            .older_than
+            .as_deref()
+            .map(|d| super::stats::window("older_than", d))
+            .transpose()?;
+        let before = age.map(|s| OffsetDateTime::now_utc() - time::Duration::seconds(s));
+        let rows = self.store().workers().map_err(store_err)?;
+        let mut found = self.exited_below(&p.caller, &rows);
+        found.sort();
+        let (mut pruned, mut tasks, mut events) = (Vec::new(), 0, 0);
+        for (name, started_at) in found {
+            if !self.hold_exited(&name, started_at) {
+                continue;
+            }
+            let done = self.forget(&name, started_at, before);
+            if matches!(done, Ok(Some(_))) {
+                self.workers().slots.remove(&name);
+            }
+            self.workers().release(&name);
+            if let Some((t, e)) = done? {
+                tasks += t;
+                events += e;
+                pruned.push(name);
+            }
+        }
+        self.notify.notify_waiters();
+        Ok(json!({ "pruned": pruned, "tasks": tasks, "events": events }))
+    }
+
+    /// The exited workers `caller` is above, each with when it started: those this daemon
+    /// ran, and those only an earlier one's stored rows know. One with a live worker still
+    /// under it is left out.
+    fn exited_below(
+        &self,
+        caller: &str,
+        rows: &[comos_store::Worker],
+    ) -> Vec<(String, OffsetDateTime)> {
+        let workers = self.workers();
+        let below = |name: &str, lineage: &[String]| {
+            caller == HUMAN || (caller != name && lineage.iter().any(|a| a == caller))
+        };
+        let parent_of_live = |name: &str| {
+            workers
+                .values()
+                .any(|w| w.info.state != "exited" && w.lineage.iter().any(|a| a == name))
+        };
+        let ran = workers
+            .iter()
+            .filter(|(name, w)| w.info.state == "exited" && below(name, &w.lineage))
+            .map(|(name, w)| (name.clone(), w.info.started_at));
+        let stored = rows
+            .iter()
+            .filter(|r| r.exited && !workers.contains_key(&r.name))
+            .filter(|r| {
+                let lineage = match r.lineage.is_empty() {
+                    true => stored_lineage(r, rows),
+                    false => r.lineage.clone(),
+                };
+                below(&r.name, &lineage)
+            })
+            .map(|r| (r.name.clone(), r.started_at));
+        ran.chain(stored)
+            .filter(|(name, _)| !parent_of_live(name))
+            .collect()
+    }
+
+    /// Reserve the name of an exited worker while it is forgotten, so no spawn takes it
+    /// meanwhile. False when the name has moved on, or its end is still being recorded.
+    fn hold_exited(&self, name: &str, started_at: OffsetDateTime) -> bool {
+        let mut workers = self.workers();
+        let same = workers
+            .get(name)
+            .is_none_or(|w| w.info.state == "exited" && w.info.started_at == started_at);
+        if !same || workers.reserved.contains_key(name) {
+            return false;
+        }
+        workers.reserved.insert(name.to_owned(), None);
+        true
+    }
+
+    /// Delete what is stored of a held exited worker, unless it exited at `before` or later,
+    /// or a handover from it is under way. Returns how many tasks and events went.
+    fn forget(
+        &self,
+        name: &str,
+        started_at: OffsetDateTime,
+        before: Option<OffsetDateTime>,
+    ) -> Result<Option<(usize, usize)>, RpcError> {
+        let mut store = self.store();
+        // With an age, only a recorded exit that old will do: just after its name is free,
+        // an exit is not recorded yet.
+        if let Some(before) = before {
+            let exited = store.exited_at(name, started_at).map_err(store_err)?;
+            if exited.is_none_or(|exited| exited >= before) {
+                return Ok(None);
+            }
+        }
+        if store.worker_has_successor(name).map_err(store_err)? {
+            return Ok(None);
+        }
+        store.prune_worker(name, started_at).map(Some).map_err(store_err)
     }
 }
 
@@ -3478,6 +3602,7 @@ mod tests {
             done_when: None,
                 mcp_notes: Vec::new(),
                 started_at: OffsetDateTime::now_utc(),
+                killed: false,
             },
             commands: mpsc::unbounded_channel().0,
             kill: None,
