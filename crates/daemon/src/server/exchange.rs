@@ -62,6 +62,12 @@ struct Activity {
     doing: Option<String>,
 }
 
+/// Most open asks `asks` lists.
+const ASKS_MAX: usize = 200;
+
+/// Longest first line of an ask's text that `asks` shows, in characters.
+const ASK_TEXT_MAX: usize = 120;
+
 /// Longest `doing` line, in characters.
 const DOING_MAX: usize = 120;
 
@@ -271,6 +277,40 @@ impl Daemon {
             }
         }
         Ok(out)
+    }
+
+    /// Every open ask on this machine, newest first, for `comos top`: who asked whom, where
+    /// it is, and what the turn answering it is doing. Asks past their time to live are left
+    /// out; nothing will answer them.
+    pub(super) fn asks(&self) -> RpcResult {
+        let now = OffsetDateTime::now_utc();
+        let asks = self.store().open_asks().map_err(store_err)?;
+        let rows: Vec<Value> = asks
+            .iter()
+            .rev()
+            .filter(|m| !m.envelope.is_expired(now))
+            .take(ASKS_MAX)
+            .map(|m| {
+                let text = m.envelope.body.text.lines().next().unwrap_or("");
+                let mut row = json!({
+                    "id": m.envelope.id,
+                    "thread": m.envelope.thread,
+                    "from": m.envelope.from.to_string(),
+                    "to": m.to_endpoint,
+                    "state": m.state,
+                    "text": text.chars().take(ASK_TEXT_MAX).collect::<String>(),
+                    "created_at": m.envelope.created_at.unix_timestamp(),
+                });
+                if let Some(p) = &m.progress {
+                    row["progress"] = json!(p);
+                }
+                if let Some(a) = self.answering.of(m.envelope.id) {
+                    row["answering"] = a;
+                }
+                row
+            })
+            .collect();
+        Ok(json!(rows))
     }
 
     /// How many asks `caller` has open on `thread`.

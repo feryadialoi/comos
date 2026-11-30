@@ -377,6 +377,7 @@ mod tests {
                     tool(22, 1101, "agy.site.w1", "task-site-0003", "npm run deploy"),
                 ],
                 watched: None,
+                asks: Vec::new(),
             },
             0,
         );

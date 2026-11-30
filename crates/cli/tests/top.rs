@@ -39,7 +39,7 @@ say '{"type":"agent_settled","aborted":false}'
 while read -r line; do :; done
 "#;
 
-const KEYS: &str = "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q";
+const KEYS: &str = "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
@@ -511,4 +511,47 @@ fn hook_model_shows_in_peers_and_top_once() {
 
     supervisor.tool("comos_kill", json!({ "worker": worker }));
     drop(supervisor);
+}
+
+/// Asks between agents that are no workers, all of the review's day, show: counted in the
+/// header, pointed to from the empty tree, and listed by the asks view with their state.
+#[test]
+fn asks_between_live_agents_show_without_any_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let home = dir.path().join("h");
+    std::fs::create_dir_all(&home).expect("home");
+    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    let _guard = common::DaemonGuard::new(&home);
+    let mut asker = Mcp::start(&home, "pi", "p", dir.path());
+    let mut answerer = Mcp::start(&home, "claude", "p", dir.path());
+    asker.tool("comos_whoami", json!({}));
+    answerer.tool("comos_whoami", json!({}));
+    asker.tool(
+        "comos_ask",
+        json!({ "to": "claude.p.1", "text": "Review the parser\nsecond line" }),
+    );
+
+    let once = |view: &str| {
+        let out = top(&home, Some("100"))
+            .args(["--once", "--view", view])
+            .output()
+            .expect("top");
+        text(&out).0
+    };
+    let tree = once("tree");
+    line_with(&tree, "1 asks open");
+    line_with(&tree, "k shows 1 open asks");
+
+    let asks = once("asks");
+    let row = line_with(&asks, "pi.p.1 → claude.p.1");
+    assert!(row.contains("delivered"), "{asks}");
+    assert!(row.trim_start_matches('│').trim_start().starts_with('›'), "{asks}");
+    // The selected ask's first line, and only that.
+    line_with(&asks, "\"Review the parser\"");
+    assert!(!asks.contains("second line"), "{asks}");
+
+    // Read by its answerer: the state moves on.
+    answerer.tool("comos_inbox", json!({}));
+    let asks = once("asks");
+    assert!(line_with(&asks, "pi.p.1 → claude.p.1").contains("read"), "{asks}");
 }

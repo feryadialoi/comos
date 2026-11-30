@@ -122,6 +122,32 @@ pub struct ApprovalRow {
     pub full: Option<String>,
 }
 
+/// One open ask of the `asks` answer, newest first: any agent's, workers' or not.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AskRow {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+    pub state: String,
+    /// The first line of the ask.
+    #[serde(default)]
+    pub text: String,
+    /// Unix seconds.
+    pub created_at: i64,
+    pub progress: Option<String>,
+    /// What the woken turn answering it is doing.
+    pub answering: Option<Answering>,
+}
+
+/// `answering` of an ask: how long its turn has run, how long since its last event, and its
+/// last tool call.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Answering {
+    pub for_s: u64,
+    pub quiet_s: Option<u64>,
+    pub doing: Option<String>,
+}
+
 /// One event of the `events` or `watch` answer.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct FeedEvent {
@@ -450,6 +476,8 @@ pub enum View {
     Timeline,
     /// The `stats` report of the last hour.
     Stats,
+    /// Every open ask, between any agents.
+    Asks,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,6 +547,8 @@ pub struct Update {
     /// The `stats` report of the last hour, when the stats view asked for it and the daemon
     /// has it.
     pub stats: Option<serde_json::Value>,
+    /// Every open ask; empty from a daemon older than `asks`.
+    pub asks: Vec<AskRow>,
 }
 
 pub struct App {
@@ -543,6 +573,9 @@ pub struct App {
     pub view: View,
     /// The `stats` report last read, for the stats view.
     pub stats: Option<serde_json::Value>,
+    pub asks: Vec<AskRow>,
+    /// The ask selected in the asks view, by id.
+    pub ask_selected: Option<String>,
     pub selected: Option<NodeId>,
     pub collapsed: HashSet<NodeId>,
     pub detail_open: bool,
@@ -583,6 +616,8 @@ impl App {
             watched: None,
             view: View::Tree,
             stats: None,
+            asks: Vec::new(),
+            ask_selected: None,
             selected: None,
             collapsed: HashSet::new(),
             detail_open: true,
@@ -613,6 +648,8 @@ impl App {
             .filter_map(|p| Some((p.name, p.model?)))
             .collect();
         self.approvals = update.approvals;
+        self.asks = update.asks;
+        self.keep_ask_selection();
         if let Some(tasks) = update.tasks {
             self.tasks = tasks;
         }
@@ -674,6 +711,27 @@ impl App {
         if next.is_some() && next != card {
             self.swapped_at = Some(now);
         }
+    }
+
+    /// Keep the asks view's selection on an ask still open, else the first.
+    fn keep_ask_selection(&mut self) {
+        let open = |id: &String| self.asks.iter().any(|a| a.id == *id);
+        if !self.ask_selected.as_ref().is_some_and(open) {
+            self.ask_selected = self.asks.first().map(|a| a.id.clone());
+        }
+    }
+
+    /// Where the selected ask is in the list.
+    pub fn ask_index(&self) -> Option<usize> {
+        let id = self.ask_selected.as_ref()?;
+        self.asks.iter().position(|a| a.id == *id)
+    }
+
+    fn step_ask(&mut self, by: isize) {
+        let at = self.ask_index().unwrap_or(0);
+        let last = self.asks.len().saturating_sub(1);
+        let next = at.saturating_add_signed(by).min(last);
+        self.ask_selected = self.asks.get(next).map(|a| a.id.clone());
     }
 
     pub fn worker(&self, name: &str) -> Option<&WorkerRow> {
@@ -1076,10 +1134,12 @@ impl App {
                 .map(id)
                 .filter(|n| matches!(n, NodeId::Worker(_)))
                 .collect(),
-            View::Tree | View::Graph | View::Stats => layout::visible(&self.tree, &self.collapsed)
-                .into_iter()
-                .map(id)
-                .collect(),
+            View::Tree | View::Graph | View::Stats | View::Asks => {
+                layout::visible(&self.tree, &self.collapsed)
+                    .into_iter()
+                    .map(id)
+                    .collect()
+            }
         }
     }
 
@@ -1352,14 +1412,18 @@ impl App {
         }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Char(view @ ('g' | 'w' | 't' | 's')) if self.focus.is_none() => {
+            KeyCode::Char(view @ ('g' | 'w' | 't' | 's' | 'k')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
                     't' => View::Timeline,
                     's' => View::Stats,
+                    'k' => View::Asks,
                     _ => View::Tree,
                 };
                 self.keep_selection();
+            }
+            KeyCode::Up | KeyCode::Down if self.focus.is_none() && self.view == View::Asks => {
+                self.step_ask(if code == KeyCode::Up { -1 } else { 1 });
             }
             KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right => {
                 if self.focus.is_some() {

@@ -528,6 +528,7 @@ impl Daemon {
             "nudge" => self.nudge(params(req.params)?).await,
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
+            "asks" => self.asks(),
             "limits" => self.limits(),
             "stats" => self.stats(params(req.params)?),
             "events" => self.events(params(req.params)?).await,

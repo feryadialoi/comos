@@ -13,7 +13,9 @@ use time::OffsetDateTime;
 use super::focus;
 use super::layout::{self, CARD_HEIGHT, Handed};
 use super::request::{self, Row, Seen, Sight};
-use super::state::{App, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis};
+use super::state::{
+    App, AskRow, FeedEvent, Link, Mode, NodeId, Phase, Shown, View, WINDOW_MS, millis,
+};
 use crate::events::{self, fit, model_name, one_line};
 
 /// Event lines the open detail card asks for.
@@ -163,6 +165,8 @@ fn main_height(app: &App, width: u16, now: i64) -> u16 {
         View::Tree => tree_lines(app, inner, now).0.len(),
         View::Graph => graph_of(app, now).height,
         View::Timeline => app.workers.len() + 2,
+        // A line per ask, and the selected one's text under it.
+        View::Asks => app.asks.len() + usize::from(!app.asks.is_empty()),
         // Cards of their own in place of the main card.
         View::Stats => {
             let rows: usize = stats_cards(app).iter().map(|(_, lines)| lines.len() + 2).sum();
@@ -365,6 +369,12 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
             (" · ".to_owned(), dim()),
             (format!("{tokens}{tokens_word}"), Style::new()),
         ];
+        // Asks between agents that are no workers count too: they are work going on.
+        if app.focus.is_none() && !app.asks.is_empty() {
+            let word = if long { " asks open" } else { " asks" };
+            pieces.push((" · ".to_owned(), dim()));
+            pieces.push((format!("{}{word}", app.asks.len()), Style::new()));
+        }
         if let Some((used, budget, daily)) = app.focus_budget() {
             let word = if long { "subtree budget" } else { "budget" };
             let (spent, budget_text) = (layout::tokens(used), layout::tokens(budget));
@@ -403,10 +413,20 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Graph => "graph · ▼ supervises  ┊ handed over",
         View::Timeline => "timeline · last 30 minutes",
         View::Stats => return stats_view(buf, area, app),
+        View::Asks => "asks · open threads between any agents",
     };
     let inside = card(buf, area, vec![(title.into(), bold())], None, dim());
+    // Asks between live agents are there with no worker at all.
+    if app.view == View::Asks {
+        return asks_view(buf, inside, app, now);
+    }
     if app.workers.is_empty() {
+        let asks = format!(
+            "no workers yet: comos spawn --kind <kind> · k shows {} open asks",
+            app.asks.len()
+        );
         let text = match app.link {
+            Link::Online if !app.asks.is_empty() => asks.as_str(),
             Link::Online => "no workers yet: comos spawn --kind <kind>",
             _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
         };
@@ -418,7 +438,89 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Tree => tree_view(buf, inside, app, now),
         View::Graph => graph_view(buf, inside, app, now),
         View::Timeline => timeline_view(buf, inside, app, now),
-        View::Stats => {}
+        View::Stats | View::Asks => {}
+    }
+}
+
+/// What an ask's answerer is doing, as the asks view says it: its woken turn's last event and
+/// tool call, else the answerer's latest progress line.
+pub(super) fn ask_activity(ask: &AskRow) -> (String, Style) {
+    if let Some(a) = &ask.answering {
+        let ms = |s: u64| i64::try_from(s.saturating_mul(1000)).unwrap_or(i64::MAX);
+        let when = match a.quiet_s {
+            Some(q) => format!("quiet {}", layout::age(ms(q))),
+            None => format!("running {}", layout::rough_age(ms(a.for_s))),
+        };
+        let doing = a.doing.as_deref().map(|d| format!(" · {}", one_line(d)));
+        return (format!("{when}{}", doing.unwrap_or_default()), Style::new());
+    }
+    match &ask.progress {
+        Some(p) => (format!("progress: {}", one_line(p)), Style::new()),
+        None => (String::new(), dim()),
+    }
+}
+
+/// An ask's state word and its style: waiting to be read is amber, as the answer is not
+/// being worked on yet.
+fn ask_state(state: &str) -> (String, Style) {
+    let style = match state {
+        "queued" | "delivered" => amber(),
+        _ => Style::new(),
+    };
+    (state.to_owned(), style)
+}
+
+/// The asks view: one line per open ask, newest first, the selected one with its text.
+fn asks_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    let width = usize::from(area.width);
+    if app.asks.is_empty() {
+        let text = match app.link {
+            Link::Online => "no open asks",
+            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+        };
+        put(buf, area, 0, &line(vec![(text.into(), dim())], width));
+        return;
+    }
+    let pair = |a: &AskRow| format!("{} → {}", one_line(&a.from), one_line(&a.to));
+    let pair_width = app.asks.iter().map(|a| columns(&pair(a))).max().unwrap_or(0);
+    let pair_width = pair_width.min(width / 2);
+    let selected = app.ask_index();
+    let mut rows: Vec<Line<'static>> = Vec::new();
+    for (at, ask) in app.asks.iter().enumerate() {
+        let here = selected == Some(at);
+        let age = layout::rough_age(now - ask.created_at.saturating_mul(1000));
+        let (mark_text, mark_style) = mark(&ask.to);
+        let (state, state_style) = ask_state(&ask.state);
+        let (doing, doing_style) = ask_activity(ask);
+        let left = format!("{}{mark_text} ", if here { "› " } else { "  " });
+        let fixed = columns(&left) + pair_width + 2 + 10 + 2 + columns(&age) + 1;
+        let room = width.saturating_sub(fixed);
+        let (doing, _, _) = fit(&doing, room);
+        let pad = room.saturating_sub(columns(&doing));
+        let name_style = if here { bold() } else { Style::new() };
+        let (pair_text, _, _) = fit(&pair(ask), pair_width);
+        let pair_pad = pair_width.saturating_sub(columns(&pair_text));
+        rows.push(line(
+            vec![
+                (left, mark_style),
+                (format!("{pair_text}{}  ", " ".repeat(pair_pad)), name_style),
+                (format!("{state:<10}  "), state_style),
+                (format!("{doing}{} ", " ".repeat(pad)), doing_style),
+                (age, dim()),
+            ],
+            width,
+        ));
+        if here {
+            let text = format!("    \"{}\"", one_line(&ask.text));
+            rows.push(line(vec![(text, dim())], width));
+        }
+    }
+    // Keep the selection on the screen.
+    let height = usize::from(area.height);
+    let at = selected.unwrap_or(0) + 1;
+    let skip = (at + 1).saturating_sub(height);
+    for (row, text) in rows.iter().skip(skip).enumerate() {
+        put(buf, area, row as u16, text);
     }
 }
 
@@ -1159,11 +1261,11 @@ fn keys(width: usize, focused: bool) -> &'static str {
     } else {
         (
             [
-                "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
-                "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · c cancel · h handover · q",
-                "g/w/t/s view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
+                "g/w/t/s/k view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
             ],
-            "g w t s · f focus · q quit",
+            "g w t s k · f focus · q quit",
         )
     };
     hints
@@ -1334,6 +1436,7 @@ pub(super) mod tests {
                 events,
                 tools: Vec::new(),
                 watched: Some(("task-lead-0001".into(), true, watched)),
+                asks: Vec::new(),
             },
             0,
         );
@@ -1482,11 +1585,34 @@ pub(super) mod tests {
         has(&frame, "10:01:03  tool          Read src/lib.rs");
         has(
             &frame,
-            "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
+            "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
         );
         assert!(!frame.contains("second line"), "{frame}");
         // Newest last.
         assert!(frame.find("cargo test") < frame.find("src/lib.rs"));
+    }
+
+    #[test]
+    fn an_asks_activity_is_its_turns_last_event_else_its_progress() {
+        use crate::top::state::{Answering, AskRow};
+        let mut ask = AskRow::default();
+        assert_eq!(ask_activity(&ask).0, "");
+        ask.progress = Some("12 of 16 laws".into());
+        assert_eq!(ask_activity(&ask).0, "progress: 12 of 16 laws");
+        // A woken turn's own events win over a progress line.
+        ask.answering = Some(Answering {
+            for_s: 240,
+            quiet_s: Some(12),
+            doing: Some("Read: laws.md".into()),
+        });
+        assert_eq!(ask_activity(&ask).0, "quiet 12s · Read: laws.md");
+        // A one-shot turn reports no events: only how long it has run.
+        ask.answering = Some(Answering {
+            for_s: 1778,
+            quiet_s: None,
+            doing: None,
+        });
+        assert_eq!(ask_activity(&ask).0, "running 29m");
     }
 
     #[test]

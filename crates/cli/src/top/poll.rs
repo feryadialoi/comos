@@ -171,6 +171,11 @@ impl Poller {
             true => call(client, "stats", json!({ "since": STATS_SINCE })).await.ok(),
             false => None,
         };
+        // A daemon older than `asks` still shows everything else.
+        let asks = match call(client, "asks", json!({})).await {
+            Ok(answer) => parse(answer).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
         self.cursor = cursor;
         self.tasks_read = true;
         Ok(Update {
@@ -183,6 +188,7 @@ impl Poller {
             tools,
             watched,
             stats,
+            asks,
         })
     }
 }
