@@ -7,7 +7,7 @@
 #   ./install.sh --agents "claude pi"
 #
 # For each agent it finds (claude, codex, agy, opencode, pi) it registers the comos MCP server,
-# adds the live-nudge hooks (DESIGN.md section 8) and the comos skill and, for claude and codex,
+# adds the live-nudge hooks (DESIGN.md section 8) and the comos skill and, for claude, codex and agy,
 # allows the comos tools without a prompt. Every config file it edits is copied to <file>.bak-comos first.
 # Running it again changes nothing that is already in place.
 
@@ -25,7 +25,7 @@ Install ComOS and connect it to the coding agents on this machine.
   ./install.sh --agents "claude pi"                    only these agents
 
 For each agent it finds (claude, codex, agy, opencode, pi) it registers the comos MCP server,
-adds the live-nudge hooks and the comos skill and, for claude and codex, allows the comos tools
+adds the live-nudge hooks and the comos skill and, for claude, codex and agy, allows the comos tools
 without a prompt. Every config file it edits is copied to <file>.bak-comos first. Running it again changes
 nothing that is already in place.
 USAGE
@@ -160,6 +160,10 @@ setup_agy() {
         jq_edit "$f" '.comos = {Stop: [{type: "command", command: ($bin + " hook --kind agy stop"), timeout: 10}]}'
         say "hooks: added to $f"
     fi
+    # The same rule a woken agy gets through --settings; `mcp(comos)` alone does not match the tools.
+    f="$HOME/.gemini/antigravity-cli/settings.json"
+    if jq -e '(.permissions.allow // []) | index("mcp(comos/*)")' "$f" >/dev/null 2>&1; then say "allow rule: already in $f"
+    else jq_edit "$f" '.permissions.allow = ((.permissions.allow // []) + ["mcp(comos/*)"])'; say "allow rule: mcp(comos/*) added"; fi
 }
 
 setup_opencode() {
