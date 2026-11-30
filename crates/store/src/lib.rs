@@ -241,7 +241,8 @@ CREATE TABLE IF NOT EXISTS tasks (
     updated_at TEXT NOT NULL,
     handoff     TEXT,
     handed_from TEXT,
-    root        TEXT
+    root        TEXT,
+    usage_at    INTEGER
 );
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
@@ -298,12 +299,18 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("workers", "lineage", "TEXT")?;
     add("tasks", "root", "TEXT")?;
     add("endpoints", "model", "TEXT")?;
+    add("tasks", "usage_at", "INTEGER")?;
     Ok(())
 }
 
 fn ts(t: OffsetDateTime) -> Result<String> {
     t.format(&Rfc3339)
         .map_err(|e| StoreError::Invalid(e.to_string()))
+}
+
+/// A time as the integer columns keep it: milliseconds since the Unix epoch.
+pub fn unix_ms(t: OffsetDateTime) -> i64 {
+    (t.unix_timestamp_nanos() / 1_000_000) as i64
 }
 
 fn parse_ts(s: &str) -> rusqlite::Result<OffsetDateTime> {
@@ -619,10 +626,16 @@ impl Store {
         Ok(n == 1)
     }
 
-    pub fn set_task_usage(&self, id: Uuid, usage: &serde_json::Value) -> Result<()> {
+    /// Store the usage of a task's turn, which ended at `at`.
+    pub fn set_task_usage(
+        &self,
+        id: Uuid,
+        usage: &serde_json::Value,
+        at: OffsetDateTime,
+    ) -> Result<()> {
         self.conn.execute(
-            "UPDATE tasks SET usage = ?2 WHERE id = ?1",
-            params![id.to_string(), usage.to_string()],
+            "UPDATE tasks SET usage = ?2, usage_at = ?3 WHERE id = ?1",
+            params![id.to_string(), usage.to_string(), unix_ms(at)],
         )?;
         Ok(())
     }
@@ -637,15 +650,18 @@ impl Store {
         Ok(())
     }
 
-    /// Every token of the tasks under the root supervisor `root`, the cached ones too.
-    pub fn root_tokens(&self, root: &str) -> Result<u64> {
+    /// Every token of the tasks under the root supervisor `root`, the cached ones too: of the
+    /// turns that ended at `since` or later, or of all with no `since`. A turn stored before
+    /// usage kept its end time counts only with no `since`.
+    pub fn root_tokens(&self, root: &str, since: Option<OffsetDateTime>) -> Result<u64> {
         let total: i64 = self.conn.query_row(
             "SELECT COALESCE(SUM(
                 COALESCE(json_extract(usage, '$.input_tokens'), 0)
                 + COALESCE(json_extract(usage, '$.output_tokens'), 0)
                 + COALESCE(json_extract(usage, '$.cached_tokens'), 0)), 0)
-             FROM tasks WHERE root = ?1 AND usage IS NOT NULL",
-            params![root],
+             FROM tasks WHERE root = ?1 AND usage IS NOT NULL
+               AND (?2 IS NULL OR usage_at >= ?2)",
+            params![root, since.map(unix_ms)],
             |r| r.get(0),
         )?;
         Ok(u64::try_from(total).unwrap_or(0))
@@ -1381,7 +1397,7 @@ mod tests {
         }
         let s = Store::open(&path).expect("open");
         let usage = serde_json::json!({ "input_tokens": 1 });
-        s.set_task_usage(id, &usage).expect("usage");
+        s.set_task_usage(id, &usage, now()).expect("usage");
         assert_eq!(s.task(id).expect("task").expect("row").usage, Some(usage));
         let mut t = s.task(id).expect("task").expect("row");
         t.id = Uuid::now_v7();
@@ -1391,6 +1407,49 @@ mod tests {
             s.task(t.id).expect("task").expect("row").check.as_deref(),
             Some("true")
         );
+    }
+
+    #[test]
+    fn a_roots_tokens_count_from_a_time_on_and_old_usage_has_no_time() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let old_id = Uuid::now_v7();
+        {
+            // A task as comosd stored it before usage kept the time its turn ended.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 policy TEXT, state TEXT NOT NULL, result TEXT, usage TEXT, \"check\" TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, handoff TEXT,
+                 handed_from TEXT, root TEXT);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state, usage,
+                    created_at, updated_at, root)
+                 VALUES (?1, 'w', 's', 'p', 'human', 'done', '{\"input_tokens\":7}', ?2, ?2, 'r')",
+                params![old_id.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old row");
+        }
+        let s = Store::open(&path).expect("migrate");
+        let noon = OffsetDateTime::from_unix_timestamp(1_800_000_000).expect("time");
+        let second = time::Duration::seconds(1);
+        let mut t = s.task(old_id).expect("task").expect("row");
+        for (ended, tokens) in [(noon - second, 100), (noon, 20), (noon + second, 3)] {
+            t.id = Uuid::now_v7();
+            s.insert_task(&t).expect("insert");
+            s.set_task_root(t.id, "r").expect("root");
+            let usage = serde_json::json!({ "input_tokens": tokens });
+            s.set_task_usage(t.id, &usage, ended).expect("usage");
+        }
+        let tokens = |since| s.root_tokens("r", since).expect("tokens");
+        assert_eq!(tokens(None), 130);
+        // From a time on: the turn that ended at it counts, and the old row never does.
+        assert_eq!(tokens(Some(noon)), 23);
+        assert_eq!(tokens(Some(noon + second + second)), 0);
+        assert_eq!(s.root_tokens("other", None).expect("tokens"), 0);
     }
 
     #[test]

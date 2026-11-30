@@ -81,7 +81,11 @@ pub struct LimitsRow {
     pub max_workers_per_supervisor: usize,
     pub max_workers: usize,
     pub subtree_token_budget: Option<u64>,
-    /// With a budget, root supervisor -> the tokens its subtree has used.
+    /// `day` when the budget is of the tokens since local midnight. A daemon from before the
+    /// daily budget says nothing, and counts all of them.
+    #[serde(default)]
+    pub budget_window: Option<String>,
+    /// With a budget, root supervisor -> the tokens its subtree has used in that window.
     #[serde(default)]
     pub subtree_tokens: HashMap<String, u64>,
 }
@@ -702,12 +706,14 @@ impl App {
 
     /// With a budget, what the focused subtree has used and may use. The daemon counts it from
     /// the root of the chain, which is the focused supervisor unless its own record is gone.
-    pub fn focus_budget(&self) -> Option<(u64, u64)> {
+    /// The last says whether both are of today only.
+    pub fn focus_budget(&self) -> Option<(u64, u64, bool)> {
         let limits = self.limits.as_ref()?;
         let budget = limits.subtree_token_budget?;
         let (worker, _) = *self.focus_cards().first()?;
         let used = limits.subtree_tokens.get(&worker.root).copied();
-        Some((used.unwrap_or(0), budget))
+        let daily = limits.budget_window.as_deref() == Some("day");
+        Some((used.unwrap_or(0), budget, daily))
     }
 
     pub fn selected_worker(&self) -> Option<&WorkerRow> {

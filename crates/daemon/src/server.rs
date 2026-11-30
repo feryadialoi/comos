@@ -71,7 +71,12 @@ struct Daemon {
     activity_seq: AtomicU64,
     /// Wakes the accept loop when idle state may have changed.
     idle_notify: Notify,
+    /// The time in the local zone, which decides where a day of the token budget starts. A
+    /// field, so a test sets it.
+    clock: Clock,
 }
+
+type Clock = Box<dyn Fn() -> OffsetDateTime + Send + Sync>;
 
 struct ConnectionGuard(Arc<Daemon>);
 
@@ -114,6 +119,16 @@ type RpcResult = Result<Value, RpcError>;
 /// When `idle_exit` is `Some` and non-zero, exits cleanly after that duration with no client
 /// connections, no live workers, and no running wakes.
 pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), ServeError> {
+    serve_in(time::UtcOffset::UTC, paths, idle_exit).await
+}
+
+/// [`serve`] in the time zone `zone`, where a day of the token budget starts at its midnight.
+/// The caller reads it before it starts threads: the local offset cannot be read safely after.
+pub async fn serve_in(
+    zone: time::UtcOffset,
+    paths: Paths,
+    idle_exit: Option<Duration>,
+) -> Result<(), ServeError> {
     paths.ensure_home()?;
     let lock = File::options()
         .create(true)
@@ -182,6 +197,7 @@ pub async fn serve(paths: Paths, idle_exit: Option<Duration>) -> Result<(), Serv
         connections: AtomicUsize::new(0),
         activity_seq: AtomicU64::new(0),
         idle_notify: Notify::new(),
+        clock: Box::new(move || OffsetDateTime::now_utc().to_offset(zone)),
     });
     daemon.start_mesh()?;
     daemon.restore_workers(persisted_workers);

@@ -230,6 +230,9 @@ enum Cmd {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    // Read while the process has one thread, as it can only be read safely then. The daemon's
+    // day of the token budget starts at this zone's midnight.
+    let zone = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
     match cli.cmd {
         Cmd::Kinds => {
             for k in AgentKind::ALL {
@@ -247,7 +250,7 @@ fn main() -> ExitCode {
         // Reads the local time offset and then builds its own runtime.
         Cmd::Top { once, focus } => top::run(once, focus),
         cmd => match runtime(&cmd) {
-            Ok(rt) => rt.block_on(run(cmd)),
+            Ok(rt) => rt.block_on(run(cmd, zone)),
             Err(e) => fail(e),
         },
     }
@@ -278,7 +281,7 @@ fn fail(e: impl std::fmt::Display) -> ExitCode {
     ExitCode::FAILURE
 }
 
-async fn run(cmd: Cmd) -> ExitCode {
+async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
     let paths = match Paths::from_env() {
         Ok(p) => p,
         Err(e) => return fail(e),
@@ -286,7 +289,7 @@ async fn run(cmd: Cmd) -> ExitCode {
     match cmd {
         Cmd::Daemon { idle_exit } => {
             let idle_exit = idle_exit.filter(|&s| s > 0).map(std::time::Duration::from_secs);
-            match comos_daemon::serve(paths, idle_exit).await {
+            match comos_daemon::serve_in(zone, paths, idle_exit).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => fail(e),
             }

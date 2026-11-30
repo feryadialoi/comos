@@ -310,6 +310,19 @@ pub struct Limits {
     /// Tokens the workers under one root supervisor may use before it gets no more spawns or
     /// dispatches. `None` is no budget.
     pub subtree_token_budget: Option<u64>,
+    /// What the budget is of: a day's tokens, or all a root supervisor ever used.
+    pub budget_window: BudgetWindow,
+}
+
+/// The time `subtree_token_budget` covers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BudgetWindow {
+    /// The turns that ended since local midnight: the budget is per day.
+    #[default]
+    Day,
+    /// Every turn the store holds: the usage never resets.
+    Total,
 }
 
 impl Default for Limits {
@@ -324,6 +337,7 @@ impl Default for Limits {
             max_workers_per_supervisor: 6,
             max_workers: 10,
             subtree_token_budget: None,
+            budget_window: BudgetWindow::Day,
         }
     }
 }

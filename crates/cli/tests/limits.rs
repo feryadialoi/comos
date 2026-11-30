@@ -1,5 +1,7 @@
 //! Bounded supervision (DESIGN.md section 10): depth, live workers and the subtree token budget.
 //! A real daemon, real git and a shell script that speaks pi's protocol, no mocks.
+//! The budgets here are of all time (`budget_window = "total"`), so no result depends on the
+//! day the test runs in; the daily window is tested with a set clock in the daemon's own tests.
 
 mod common;
 
@@ -465,7 +467,7 @@ fn a_refused_worktree_spawn_leaves_nothing_behind() {
 #[test]
 fn a_subtree_over_its_token_budget_gets_no_spawn_or_dispatch() {
     // Two turns are exactly the budget, which is not yet more than it.
-    let d = Daemon::start("subtree_token_budget = 2468\n");
+    let d = Daemon::start("subtree_token_budget = 2468\nbudget_window = \"total\"\n");
     let root = d.session();
     let lead = d.spawn(&root.name);
     let lead_session = d.register(&lead);
@@ -523,7 +525,7 @@ fn a_subtree_over_its_token_budget_gets_no_spawn_or_dispatch() {
 
 #[test]
 fn a_dispatch_at_the_budget_is_still_allowed() {
-    let d = Daemon::start("subtree_token_budget = 2468\n");
+    let d = Daemon::start("subtree_token_budget = 2468\nbudget_window = \"total\"\n");
     let worker = d.spawn("human");
     d.turn(&worker);
     d.turn(&worker);
@@ -535,7 +537,7 @@ fn a_dispatch_at_the_budget_is_still_allowed() {
 
 #[test]
 fn a_handover_to_an_existing_worker_is_a_dispatch_for_the_budget() {
-    let d = Daemon::start("subtree_token_budget = 1000\n");
+    let d = Daemon::start("subtree_token_budget = 1000\nbudget_window = \"total\"\n");
     let (busy, spare) = (d.spawn("human"), d.spawn("human"));
     let held = d.dispatch(&busy, "please-hold");
     d.until_task(&held, "running");
@@ -597,7 +599,7 @@ fn the_mcp_tools_pass_a_refusal_through() {
 
 #[test]
 fn top_shows_depth_full_the_machine_limit_and_the_budget() {
-    let d = Daemon::start("max_workers_per_supervisor = 2\nsubtree_token_budget = 5000\n");
+    let d = Daemon::start("max_workers_per_supervisor = 2\nsubtree_token_budget = 5000\nbudget_window = \"total\"\n");
     let root = d.session();
     let lead = d.spawn(&root.name);
     let _lead = d.register(&lead);
@@ -726,7 +728,7 @@ fn the_cli_in_a_workers_shell_acts_as_that_worker() {
 
 #[test]
 fn a_workers_shell_is_held_to_its_subtree_budget() {
-    let d = Daemon::start("subtree_token_budget = 1000\n");
+    let d = Daemon::start("subtree_token_budget = 1000\nbudget_window = \"total\"\n");
     let root = d.session();
     let lead = d.spawn(&root.name);
     // Under budget it spawns and dispatches. Once the child's turn is stored, the root's

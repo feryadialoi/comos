@@ -360,7 +360,7 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
             (" · ".to_owned(), dim()),
             (format!("{tokens}{tokens_word}"), Style::new()),
         ];
-        if let Some((used, budget)) = app.focus_budget() {
+        if let Some((used, budget, daily)) = app.focus_budget() {
             let word = if long { "subtree budget" } else { "budget" };
             let (spent, budget_text) = (layout::tokens(used), layout::tokens(budget));
             // Over it, the daemon refuses the next spawn or dispatch.
@@ -369,7 +369,8 @@ pub(super) fn header(buf: &mut Buffer, area: Rect, app: &App) {
                 false => Style::new(),
             };
             pieces.push((" · ".to_owned(), dim()));
-            pieces.push((format!("{word} {spent} of {budget_text}"), color));
+            let today = if daily { " today" } else { "" };
+            pieces.push((format!("{word} {spent} of {budget_text}{today}"), color));
         }
         pieces
     };
@@ -1384,6 +1385,34 @@ pub(super) mod tests {
                     render(&app, width, height);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_focus_header_shows_a_daily_budget_as_of_today() {
+        let mut app = scene();
+        app.focus = Some("human".into());
+        for worker in &mut app.workers {
+            worker.root = "human".into();
+        }
+        app.limits = Some(LimitsRow {
+            max_depth: 3,
+            max_workers_per_supervisor: 6,
+            max_workers: 10,
+            subtree_token_budget: Some(50_000),
+            budget_window: Some("day".into()),
+            subtree_tokens: [("human".to_owned(), 45_000)].into(),
+        });
+        let frame = render(&app, 100, natural_height(&app, 100, now()));
+        has(&frame, "45.0k tokens · subtree budget 45.0k of 50.0k today");
+        let narrow = render(&app, 80, natural_height(&app, 80, now()));
+        has(&narrow, "3 live · 1 waiting · 45.0k tok · budget 45.0k of 50.0k today");
+        // A budget of all time, as a daemon from before the daily one has, is of no day.
+        for window in [Some("total".to_owned()), None] {
+            app.limits.as_mut().expect("limits").budget_window = window;
+            let frame = render(&app, 100, natural_height(&app, 100, now()));
+            has(&frame, "subtree budget 45.0k of 50.0k");
+            assert!(!frame.contains("today"), "{frame}");
         }
     }
 

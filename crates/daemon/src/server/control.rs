@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
-use comos_proto::Limits;
+use comos_proto::{BudgetWindow, Limits};
 use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -846,21 +846,46 @@ impl Daemon {
         Ok(usable)
     }
 
+    /// Where the budget's window starts and when it starts anew: the local midnights before
+    /// and after now for a daily budget, neither for one of all time.
+    fn budget_window(&self) -> Option<(OffsetDateTime, OffsetDateTime)> {
+        match self.cfg.limits.budget_window {
+            BudgetWindow::Day => {
+                let start = (self.clock)().replace_time(time::Time::MIDNIGHT);
+                Some((start, start + time::Duration::days(1)))
+            }
+            BudgetWindow::Total => None,
+        }
+    }
+
     /// Refuse more work under `root` once its subtree is over `subtree_token_budget`. The
     /// subtrees below it are parts of its own, so none of them can be over while it is not.
     fn check_budget(&self, root: &str) -> Result<(), RpcError> {
         let Some(budget) = self.cfg.limits.subtree_token_budget else {
             return Ok(());
         };
-        let used = self.store().root_tokens(root).map_err(store_err)?;
+        let window = self.budget_window();
+        let since = window.map(|(start, _)| start);
+        let used = self.store().root_tokens(root, since).map_err(store_err)?;
         if used > budget {
-            return Err(refused(
-                "budget_exceeded",
-                format!(
+            let why = match window {
+                Some((_, resets)) => {
+                    let left = (resets - (self.clock)()).whole_minutes().max(0);
+                    format!(
+                        "the workers under {root} have used {used} tokens today, over the \
+                         subtree_token_budget of {budget} a day; it resets at local midnight, \
+                         in {} h {} min",
+                        left / 60,
+                        left % 60
+                    )
+                }
+                None => format!(
                     "the workers under {root} have used {used} tokens, over the \
-                     subtree_token_budget of {budget}"
+                     subtree_token_budget of {budget}; it does not reset \
+                     (budget_window = \"total\")"
                 ),
-            ));
+            };
+            return Err(refused("budget_exceeded", why));
         }
         Ok(())
     }
@@ -869,6 +894,8 @@ impl Daemon {
     pub(super) fn limits(&self) -> RpcResult {
         let limits = &self.cfg.limits;
         let mut used = HashMap::new();
+        let window = self.budget_window();
+        let since = window.map(|(start, _)| start);
         if limits.subtree_token_budget.is_some() {
             let roots: HashSet<String> = self
                 .workers()
@@ -877,7 +904,7 @@ impl Daemon {
                 .collect();
             let store = self.store();
             for root in roots {
-                let tokens = store.root_tokens(&root).map_err(store_err)?;
+                let tokens = store.root_tokens(&root, since).map_err(store_err)?;
                 used.insert(root, tokens);
             }
         }
@@ -886,6 +913,10 @@ impl Daemon {
             "max_workers_per_supervisor": limits.max_workers_per_supervisor,
             "max_workers": limits.max_workers,
             "subtree_token_budget": limits.subtree_token_budget,
+            "budget_window": limits.budget_window,
+            "budget_resets_at": window.and_then(|(_, resets)| {
+                resets.format(&time::format_description::well_known::Rfc3339).ok()
+            }),
             "subtree_tokens": used,
         }))
     }
@@ -1212,7 +1243,7 @@ impl Daemon {
                     return;
                 }
                 if let Some(u) = &usage
-                    && let Err(e) = self.store().set_task_usage(task, &json!(u))
+                    && let Err(e) = self.store().set_task_usage(task, &json!(u), (self.clock)())
                 {
                     eprintln!("comosd: could not store the usage of {task}: {e}");
                 }
@@ -2148,6 +2179,7 @@ mod tests {
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
+            clock: Box::new(OffsetDateTime::now_utc),
         })
     }
 
@@ -2246,6 +2278,125 @@ mod tests {
             choice: ModelChoice::default(),
             wrapping: None,
         }
+    }
+
+    fn at(time: &str) -> OffsetDateTime {
+        let format = time::format_description::well_known::Rfc3339;
+        OffsetDateTime::parse(time, &format).expect("a time")
+    }
+
+    /// A daemon with `limits` whose clock is the returned time, and under the root supervisor
+    /// `claude.home.1` a worker whose turn of 1234 tokens ended at `ended`, as its CLI told it.
+    fn budgeted(
+        home: &std::path::Path,
+        limits: &str,
+        ended: &str,
+    ) -> (Arc<Daemon>, Arc<Mutex<OffsetDateTime>>) {
+        let config = format!("[limits]\nsubtree_token_budget = 1000\n{limits}");
+        std::fs::write(home.join("config.toml"), config).expect("write config");
+        let mut d = daemon(home);
+        let time = Arc::new(Mutex::new(at(ended)));
+        let read = time.clone();
+        let clock: Clock = Box::new(move || *read.lock().expect("clock"));
+        Arc::get_mut(&mut d).expect("the only holder").clock = clock;
+
+        let (current, queued) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut worker = slot("claude.p.w1", "m", current, queued);
+        worker.info.root = "claude.home.1".into();
+        d.workers().insert("claude.p.w1".into(), worker);
+        let task = comos_store::Task {
+            id: current,
+            worker: "claude.p.w1".into(),
+            supervisor: HUMAN.into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            policy: None,
+            state: "running".into(),
+            result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
+            created_at: at(ended),
+            updated_at: at(ended),
+        };
+        d.insert_task(&task, "claude.home.1").expect("insert task");
+        let usage = Usage {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cached_tokens: 34,
+            cost_usd: None,
+        };
+        let ended = Event::TurnEnded {
+            outcome: Outcome::Done,
+            text: "done".into(),
+            usage: Some(usage),
+        };
+        d.clone().on_worker_event("claude.p.w1", ended);
+        (d, time)
+    }
+
+    #[test]
+    fn a_daily_budget_counts_from_local_midnight_and_says_when_it_resets() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let (d, time) = budgeted(home.path(), "", "2026-11-30T21:00:00+07:00");
+        let set = |to: &str| *time.lock().expect("clock") = at(to);
+        let root = "claude.home.1";
+        let used = |d: &Daemon| d.limits().expect("limits")["subtree_tokens"][root].clone();
+
+        set("2026-11-30T21:30:00+07:00");
+        let refusal = d.check_budget(root).expect_err("over the budget");
+        assert_eq!(refusal.reason(), Some("budget_exceeded"));
+        assert_eq!(
+            refusal.message,
+            "budget_exceeded: the workers under claude.home.1 have used 1234 tokens today, \
+             over the subtree_token_budget of 1000 a day; it resets at local midnight, in 2 h \
+             30 min"
+        );
+        let limits = d.limits().expect("limits");
+        assert_eq!(limits["budget_window"], json!("day"));
+        assert_eq!(limits["budget_resets_at"], json!("2026-12-01T00:00:00+07:00"));
+        assert_eq!(used(&d), json!(1234));
+        // Another root's day is empty.
+        d.check_budget(HUMAN).expect("another root");
+
+        // The last second of the day is still the day; midnight starts a new one.
+        set("2026-11-30T23:59:59+07:00");
+        let refusal = d.check_budget(root).expect_err("still today");
+        assert!(refusal.message.ends_with("in 0 h 0 min"), "{}", refusal.message);
+        set("2026-12-01T00:00:00+07:00");
+        d.check_budget(root).expect("a new day");
+        assert_eq!(used(&d), json!(0));
+        let limits = d.limits().expect("limits");
+        assert_eq!(limits["budget_resets_at"], json!("2026-12-02T00:00:00+07:00"));
+
+        // The midnight is the clock's zone's: the same moment is still the turn's day in UTC.
+        set("2026-11-30T17:00:00Z");
+        d.check_budget(root).expect_err("the same day in UTC");
+        set("2026-12-01T00:00:00Z");
+        d.check_budget(root).expect("the next day in UTC");
+    }
+
+    #[test]
+    fn a_total_budget_never_resets() {
+        let runtime = idle_runtime();
+        let _inside = runtime.enter();
+        let home = tempfile::tempdir().expect("tempdir");
+        let limits = "budget_window = \"total\"\n";
+        let (d, time) = budgeted(home.path(), limits, "2026-11-30T21:00:00+07:00");
+        *time.lock().expect("clock") = at("2027-03-01T08:00:00+07:00");
+        let refusal = d.check_budget("claude.home.1").expect_err("over for good");
+        assert_eq!(
+            refusal.message,
+            "budget_exceeded: the workers under claude.home.1 have used 1234 tokens, over the \
+             subtree_token_budget of 1000; it does not reset (budget_window = \"total\")"
+        );
+        let limits = d.limits().expect("limits");
+        assert_eq!(limits["budget_window"], json!("total"));
+        assert_eq!(limits["budget_resets_at"], json!(null));
+        assert_eq!(limits["subtree_tokens"]["claude.home.1"], json!(1234));
     }
 
     #[test]

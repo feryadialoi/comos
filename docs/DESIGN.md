@@ -551,7 +551,7 @@ Two agents that wake each other can burn tokens forever. Hard limits, enforced i
 | worker depth (`max_depth`) | 3 | spawn refused with `depth_limit`, naming the chain |
 | live workers per supervisor (`max_workers_per_supervisor`) | 6 | spawn refused with `supervisor_limit` |
 | live workers per machine (`max_workers`) | 10 | spawn refused with `machine_limit` |
-| tokens per root supervisor (`subtree_token_budget`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage and the budget |
+| tokens a day per root supervisor (`subtree_token_budget`, `budget_window`) | unset (off) | spawn and dispatch refused with `budget_exceeded`, naming the usage, the budget and when it resets |
 
 All are keys of `[limits]` in `config.toml`. The last four bound supervision, as a worker has its
 own `comos mcp` and can spawn workers that spawn workers:
@@ -567,9 +567,11 @@ own `comos mcp` and can spawn workers that spawn workers:
 - A subtree's usage is every token (input, output and cached) of the tasks of all the workers
   under a supervisor, as stored with the tasks, so exited and killed workers still count. A spawn,
   a dispatch or a handover is refused once it is over the budget for the root of the chain; the
-  subtrees below are parts of that one. A running turn is not stopped. The usage never resets:
-  it adds up over every task the store holds for a root of that name, `human` included. Tasks
-  from before this limit are not counted.
+  subtrees below are parts of that one. A running turn is not stopped. The budget is per day
+  (`budget_window = "day"`, the default): only turns that ended since local midnight count, for
+  a root of that name, `human` included, and the refusal says when it resets. With
+  `budget_window = "total"` the usage never resets: it adds up over every task the store holds.
+  Section 16 has the details.
 - A remote spawn is checked on the machine that runs the worker, where the caller
   (`<endpoint>@<host>`) is a root.
 - The CLI in a worker's shell is the worker too. comosd starts each worker process with
@@ -673,3 +675,30 @@ Settled by 兴来大人 on 2026-11-27 (all as recommended):
 | 5 | Repo | public `feryadialoi/comos`, like chartos and planos (created 2026-11-27) |
 | 6 | Tier choice | caller always sets the tier in v1; no daemon-side classification |
 | 7 | Scope vs AgentOS and Orca | ComOS is the protocol and daemon only; AgentOS's Discord bots become a ComOS client for human approvals |
+
+## 16. Hardening
+
+Fixes and additions after phase 6, each with what was wrong.
+
+### 16.1 The token budget is per day (2026-11-30)
+
+`subtree_token_budget` summed all the usage ever stored under a root supervisor's name, so a
+name that lives long (`human`, or a session that keeps its name) was refused for good once it
+passed the budget.
+
+- `[limits] budget_window = "day" | "total"`, default `day`. `subtree_token_budget` is then
+  tokens per day: only the usage of turns that ended since local midnight counts. `total` is the
+  old meaning.
+- The end time of a turn is stored with its usage (`tasks.usage_at`, Unix milliseconds). Usage
+  stored before the column has no time: it counts under `total` and never under `day`.
+- Local midnight is that of the zone the daemon read when it started (`comos daemon` reads the
+  local offset before it starts threads, as it cannot be read safely after). A change of the
+  offset while the daemon runs, such as daylight saving time, moves the reset by that much
+  until the daemon restarts.
+- The refusal says when the budget resets: `budget_exceeded: the workers under <root> have
+  used <n> tokens today, over the subtree_token_budget of <budget> a day; it resets at local
+  midnight, in 2 h 30 min`. Under `total` it says that it does not reset.
+- `limits` answers `budget_window` and `budget_resets_at` too, and `subtree_tokens` is the usage
+  of the window. The `comos top` focus header shows `subtree budget 1.2k of 5.0k today`.
+- The daemon's clock is a field of its own, so the tests set the time and the zone and need no
+  sleep.

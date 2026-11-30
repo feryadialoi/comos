@@ -15,7 +15,8 @@
 //! max_depth = 3                  # DESIGN.md section 10: workers supervising workers
 //! max_workers_per_supervisor = 6 # live ones
 //! max_workers = 10               # live ones on this machine
-//! subtree_token_budget = 2000000 # unset by default, which is off
+//! subtree_token_budget = 2000000 # tokens a day per root supervisor; unset by default: off
+//! budget_window = "day"          # or "total": all the tokens ever, which never resets
 //!
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"
@@ -296,6 +297,10 @@ mod tests {
             (3, 6, 10)
         );
         assert_eq!(def.subtree_token_budget, None);
+        assert_eq!(def.budget_window, comos_proto::BudgetWindow::Day);
+        let total: Config = toml::from_str("[limits]\nbudget_window = \"total\"\n").expect("parse");
+        assert_eq!(total.limits.budget_window, comos_proto::BudgetWindow::Total);
+        assert!(toml::from_str::<Config>("[limits]\nbudget_window = \"week\"\n").is_err());
         let one: Config = toml::from_str("[limits]\nmax_depth = 5\n").expect("parse");
         assert_eq!(
             one.limits,
