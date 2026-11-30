@@ -4,9 +4,9 @@
 # builds and how long it takes. On main the binaries become the latest GitHub release, which
 # install.sh downloads.
 #
-# Versions are semver, set here and never on a machine: major.minor from Cargo.toml's
-# workspace version, the patch one more than the last v<major>.<minor>.* release (0 for the
-# first). Raising the minor is a pull request that changes Cargo.toml.
+# Versions follow Cargo.toml's workspace version, set here and never on a machine: the first
+# release of major.minor is the version Cargo.toml names, each next one the patch after the
+# last v<major>.<minor>.* release. Raising the version is a pull request that changes Cargo.toml.
 name: release
 
 on:
@@ -34,9 +34,13 @@ jobs:
           fetch-depth: 0
       - id: next
         run: |
-          series=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\)\..*"/\1/p' Cargo.toml | head -1)
+          version=$(sed -n 's/^version = "\([0-9]*\.[0-9]*\.[0-9]*\)"/\1/p' Cargo.toml | head -1)
+          series=${version%.*}
+          floor=${version##*.}
           last=$(git tag -l "v$series.*" | sed "s/^v$series\.//" | grep -E '^[0-9]+$' | sort -n | tail -1)
+          # Never below what Cargo.toml says: the first release is that version itself.
           patch=$(( ${last:--1} + 1 ))
+          [ "$patch" -lt "$floor" ] && patch=$floor
           echo "version=$series.$patch" >> "$GITHUB_OUTPUT"
           echo "comos $series.$patch"
 

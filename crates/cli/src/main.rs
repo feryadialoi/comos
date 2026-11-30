@@ -16,7 +16,7 @@ use comos_proto::{Address, AgentKind};
 use serde_json::{Value, json};
 
 /// The release this binary is and its commit, as the release pipeline sets `COMOS_BUILD`
-/// (`0.2.3 (1edadd6)`, released as v0.2.3). A local build is the series it is of, `-dev`.
+/// (`0.0.1 (1edadd6)`, released as v0.0.1). A local build is Cargo.toml's version, `-dev`.
 const VERSION: &str = match option_env!("COMOS_BUILD") {
     Some(build) => build,
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
