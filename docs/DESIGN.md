@@ -721,3 +721,9 @@ Fixes found while running ComOS on itself (built 2026-11-30).
   command now gets `COMOS_WORKER=<the spawning worker>` and `COMOS_MANAGED=1` when the caller
   is a worker, like a worker's shell and its done check (section 10). A spawn by a session or
   the human runs the hook as before.
+- **Code in a heredoc body is not a list of paths.** The policy scans a heredoc body for paths
+  a script could open, and took a lone `/` (a division, `'/'`) and comment markers (`//!`,
+  `///`, `/*`) for paths outside the worktree, holding harmless edits. In a body a token is now
+  a path only when it looks like one: `/`, `~/` or `$HOME/` followed by a segment that starts
+  with a name character (`/etc/hosts`, `~/.ssh/id_rsa`), which is still held. On a shell line a
+  lone `/` stays a path, so `cd / && rm -rf *` is held.

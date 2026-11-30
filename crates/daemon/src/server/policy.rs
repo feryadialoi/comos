@@ -432,15 +432,34 @@ fn extract_shell_absolute_paths(cmd: &str) -> Vec<String> {
     // after them. They are scanned for paths as plain text, since a script can open what it
     // names; only the shell lines lose their scripts and patterns.
     let (shell, bodies) = split_heredocs(cmd);
-    let cmd = format!("{}\n{}", without_scripts(&shell), bodies.join("\n"));
-    let without_urls = url_regex().replace_all(&cmd, " ");
-    abs_path_regex()
-        .captures_iter(&without_urls)
-        .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+    let tokens = |text: &str| -> Vec<String> {
+        let without_urls = url_regex().replace_all(text, " ");
+        abs_path_regex()
+            .captures_iter(&without_urls)
+            .filter_map(|c| c.get(1).map(|m| m.as_str().to_owned()))
+            .collect()
+    };
+    let mut paths: Vec<String> = tokens(&without_scripts(&shell))
+        .into_iter()
         // `//` or `///` alone is a comment marker in code, not a path. A single `/` stays a
         // path: `cd / && rm -rf *` must be held.
         .filter(|p| !(p.len() > 1 && p.chars().all(|c| c == '/')))
-        .collect()
+        .collect();
+    // A body is code, where `/` divides and `//!`, `///` and `/*` open comments: only what
+    // looks like a path counts there.
+    paths.extend(tokens(&bodies.join("\n")).into_iter().filter(|p| looks_like_a_path(p)));
+    paths
+}
+
+/// Whether a token of a heredoc body is a path and not an operator or a comment marker: `/`,
+/// `~/`, `$HOME/` or `${HOME}/`, then a path segment that starts with a name character
+/// (`/etc/hosts`, `~/.ssh/id_rsa`). `/`, `//!`, `///`, `/*` and `/=` are not.
+fn looks_like_a_path(token: &str) -> bool {
+    let rest = ["${HOME}/", "$HOME/", "~/", "/"]
+        .iter()
+        .find_map(|prefix| token.strip_prefix(prefix));
+    rest.and_then(|r| r.chars().next())
+        .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
 }
 
 /// The command with the words that are patterns rather than paths taken out: a sed or awk
@@ -848,6 +867,31 @@ mod tests {
         assert_ask(eval_bash("cd / && rm -rf *"));
         // An escaped newline in code ends the path: `/dev/null\n` is the null device.
         assert_allow(eval_bash("python3 - <<'EOF'\ns = s.replace('exec cat >/dev/null\\n', '')\nEOF"));
+    }
+
+    /// Held for real on 2026-11-30: code in a heredoc body is not a list of paths.
+    #[test]
+    fn operators_and_comment_markers_in_a_heredoc_body_are_not_paths() {
+        let body = |code: &str| eval_bash(&format!("python3 - <<'EOF'\n{code}\nEOF"));
+        assert_allow(body("s = s.replace('fn x', '//! doc\\nfn x')"));
+        assert_allow(body("lines.append('//! Fixes found while running')\nlines.append('/// one')"));
+        assert_allow(body("// a comment\n/* a block */\nx = 1"));
+        assert_allow(body("ratio = a / b\nparts = name.split('/')\nsep = \"/\""));
+        assert_allow(body("total /= 2\nre.sub(r'/', '-', s)"));
+        assert_allow(eval_bash("cat > src/lib.rs <<EOF\n//! The crate.\n/// A value.\npub const X: u32 = 4 / 2;\nEOF"));
+        // A real path named in a body is still held.
+        assert_ask(body("open('/etc/hosts', 'w')"));
+        assert_ask(body("x = a / b\nopen(\"/etc/hosts\")"));
+        assert_ask(body("// see\nkey = open('~/.ssh/id_rsa').read()"));
+        assert_ask(body("p = '$HOME/.zshrc'"));
+        assert_ask(body("p = \"${HOME}/.zshrc\""));
+        assert_ask(body("open('/Users/tester/.comos/config.toml')"));
+        // And one in the directory, the system paths or the temp directories is allowed.
+        assert_allow(body("open('/tmp/notes.txt', 'w')\nopen('/usr/share/dict/words')"));
+        // On a shell line a lone `/` is still a path, after a body too.
+        assert_ask(eval_bash("cd / && rm -rf *"));
+        assert_ask(eval_bash("python3 - <<'EOF'\nx = a / b\nEOF\nls /"));
+        assert_ask(eval_bash("ls / <<'EOF'\n//! doc\nEOF"));
     }
 
     #[test]
