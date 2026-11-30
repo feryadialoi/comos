@@ -171,6 +171,12 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
     match method {
         "spawn" => at(answer.get_mut("name")),
         "dispatch" | "handover" => at(answer.get_mut("worker")),
+        "kill" => {
+            let stopped = answer.get_mut("stopped").and_then(Value::as_array_mut);
+            for worker in stopped.into_iter().flatten() {
+                at(Some(worker));
+            }
+        }
         "status" | "tasks" => {
             let key = if method == "status" { "name" } else { "worker" };
             for item in answer.as_array_mut().into_iter().flatten() {
@@ -189,7 +195,7 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
 }
 
 /// Whether `supervisor` is a caller on the paired host `host`.
-fn supervised_from(supervisor: &str, host: &str) -> bool {
+pub(super) fn supervised_from(supervisor: &str, host: &str) -> bool {
     supervisor.split_once('@').is_some_and(|(_, h)| h == host)
 }
 
@@ -492,6 +498,7 @@ impl Daemon {
             && let Some(id) = p["task"].as_str().and_then(|t| t.parse().ok())
             && let Some(task) = self.store().task(id).map_err(store_err)?
             && !supervised_from(&task.supervisor, from)
+            && !self.has_supervisor_from(&task.worker, from)
         {
             return Err(RpcError::app(
                 "not_supervisor",

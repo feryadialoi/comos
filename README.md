@@ -202,7 +202,8 @@ sequenceDiagram
 | See it all | `comos_status` (state, model, token usage), `comos_watch` for one task |
 
 Workers survive a daemon restart and resume their sessions. A worker runs in its own process
-group, so stopping it stops everything it started.
+group, so stopping it stops everything it started, and the workers it spawned are stopped before
+it, deepest first, whether it is killed or exits on its own.
 
 A worker can supervise workers of its own, within limits set in `[limits]` of
 `~/.comos/config.toml`: `max_depth = 3` (a worker under an agent session or you is at depth 1),
@@ -212,6 +213,10 @@ workers under one top supervisor have used more tokens than that, ended ones inc
 says which limit and why, and `comos top` shows each worker's depth, which supervisor is `full`,
 and when focused the usage against the budget. The `comos` CLI run from a worker's own shell acts
 as that worker, not as you.
+
+A supervisor controls every worker below it, not only the ones it spawned itself: if your worker's
+worker spawned another, you can watch, steer, approve and kill that one too. A worker cannot
+control its siblings or anyone above it.
 
 From the terminal, as the human supervisor:
 

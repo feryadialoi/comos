@@ -487,7 +487,7 @@ fn tools() -> Value {
         },
         {
             "name": "comos_kill",
-            "description": "Stop a worker process. Its unfinished tasks fail.",
+            "description": "Stop a worker process and every worker under it, deepest first. Their unfinished tasks fail. Any supervisor above a worker may kill it. The result lists what is being stopped.",
             "inputSchema": { "type": "object", "properties": { "worker": worker }, "required": ["worker"] },
         },
         {

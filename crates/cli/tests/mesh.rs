@@ -367,6 +367,50 @@ fn a_remote_spawn_is_limited_where_the_worker_runs_with_its_caller_as_a_root() {
 }
 
 #[test]
+fn a_remote_supervisor_controls_what_its_worker_spawned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let worker = dir.path().join("stays.sh");
+    std::fs::write(&worker, "#!/bin/sh\nwhile read -r line; do :; done\n").expect("script");
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let programs = format!("[programs]\nclaude = \"{}\"\n", worker.display());
+    let (a_home, b_home, a_fp) = paired(dir.path(), &programs);
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    until("a to be connected again", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let cwd = dir.path().to_str().expect("utf8");
+    let args = json!({ "host": "vps", "kind": "claude", "cwd": cwd });
+    let lead = a.tool("comos_spawn", args)["name"].clone();
+    let lead = lead.as_str().expect("name").trim_end_matches("@vps");
+    // What the lead's own shell does over there.
+    let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+        .args(["spawn", "--kind", "claude", "--cwd", cwd])
+        .env("COMOS_HOME", &b_home)
+        .env("COMOS_WORKER", lead)
+        .output()
+        .expect("run comos");
+    assert!(out.status.success(), "{out:?}");
+    let sub: Value = serde_json::from_slice(&out.stdout).expect("json output");
+    let sub = sub["name"].as_str().expect("name");
+    let task = comos(&b_home, &["dispatch", sub, "work"])["task"].clone();
+
+    // The task is the human's over there, but the worker is under a caller on `mac`.
+    let args = json!({ "host": "vps", "task": task, "timeout_s": 0 });
+    let seen = a.tool("comos_watch", args);
+    assert_eq!(
+        seen["task"]["worker"],
+        json!(format!("{sub}@vps")),
+        "{seen}"
+    );
+    let killed = a.tool("comos_kill", json!({ "worker": format!("{lead}@vps") }));
+    let order = [format!("{sub}@vps"), format!("{lead}@vps")];
+    assert_eq!(killed["stopped"], json!(order), "{killed}");
+}
+
+#[test]
 fn control_across_hosts_is_opt_in_and_limited_to_the_hosts_own_workers() {
     let dir = tempfile::tempdir().expect("tempdir");
     // Workers here are `false`: a real process that exits at once. Who may see and control a

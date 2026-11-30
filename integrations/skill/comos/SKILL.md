@@ -71,6 +71,9 @@ A worker is a persistent agent you drive across several tasks.
    only what you would run yourself.
 5. `comos_steer` to redirect a running task, `comos_cancel` to stop it (the worker stays up),
    `comos_kill` to stop the worker, `comos_status` to see all of them.
+   `comos_kill` also stops every worker under it, deepest first, and returns their names in
+   `stopped`; a worker that exits on its own takes them with it too. These tools work on any
+   worker below you, such as one your worker spawned, never on a sibling or anyone above you.
 
 - **Hand over** an unfinished task with `comos_handover` (`task`, `to` an agent kind or a worker
   name, `kill_old`): the old worker is told to commit its work and write a handoff note, then the

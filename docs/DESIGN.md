@@ -364,7 +364,7 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_approve` | `request_id`, `allow`, `note?` | ok |
 | `comos_cancel` | `task`, `wrap_up?` | ok |
 | `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
-| `comos_kill` | `worker` | ok |
+| `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
 
 On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
 `approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
@@ -443,7 +443,8 @@ after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAG
 supervisor, session, worktree). On start the daemon spawns each one again, resuming its session
 (claude `--resume`, codex `thread/resume`, ACP `session/load`, pi its session file), and the
 supervisor gets a `tell` that it came back. A task that was running is `failed` ("daemon
-restarted"); queued tasks run again. `comos_kill` removes the row.
+restarted"); queued tasks run again. `comos_kill` removes the row. A worker that cannot be
+started again takes the workers under it with it (section 10).
 
 **Human approvals reach the human.** `[notify] command = ["..."]` in `config.toml` runs on every
 event for a `human` approval or a human-supervised task, with the event as JSON on stdin (a
@@ -460,8 +461,9 @@ Without the flag the host is refused with `control_not_allowed`.
 
 The receiving daemon names the caller `<endpoint>@<from-host>`, taking the host from the
 certificate the connection proved, never from the params. So a remote supervisor controls only
-its own workers, and cannot answer `human` approvals. `status`, `tasks` and `watch` show a
-remote host only what its own callers supervise. A control call is not queued: if the host is
+its own workers and those under them (section 10), and cannot answer `human` approvals.
+`status` and `tasks` show a remote host only what its own callers supervise directly; `watch`
+also shows a task of a worker under one of its callers. A control call is not queued: if the host is
 not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
 
 ### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
@@ -471,7 +473,8 @@ Found while supervising the phase 6 workers with ComOS itself.
 **Kill the whole tree, gracefully.** A worker runs in its own process group (`process_group(0)`),
 so a kill reaches what it started (test daemons, `cargo test`, their own workers), not only the
 CLI. `comos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
-the group, and SIGKILL after 5 s more.
+the group, and SIGKILL after 5 s more. The workers a worker spawned run in groups of their own,
+so the daemon stops them itself, before it (section 10).
 
 **A cancel the CLI ignores escalates.** If a cancelled turn has not ended 30 s after the
 interrupt, the task fails with "cancel not honored" and the worker is killed as above.
@@ -565,8 +568,23 @@ All are keys of `[limits]` in `config.toml`. The last four bound supervision, as
 own `comos mcp` and can spawn workers that spawn workers:
 
 - A worker's depth is 1 when its supervisor is not a worker (an agent session or `human`), else
-  its supervisor's depth plus 1. The chain is stored with the worker at its spawn, so a worker
-  above it that exits or is killed makes it no shallower.
+  its supervisor's depth plus 1. The chain is stored with the worker at its spawn.
+- Every supervisor in that chain controls the worker (since 2026-11-30; before, only its own
+  did, so the supervisor of a killed worker could not stop what that one had spawned):
+  `dispatch`, `watch`, `steer`, `approve`, `cancel`, `handover` and `kill`, besides `human`.
+  A worker controls neither its siblings, nor itself, nor anything above it. Mail still goes to
+  whoever dispatched the task, else to the worker's own supervisor.
+- No worker outlives a supervisor that is a worker (since 2026-11-30). Killing a worker stops
+  its whole subtree, deepest first, each with the graceful stop of 9.7: a depth is gone before
+  the one above is told to stop. The same follows when a worker exits on its own, when it is
+  killed for ignoring a cancel, when `kill_old` ends it after a handover, and when it cannot be
+  restored after a daemon restart. `kill` answers at once with `stopped`, naming who is being
+  stopped. Each exit is reported to that worker's own supervisor as any exit is, and each worker
+  stopped this way gets a `kill_requested` event naming `under`, the worker it was stopped with;
+  its stored row is removed, so a restart brings none back. While the stop is under way, nothing
+  in the subtree can spawn (`supervisor_stopping`), and a spawn that was already under way is
+  stopped too. `kill` of a worker that has already exited stops whatever is still under it. A
+  supervisor that is no worker, such as an agent session, takes nothing with it when it ends.
 - A worker is live until it has exited. Depth and both counts are checked in the locked step that
   reserves the new worker's name, and a spawn under way counts, so of two spawns only one can
   have the last place. A refused spawn reserves nothing and makes no worktree or branch.
@@ -584,7 +602,7 @@ own `comos mcp` and can spawn workers that spawn workers:
   `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
   same (and `COMOS_MANAGED`), as a check may run code the worker wrote. Where it is set
   `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
-  worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
+  worker, not as `human`: the same limits, only the workers under it, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
   without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
   unchanged. This stops a worker that loops or oversteps, not a hostile one: it can unset the

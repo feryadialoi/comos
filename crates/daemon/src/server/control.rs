@@ -38,6 +38,8 @@ pub(super) struct WorkerSlot {
     choice: ModelChoice,
     /// The running task being cancelled with wrap-up.
     wrapping: Option<Uuid>,
+    /// Set once it is to be stopped, which may be after the workers under it.
+    stopping: bool,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -62,6 +64,13 @@ impl Workers {
         lineage: &[String],
         limits: &Limits,
     ) -> Result<bool, RpcError> {
+        if self.orphaned(lineage) {
+            let supervisor = lineage.last().map_or("", String::as_str);
+            return Err(refused(
+                "supervisor_stopping",
+                format!("{supervisor} or a worker above it is stopping or has exited"),
+            ));
+        }
         self.check_limits(lineage, limits)?;
         let held = self
             .slots
@@ -72,6 +81,15 @@ impl Workers {
         }
         self.reserved.insert(name.to_owned(), Some(lineage.to_vec()));
         Ok(true)
+    }
+
+    /// Whether a worker of `lineage` would be below one that is stopping or has exited.
+    fn orphaned(&self, lineage: &[String]) -> bool {
+        lineage.iter().any(|above| {
+            self.slots
+                .get(above)
+                .is_some_and(|w| w.stopping || w.info.state == "exited")
+        })
     }
 
     /// The lineage of a worker `supervisor` spawns. A supervisor that is no worker, as any on a
@@ -147,6 +165,16 @@ impl DerefMut for Workers {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.slots
     }
+}
+
+/// One worker of a subtree being stopped.
+struct Target {
+    depth: usize,
+    name: String,
+    /// Tells this process from a later one of its name.
+    commands: mpsc::UnboundedSender<Command>,
+    /// `None` when something else is stopping it already.
+    kill: Option<oneshot::Sender<()>>,
 }
 
 /// What an exiting worker leaves to record, read as it was marked exited.
@@ -739,14 +767,97 @@ impl Daemon {
         self.store().endpoint(caller).map_err(store_err)
     }
 
-    fn check_supervisor(supervisor: &str, caller: &str, worker: &str) -> Result<(), RpcError> {
-        if caller == supervisor || caller == HUMAN {
+    /// The human and every supervisor above a worker may control it (DESIGN.md section 10):
+    /// its own, and theirs up to the root. Never the worker itself.
+    fn check_supervisor(slot: &WorkerSlot, caller: &str) -> Result<(), RpcError> {
+        let WorkerInfo {
+            name, supervisor, ..
+        } = &slot.info;
+        let above = caller == supervisor || slot.lineage.iter().any(|a| a == caller);
+        if caller == HUMAN || (above && caller != name) {
             Ok(())
         } else {
             Err(RpcError::app(
                 "not_supervisor",
-                format!("{worker} is supervised by {supervisor}"),
+                format!("{name} is supervised by {supervisor}"),
             ))
+        }
+    }
+
+    /// Whether a supervisor above `worker` is a caller on the paired host `host`.
+    pub(super) fn has_supervisor_from(&self, worker: &str, host: &str) -> bool {
+        let workers = self.workers();
+        let lineage = workers.get(worker).map(|w| &w.lineage);
+        lineage.is_some_and(|l| l.iter().any(|a| super::mesh::supervised_from(a, host)))
+    }
+
+    /// Stop the live workers under `name`, and `name` itself if it is one, deepest first: each
+    /// depth is gone before the one above is told to stop, so none is left without its
+    /// supervisor. Their stored rows go, so a restart brings none back; `name`'s own row is
+    /// the caller's to keep or drop. Returns who is being stopped, in that order.
+    fn stop_tree(self: &Arc<Self>, name: &str, by: &str) -> Vec<String> {
+        let mut targets: Vec<Target> = self
+            .workers()
+            .slots
+            .iter_mut()
+            .filter(|(n, w)| {
+                w.info.state != "exited" && (*n == name || w.lineage.iter().any(|a| a == name))
+            })
+            .map(|(n, w)| {
+                w.stopping = true;
+                Target {
+                    depth: w.lineage.len(),
+                    name: n.clone(),
+                    commands: w.commands.clone(),
+                    kill: w.kill.take(),
+                }
+            })
+            .collect();
+        targets.sort_by(|a, b| b.depth.cmp(&a.depth).then_with(|| a.name.cmp(&b.name)));
+        for t in targets.iter().filter(|t| t.name != name) {
+            if let Err(e) = self.store().delete_worker(&t.name) {
+                eprintln!("comosd: could not forget worker {}: {e}", t.name);
+            }
+            if t.kill.is_some() {
+                let data = json!({ "by": by, "under": name });
+                self.event(None, &t.name, "kill_requested", data);
+            }
+        }
+        let stopped = targets.iter().map(|t| t.name.clone()).collect();
+        if !targets.is_empty() {
+            tokio::spawn(self.clone().stop_in_order(targets));
+        }
+        stopped
+    }
+
+    /// Kill `targets`, which are sorted deepest first, one depth at a time.
+    async fn stop_in_order(self: Arc<Self>, mut targets: Vec<Target>) {
+        while let Some(depth) = targets.first().map(|t| t.depth) {
+            let level = targets.iter().take_while(|t| t.depth == depth).count();
+            let mut waiting = Vec::with_capacity(level);
+            for t in targets.drain(..level) {
+                if let Some(kill) = t.kill {
+                    let _ = kill.send(());
+                }
+                waiting.push((t.name, t.commands));
+            }
+            loop {
+                let notified = self.notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let down = {
+                    let workers = self.workers();
+                    waiting.iter().all(|(name, commands)| {
+                        workers.get(name).is_none_or(|w| {
+                            !w.commands.same_channel(commands) || w.info.state == "exited"
+                        })
+                    })
+                };
+                if down {
+                    break;
+                }
+                notified.await;
+            }
         }
     }
 
@@ -926,6 +1037,7 @@ impl Daemon {
 
     pub(super) fn restore_workers(self: &Arc<Self>, rows: Vec<comos_store::Worker>) {
         // Restored workers had their place already, so no limit is checked.
+        let mut lost = Vec::new();
         for mut row in rows.clone() {
             if row.exited {
                 continue;
@@ -943,8 +1055,15 @@ impl Daemon {
             };
             match self.launch_worker(&row, row.session.clone(), choice) {
                 Ok(_) => self.resumed_notice(&row),
-                Err(e) => eprintln!("comosd: could not restore worker {}: {e:?}", row.name),
+                Err(e) => {
+                    eprintln!("comosd: could not restore worker {}: {e:?}", row.name);
+                    lost.push(row.name);
+                }
             }
+        }
+        // Once all are up: the workers under one that did not come back have no supervisor.
+        for name in lost {
+            self.stop_tree(&name, "comosd");
         }
     }
 
@@ -1050,12 +1169,19 @@ impl Daemon {
                 lineage: row.lineage.clone(),
                 choice,
                 wrapping: None,
+                stopping: false,
             },
         );
+        // A worker above may have been killed, or exited, while this one was launched.
+        let orphaned = workers.orphaned(&row.lineage);
         drop(workers);
         self.note_activity();
         eprintln!("comosd: spawned worker {} for {}", row.name, row.supervisor);
         self.event(None, &row.name, "spawned", to_value(&info)?);
+        if orphaned {
+            self.stop_tree(&row.name, "comosd");
+            self.store().delete_worker(&row.name).map_err(store_err)?;
+        }
         let d = self.clone();
         let mut events = handle.events;
         let worker = row.name.clone();
@@ -1235,6 +1361,8 @@ impl Daemon {
             Event::Note { text } => self.event(current, name, "note", json!({ "text": text })),
             Event::Exited { code, stderr } => {
                 let exiting = self.mark_exited(name);
+                // However it ended, the workers under it have lost their supervisor.
+                self.stop_tree(name, "comosd");
                 self.record_exit(name, exiting, code, &stderr);
             }
         }
@@ -1504,7 +1632,7 @@ impl Daemon {
             let w = workers.get(&p.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", p.worker))
             })?;
-            Self::check_supervisor(&w.info.supervisor, &p.caller, &p.worker)?;
+            Self::check_supervisor(w, &p.caller)?;
             if w.info.state == "exited" {
                 return Err(RpcError::app(
                     "worker_exited",
@@ -1694,7 +1822,7 @@ impl Daemon {
         let w = workers
             .get(worker)
             .ok_or_else(|| RpcError::app("unknown_worker", format!("no worker {worker}")))?;
-        Self::check_supervisor(&w.info.supervisor, caller, worker)?;
+        Self::check_supervisor(w, caller)?;
         Ok(w.commands.clone())
     }
 
@@ -1732,19 +1860,18 @@ impl Daemon {
                     name.clone(),
                     a.request.clone(),
                     a.task,
-                    w.info.supervisor.clone(),
                     w.commands.clone(),
                     json!({ "tool": a.tool, "detail": a.detail, "cwd": w.info.cwd }),
                 )
             })
         });
-        let (worker, request, task, supervisor, commands, asked) = found.ok_or_else(|| {
+        let (worker, request, task, commands, asked) = found.ok_or_else(|| {
             RpcError::app(
                 "unknown_request",
                 format!("no open approval {}", p.request_id),
             )
         })?;
-        Self::check_supervisor(&supervisor, &p.caller, &worker)?;
+        self.controlled(&worker, &p.caller)?;
         let row = self.task_row(task)?;
         if row.approvals == HUMAN && p.caller != HUMAN {
             return Err(RpcError::app(
@@ -1844,17 +1971,13 @@ impl Daemon {
         let worker = worker.to_owned();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(CANCEL_ESCALATE_S)).await;
-            let kill = {
-                let mut workers = d.workers();
-                match workers.get_mut(&worker) {
-                    Some(w) if w.info.current_task == Some(task_id) => {
-                        w.info.current_task = None;
-                        w.approvals.clear();
-                        w.kill.take()
-                    }
-                    _ => return,
+            match d.workers().get_mut(&worker) {
+                Some(w) if w.info.current_task == Some(task_id) => {
+                    w.info.current_task = None;
+                    w.approvals.clear();
                 }
-            };
+                _ => return,
+            }
             let why = "cancel not honored";
             let _ = d.store().set_task_state(
                 task_id,
@@ -1868,9 +1991,7 @@ impl Daemon {
                 "turn_ended",
                 json!({ "outcome": "failed", "text": why }),
             );
-            if let Some(k) = kill {
-                let _ = k.send(());
-            }
+            d.stop_tree(&worker, "comosd");
         });
     }
 
@@ -1972,7 +2093,12 @@ impl Daemon {
                     let w = workers.get(&p.to).ok_or_else(|| {
                         RpcError::app("unknown_worker", format!("no worker {}", p.to))
                     })?;
-                    Self::check_supervisor(&w.info.supervisor, &p.caller, &p.to)?;
+                    Self::check_supervisor(w, &p.caller)?;
+                    if p.kill_old && w.lineage.contains(&old.worker) {
+                        return Err(RpcError::invalid_params(
+                            "to is under the old worker, which kill_old would stop with it",
+                        ));
+                    }
                     if w.info.state == "exited" {
                         return Err(RpcError::app(
                             "worker_exited",
@@ -2059,14 +2185,13 @@ impl Daemon {
         );
         self.dispatch_successor(&h, &prompt);
         if h.kill_old {
-            let kill = self
+            let up = self
                 .workers()
-                .get_mut(&old.worker)
-                .filter(|w| w.commands.same_channel(&h.old_commands))
-                .and_then(|w| w.kill.take());
-            if let Some(k) = kill {
-                let _ = k.send(());
+                .get(&old.worker)
+                .is_some_and(|w| w.commands.same_channel(&h.old_commands) && w.kill.is_some());
+            if up {
                 self.event(None, &old.worker, "kill_requested", json!({ "by": h.by }));
+                self.stop_tree(&old.worker, &h.by);
             }
         }
     }
@@ -2110,16 +2235,11 @@ impl Daemon {
     pub(super) fn kill_worker(self: &Arc<Self>, p: KillParams) -> RpcResult {
         self.actor(&p.caller)?;
         self.controlled(&p.worker, &p.caller)?;
-        let kill = self
-            .workers()
-            .get_mut(&p.worker)
-            .and_then(|w| w.kill.take());
-        if let Some(k) = kill {
-            let _ = k.send(());
-        }
         self.store().delete_worker(&p.worker).map_err(store_err)?;
         self.event(None, &p.worker, "kill_requested", json!({ "by": p.caller }));
-        Ok(json!({ "ok": true }))
+        // Also for one that has exited, which stops whatever is still under it.
+        let stopped = self.stop_tree(&p.worker, &p.caller);
+        Ok(json!({ "ok": true, "stopped": stopped }))
     }
 }
 
@@ -2245,6 +2365,7 @@ mod tests {
             lineage: vec![HUMAN.into()],
             choice: ModelChoice::default(),
             wrapping: None,
+            stopping: false,
         }
     }
 
