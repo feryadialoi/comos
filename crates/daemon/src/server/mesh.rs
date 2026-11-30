@@ -386,12 +386,18 @@ impl Daemon {
         match req["op"].as_str() {
             Some("control") => match self.on_control(from, conn, req).await {
                 Ok(v) => json!({ "ok": true, "result": v }),
-                Err(e) => refusal(&e),
+                Err(e) => {
+                    self.measure_refusal(&e);
+                    refusal(&e)
+                }
             },
             Some("deliver") => match serde_json::from_value::<Envelope>(req["envelope"].clone()) {
                 Ok(env) => match self.receive(from, env) {
                     Ok(v) => v,
-                    Err(e) => refusal(&e),
+                    Err(e) => {
+                        self.measure_refusal(&e);
+                        refusal(&e)
+                    }
                 },
                 Err(e) => {
                     json!({ "ok": false, "reason": "bad_envelope", "message": e.to_string() })

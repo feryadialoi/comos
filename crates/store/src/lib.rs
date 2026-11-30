@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use comos_proto::{AgentKind, Envelope};
+use comos_proto::{AgentKind, Envelope, MessageKind};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -173,6 +173,20 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
     })
 }
 
+/// One measured thing, for `comos stats` (DESIGN.md section 16.3): a message, a wake, a task,
+/// an approval or a refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metric {
+    pub kind: String,
+    /// The message, ask, task or request it is of.
+    pub id: String,
+    /// When it began (created, queued, asked), in Unix milliseconds.
+    pub at: i64,
+    /// What it was and its later times, in Unix milliseconds. A time that has not come is
+    /// absent.
+    pub data: serde_json::Value,
+}
+
 pub struct NewEndpoint<'a> {
     pub kind: AgentKind,
     pub project: &'a str,
@@ -266,6 +280,15 @@ CREATE TABLE IF NOT EXISTS hosts (
     paired_at   TEXT NOT NULL,
     control     INTEGER NOT NULL DEFAULT 0
 );
+CREATE TABLE IF NOT EXISTS metrics (
+    seq  INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    id   TEXT NOT NULL,
+    at   INTEGER NOT NULL,
+    data TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS metrics_id ON metrics (kind, id);
+CREATE INDEX IF NOT EXISTS metrics_at ON metrics (at);
 CREATE TABLE IF NOT EXISTS outbox (
     seq      INTEGER PRIMARY KEY AUTOINCREMENT,
     id       TEXT NOT NULL UNIQUE,
@@ -703,6 +726,12 @@ impl Store {
 
     /// Fail interrupted tasks on restart while leaving queued tasks eligible for requeueing.
     pub fn fail_unfinished_tasks(&self, now: OffsetDateTime) -> Result<usize> {
+        // No event records these ends, so their measures are ended here.
+        self.conn.execute(
+            "UPDATE metrics SET data = json_patch(?1, data) WHERE kind = 'task' AND id IN
+                (SELECT id FROM tasks WHERE state IN ('running', 'awaiting_approval'))",
+            params![serde_json::json!({ "ended": unix_ms(now), "outcome": "failed" }).to_string()],
+        )?;
         Ok(self.conn.execute(
             "UPDATE tasks SET state = 'failed', result = 'comosd restarted', updated_at = ?1
              WHERE state IN ('running', 'awaiting_approval')",
@@ -776,7 +805,56 @@ impl Store {
         Ok(rows)
     }
 
+    /// Begin measuring `id` of `kind` at `at`. Does nothing when it is measured already.
+    pub fn metric_start(
+        &self,
+        kind: &str,
+        id: &str,
+        at: OffsetDateTime,
+        data: &serde_json::Value,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO metrics (kind, id, at, data) VALUES (?1, ?2, ?3, ?4)",
+            params![kind, id, unix_ms(at), data.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Add the fields of `more` to what is measured of `id`. A field that is there stays, so
+    /// the first of two times is kept. Does nothing when `id` is not measured.
+    pub fn metric_add(&self, kind: &str, id: &str, more: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE metrics SET data = json_patch(?3, data) WHERE kind = ?1 AND id = ?2",
+            params![kind, id, more.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// What began at `since` or later, oldest first.
+    pub fn metrics_since(&self, since: OffsetDateTime) -> Result<Vec<Metric>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT kind, id, at, data FROM metrics WHERE at >= ?1 ORDER BY at, seq")?;
+        let rows = stmt
+            .query_map(params![unix_ms(since)], |r| {
+                let data: String = r.get(3)?;
+                Ok(Metric {
+                    kind: r.get(0)?,
+                    id: r.get(1)?,
+                    at: r.get(2)?,
+                    data: serde_json::from_str(&data).unwrap_or(serde_json::Value::Null),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
     pub fn mark_read(&self, id: Uuid, now: OffsetDateTime) -> Result<()> {
+        self.metric_add(
+            "message",
+            &id.to_string(),
+            &serde_json::json!({ "read": unix_ms(now) }),
+        )?;
         self.conn.execute(
             "UPDATE messages SET read_at = ?2 WHERE id = ?1 AND read_at IS NULL",
             params![id.to_string(), ts(now)?],
@@ -945,7 +1023,29 @@ impl Store {
                 serde_json::to_string(env)?
             ],
         )?;
+        if n == 1 {
+            self.measure_message(env, to_endpoint)?;
+        }
         Ok(n == 1)
+    }
+
+    /// Measure a message that has just reached an inbox: when it was created and delivered,
+    /// and for a reply or an error, when the ask it answers got it.
+    fn measure_message(&self, env: &Envelope, to_endpoint: &str) -> Result<()> {
+        let now = unix_ms(OffsetDateTime::now_utc());
+        let mut data = serde_json::json!({ "kind": env.kind, "delivered": now });
+        // Kept for the log only: the inbox is on the paired host.
+        if to_endpoint.contains('@') {
+            data["remote"] = true.into();
+        }
+        self.metric_start("message", &env.id.to_string(), env.created_at, &data)?;
+        let answer = matches!(env.kind, MessageKind::Reply | MessageKind::Error);
+        if let (true, Some(ask)) = (answer, env.reply_to) {
+            let error = env.kind == MessageKind::Error;
+            let replied = serde_json::json!({ "replied": now, "error": error });
+            self.metric_add("message", &ask.to_string(), &replied)?;
+        }
+        Ok(())
     }
 
     pub fn message(&self, id: Uuid) -> Result<Option<StoredMessage>> {
@@ -974,6 +1074,12 @@ impl Store {
             stmt.query_map(params![to, thread], message_row)?
                 .collect::<rusqlite::Result<Vec<_>>>()?
         };
+        tx.execute(
+            "UPDATE metrics SET data = json_patch(?3, data) WHERE kind = 'message' AND id IN
+                (SELECT id FROM messages
+                 WHERE to_endpoint = ?1 AND read_at IS NULL AND (?2 IS NULL OR thread = ?2))",
+            params![to, thread, serde_json::json!({ "read": unix_ms(now) }).to_string()],
+        )?;
         tx.execute(
             "UPDATE messages SET read_at = ?3
              WHERE to_endpoint = ?1 AND read_at IS NULL AND (?2 IS NULL OR thread = ?2)",
@@ -1160,7 +1266,7 @@ mod tests {
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", path.display()));
     }
-    use comos_proto::{Address, MessageKind};
+    use comos_proto::Address;
 
     fn now() -> OffsetDateTime {
         OffsetDateTime::now_utc()
@@ -1464,6 +1570,118 @@ mod tests {
         assert_eq!(of_worker.len(), 4);
         assert!(s.tasks_with_usage("other").expect("tasks").is_empty());
         assert_eq!(s.root_tokens("other", None).expect("tokens"), 0);
+    }
+
+    #[test]
+    fn an_old_database_gains_the_metrics_in_place_and_its_rows_stay_unmeasured() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("comos.db");
+        let old_ask = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "old");
+        let old_task = Uuid::now_v7();
+        {
+            // The messages and tasks as comosd made them before it measured anything.
+            let old = Connection::open(&path).expect("open");
+            old.execute_batch(
+                "CREATE TABLE messages (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                 id TEXT NOT NULL UNIQUE, thread TEXT NOT NULL, to_endpoint TEXT NOT NULL,
+                 read_at TEXT, envelope TEXT NOT NULL);
+                 CREATE TABLE tasks (id TEXT PRIMARY KEY, worker TEXT NOT NULL,
+                 supervisor TEXT NOT NULL, prompt TEXT NOT NULL, approvals TEXT NOT NULL,
+                 policy TEXT, state TEXT NOT NULL, result TEXT, usage TEXT, \"check\" TEXT,
+                 created_at TEXT NOT NULL, updated_at TEXT NOT NULL, handoff TEXT,
+                 handed_from TEXT, root TEXT);",
+            )
+            .expect("old schema");
+            old.execute(
+                "INSERT INTO messages (id, thread, to_endpoint, envelope) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    old_ask.id.to_string(),
+                    old_ask.thread.to_string(),
+                    "b.p.1",
+                    serde_json::to_string(&old_ask).expect("json")
+                ],
+            )
+            .expect("old message");
+            old.execute(
+                "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, state,
+                    created_at, updated_at)
+                 VALUES (?1, 'w', 's', 'p', 'human', 'running', ?2, ?2)",
+                params![old_task.to_string(), ts(now()).expect("ts")],
+            )
+            .expect("old task");
+        }
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        // Opening twice migrates once. What was there is kept and has no measures.
+        for _ in 0..2 {
+            let s = Store::open(&path).expect("migrate");
+            assert!(s.metrics_since(epoch).expect("metrics").is_empty());
+            assert!(s.message(old_ask.id).expect("q").is_some());
+            assert!(s.task(old_task).expect("q").is_some());
+        }
+        let mut s = Store::open(&path).expect("open");
+        // Reading, answering and ending what is unmeasured measures nothing, and fails nothing.
+        assert_eq!(s.take_unread("b.p.1", None, now()).expect("take").len(), 1);
+        let reply = old_ask.reply(ep("b.p.1"), "late");
+        s.insert(&reply, "a.p.1").expect("reply");
+        assert_eq!(s.fail_unfinished_tasks(now()).expect("fail"), 1);
+        let measured = s.metrics_since(epoch).expect("metrics");
+        assert_eq!(measured.len(), 1);
+        assert_eq!(measured[0].id, reply.id.to_string());
+    }
+
+    #[test]
+    fn a_message_is_measured_from_created_to_replied() {
+        let mut s = Store::open_in_memory().expect("open");
+        let ask = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "q");
+        s.insert(&ask, "b.p.1").expect("insert");
+        let of = |s: &Store, id: Uuid| -> Metric {
+            let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+            let found = all.into_iter().find(|m| m.id == id.to_string());
+            found.expect("measured")
+        };
+        let m = of(&s, ask.id);
+        assert_eq!((m.kind.as_str(), m.at), ("message", unix_ms(ask.created_at)));
+        assert_eq!(m.data["kind"], "ask");
+        assert!(m.data["delivered"].is_i64());
+        assert!(m.data.get("read").is_none() && m.data.get("replied").is_none());
+
+        let read_at = ask.created_at + time::Duration::seconds(2);
+        s.take_unread("b.p.1", None, read_at).expect("take");
+        assert_eq!(of(&s, ask.id).data["read"], unix_ms(read_at));
+        // The first time stays: a second read or reply changes nothing.
+        s.mark_read(ask.id, read_at + time::Duration::seconds(5)).expect("read again");
+        assert_eq!(of(&s, ask.id).data["read"], unix_ms(read_at));
+
+        let reply = ask.reply(ep("b.p.1"), "a");
+        s.insert(&reply, "a.p.1").expect("reply");
+        let m = of(&s, ask.id);
+        let replied = m.data["replied"].as_i64().expect("replied");
+        assert_eq!(m.data["error"], false);
+        let mut error = ask.reply(ep("b.p.1"), "late failure");
+        error.kind = MessageKind::Error;
+        s.insert(&error, "a.p.1").expect("error");
+        let m = of(&s, ask.id);
+        assert_eq!((m.data["replied"].as_i64(), &m.data["error"]), (Some(replied), &false.into()));
+        assert_eq!(of(&s, reply.id).data["kind"], "reply");
+
+        // A message kept only for the log of one sent to a paired host is marked so.
+        let far = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "far");
+        s.insert(&far, "b.p.1@vps").expect("insert");
+        assert_eq!(of(&s, far.id).data["remote"], true);
+
+        // Measures begin once, take what is added, and are read from a time on.
+        s.metric_start("task", "t1", ask.created_at, &serde_json::json!({ "worker": "w" }))
+            .expect("start");
+        s.metric_start("task", "t1", read_at, &serde_json::json!({ "worker": "other" }))
+            .expect("start again");
+        s.metric_add("task", "t1", &serde_json::json!({ "started": 5, "worker": "x" }))
+            .expect("add");
+        s.metric_add("task", "none", &serde_json::json!({ "started": 5 })).expect("add to none");
+        let later = s.metrics_since(ask.created_at + time::Duration::seconds(1)).expect("metrics");
+        assert!(later.iter().all(|m| m.kind == "message"), "{later:?}");
+        let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+        let task = all.iter().find(|m| m.kind == "task").expect("task");
+        assert_eq!(task.data, serde_json::json!({ "worker": "w", "started": 5 }));
     }
 
     #[test]

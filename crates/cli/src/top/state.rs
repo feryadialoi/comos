@@ -439,11 +439,13 @@ impl Shown {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum View {
     Tree,
     Graph,
     Timeline,
+    /// The `stats` report of the last hour.
+    Stats,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -510,6 +512,9 @@ pub struct Update {
     pub tools: Vec<FeedEvent>,
     /// New events of the watched task: its id, whether they start over, and the events.
     pub watched: Option<(String, bool, Vec<FeedEvent>)>,
+    /// The `stats` report of the last hour, when the stats view asked for it and the daemon
+    /// has it.
+    pub stats: Option<serde_json::Value>,
 }
 
 pub struct App {
@@ -532,6 +537,8 @@ pub struct App {
     /// The task whose events were read last, and those events.
     watched: Option<(String, VecDeque<FeedEvent>)>,
     pub view: View,
+    /// The `stats` report last read, for the stats view.
+    pub stats: Option<serde_json::Value>,
     pub selected: Option<NodeId>,
     pub collapsed: HashSet<NodeId>,
     pub detail_open: bool,
@@ -571,6 +578,7 @@ impl App {
             held: HashMap::new(),
             watched: None,
             view: View::Tree,
+            stats: None,
             selected: None,
             collapsed: HashSet::new(),
             detail_open: true,
@@ -592,6 +600,9 @@ impl App {
         self.link = Link::Online;
         self.workers = update.workers;
         self.limits = update.limits;
+        if update.stats.is_some() {
+            self.stats = update.stats;
+        }
         self.peer_models = update
             .peers
             .into_iter()
@@ -1011,7 +1022,7 @@ impl App {
                 .map(id)
                 .filter(|n| matches!(n, NodeId::Worker(_)))
                 .collect(),
-            View::Tree | View::Graph => layout::visible(&self.tree, &self.collapsed)
+            View::Tree | View::Graph | View::Stats => layout::visible(&self.tree, &self.collapsed)
                 .into_iter()
                 .map(id)
                 .collect(),
@@ -1286,10 +1297,11 @@ impl App {
         }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Char(view @ ('g' | 'w' | 't')) if self.focus.is_none() => {
+            KeyCode::Char(view @ ('g' | 'w' | 't' | 's')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
                     't' => View::Timeline,
+                    's' => View::Stats,
                     _ => View::Tree,
                 };
                 self.keep_selection();
@@ -1316,7 +1328,9 @@ impl App {
                 self.keep_selection();
             }
             // The graph needs the arrows to move, so it folds with the space bar.
-            KeyCode::Char(' ') if self.focus.is_none() && self.view != View::Timeline => {
+            KeyCode::Char(' ')
+                if self.focus.is_none() && matches!(self.view, View::Tree | View::Graph) =>
+            {
                 if let Some(at) = self.selected_node() {
                     let node = &self.tree.nodes[at];
                     if !self.collapsed.remove(&node.id) && !node.children.is_empty() {

@@ -163,6 +163,11 @@ fn main_height(app: &App, width: u16, now: i64) -> u16 {
         View::Tree => tree_lines(app, inner, now).0.len(),
         View::Graph => graph_of(app, now).height,
         View::Timeline => app.workers.len() + 2,
+        // Cards of their own in place of the main card.
+        View::Stats => {
+            let rows: usize = stats_cards(app).iter().map(|(_, lines)| lines.len() + 2).sum();
+            return u16::try_from(rows).unwrap_or(u16::MAX);
+        }
     };
     u16::try_from(main.max(1) + 2).unwrap_or(u16::MAX)
 }
@@ -397,6 +402,7 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Tree => "tree · who supervises whom",
         View::Graph => "graph · ▼ supervises  ┊ handed over",
         View::Timeline => "timeline · last 30 minutes",
+        View::Stats => return stats_view(buf, area, app),
     };
     let inside = card(buf, area, vec![(title.into(), bold())], None, dim());
     if app.workers.is_empty() {
@@ -412,6 +418,46 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Tree => tree_view(buf, inside, app, now),
         View::Graph => graph_view(buf, inside, app, now),
         View::Timeline => timeline_view(buf, inside, app, now),
+        View::Stats => {}
+    }
+}
+
+/// The cards of the stats view, each a title and its lines: the parts of the `stats` report
+/// of the last hour, or one card that says why there is none.
+fn stats_cards(app: &App) -> Vec<(String, Vec<String>)> {
+    let Some(report) = &app.stats else {
+        let why = match app.link {
+            Link::Online => "no stats from comosd (one from before `comos stats` has none)",
+            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+        };
+        return vec![("stats".into(), vec![why.into()])];
+    };
+    crate::stats::sections(report)
+        .into_iter()
+        .map(|section| (section.title.to_owned(), section.lines))
+        .collect()
+}
+
+/// The stats view: a card for each part of the report, one under the other, as many as fit.
+fn stats_view(buf: &mut Buffer, area: Rect, app: &App) {
+    let window = format!("last {}", super::poll::STATS_SINCE);
+    let mut y = area.y;
+    for (at, (title, lines)) in stats_cards(app).into_iter().enumerate() {
+        let left = area.bottom().saturating_sub(y);
+        // A card of no line says nothing.
+        if left < 3 {
+            break;
+        }
+        let height = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX).min(left);
+        let part = Rect { y, height, ..area };
+        y += height;
+        // The first card says what time all of them are of.
+        let right = (at == 0).then(|| (window.clone(), dim()));
+        let inside = card(buf, part, vec![(title, bold())], right, dim());
+        for (row, text) in lines.into_iter().enumerate() {
+            let text = line(vec![(text, Style::new())], inside.width.into());
+            put(buf, inside, row as u16, &text);
+        }
     }
 }
 
@@ -1066,11 +1112,11 @@ fn keys(width: usize, focused: bool) -> &'static str {
     } else {
         (
             [
-                "g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q",
-                "g graph · w tree · t timeline · f focus  ←↑↓→ · c cancel · h handover · q",
-                "g/w/t view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · c cancel · h handover · q",
+                "g/w/t/s view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
             ],
-            "g w t · f focus · q quit",
+            "g w t s · f focus · q quit",
         )
     };
     hints
@@ -1225,6 +1271,7 @@ pub(super) mod tests {
             Update {
                 workers,
                 limits: None,
+                stats: None,
                 peers: Vec::new(),
                 approvals: vec![approval("r1", "codex.comos.w1", "git push origin main")],
                 tasks: Some(vec![
@@ -1324,7 +1371,7 @@ pub(super) mod tests {
         has(&frame, "10:01:03  tool          Read src/lib.rs");
         has(
             &frame,
-            "g graph · w tree · t timeline · f focus  ←↑↓→ move · enter detail · c cancel · h handover · q",
+            "g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
         );
         assert!(!frame.contains("second line"), "{frame}");
         // Newest last.
@@ -1414,6 +1461,78 @@ pub(super) mod tests {
             has(&frame, "subtree budget 45.0k of 50.0k");
             assert!(!frame.contains("today"), "{frame}");
         }
+    }
+
+    #[test]
+    fn the_stats_view_is_a_card_for_each_part_of_the_report() {
+        let mut app = scene();
+        app.approvals.clear();
+        app.view = View::Stats;
+        // Until the report is read, one card says so.
+        let waiting = render(&app, 80, natural_height(&app, 80, now()));
+        has(&waiting, "╭─ stats ─");
+        has(&waiting, "│ no stats from comosd");
+        app.stats = Some(crate::stats::tests::report());
+        for width in [80, 100] {
+            let frame = render(&app, width, natural_height(&app, width, now()));
+            println!("{frame}");
+            for title in [
+                "╭─ asks · time from ask to reply ─",
+                "╭─ wakes · time of the woken turn ─",
+                "╭─ tasks · run time ─",
+                "╭─ approvals ─",
+                "╭─ tokens · by kind and model, and under each top supervisor ─",
+                "╭─ refusals by limit ─",
+            ] {
+                has(&frame, title);
+            }
+            has(&frame, " last 1h ─╮");
+            // Whole lines, none cut, at 80 columns too.
+            assert!(!frame.contains("… │"), "{frame}");
+            has(
+                &frame,
+                "│ woken      4 asked ·     2 answered ·    1 errors · p50  51.0s · p95  1m24s",
+            );
+            has(
+                &frame,
+                "│ pi opencode-go/claude-haiku…  12.0k in ·   8.5k out ·  50.0k cached ·      - ",
+            );
+            has(&frame, "│ run p50 3m05s · p95 1h06m · queued p50 30ms");
+            has(&frame, "│ hop 0 · depth 1 · supervisor 0 · machine 0 · budget 2");
+            // The other views' card gives way to these, and no row starts with a colored bar.
+            assert!(!frame.contains("who supervises whom"), "{frame}");
+            assert!(!frame.contains('█') && !frame.contains('▌'), "{frame}");
+        }
+        // The waiting request keeps its card above the keys.
+        let asking = {
+            let mut asking = scene();
+            asking.view = View::Stats;
+            asking.stats = app.stats.clone();
+            render(&asking, 80, natural_height(&asking, 80, now()))
+        };
+        has(&asking, "wants to run");
+        has(&asking, "╭─ refusals by limit ─");
+        for width in [0, 1, 12, 40, 60, 80] {
+            for height in [0, 4, 14, 30] {
+                render(&app, width, height);
+            }
+        }
+    }
+
+    #[test]
+    fn s_opens_the_stats_view_and_the_other_view_keys_leave_it() {
+        let mut app = scene();
+        app.key(KeyCode::Char('s').into(), now());
+        assert_eq!(app.view, View::Stats);
+        // The tree is not on screen: the space bar folds nothing of it.
+        app.key(KeyCode::Char(' ').into(), now());
+        assert!(app.collapsed.is_empty());
+        app.key(KeyCode::Char('w').into(), now());
+        assert_eq!(app.view, View::Tree);
+        // Focused, `s` is no view key.
+        app.focus = Some("human".into());
+        app.key(KeyCode::Char('s').into(), now());
+        assert_eq!(app.view, View::Tree);
     }
 
     #[test]

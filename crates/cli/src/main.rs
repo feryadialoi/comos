@@ -2,6 +2,7 @@
 
 mod events;
 mod hook;
+mod stats;
 mod top;
 mod update;
 
@@ -164,6 +165,19 @@ enum Cmd {
         /// project.
         #[arg(long)]
         focus: Option<String>,
+        /// The view to open in: tree, graph, timeline or stats.
+        #[arg(long, value_enum)]
+        view: Option<top::state::View>,
+    },
+    /// How fast and how costly the mesh is: asks, wakes, tasks, approvals, tokens and
+    /// refusals of the last while, from what the daemon measured.
+    Stats {
+        /// How far back: a number and s, m, h or d, such as 1h, 24h or 7d. Default 24h.
+        #[arg(long)]
+        since: Option<String>,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Follow a task's events until it finishes.
     Watch {
@@ -248,7 +262,7 @@ fn main() -> ExitCode {
             Err(e) => fail(e),
         },
         // Reads the local time offset and then builds its own runtime.
-        Cmd::Top { once, focus } => top::run(once, focus),
+        Cmd::Top { once, focus, view } => top::run(once, focus, view),
         cmd => match runtime(&cmd) {
             Ok(rt) => rt.block_on(run(cmd, zone)),
             Err(e) => fail(e),
@@ -424,6 +438,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             worker,
             json,
         } => events::run(Client::new(paths), follow, worker, json).await,
+        Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
         Cmd::Watch { task, host } => watch(Client::new(paths), task, host).await,
         Cmd::Approvals { json: as_json } => {
             let r = Client::new(paths).call("approvals", json!({})).await;

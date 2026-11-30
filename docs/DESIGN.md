@@ -205,6 +205,7 @@ Message plane (the control tools are in section 9.4):
 | `comos_wait` | `thread?`, `timeout_s` (max 50) | unread messages (on that thread), or `pending` |
 | `comos_inbox` | | unread messages, marked read |
 | `comos_reply` | `message_id`, `text` | message id |
+| `comos_stats` | `since?` (`1h`, `24h`, `7d`) | the `stats` report as compact JSON (section 16.3) |
 
 ## 8. Live nudges
 
@@ -508,7 +509,7 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `comos top [--once]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+- `comos top [--once] [--view tree|graph|timeline|stats]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
   `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
   for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
@@ -605,7 +606,7 @@ own `comos mcp` and can spawn workers that spawn workers:
 - `comos mcp` / CLI to `comosd`: JSON-RPC 2.0, newline-delimited, over the unix socket. Each call
   names its caller in `as`. Methods: `ping`, `register` (its connection stays open while the
   endpoint is live), `peers`, `send`, `reply`, `wait`, `inbox`, `log`, `nudge`, `hosts`, `pair`,
-  `unpair`, `approvals`, `events`, and the control methods `spawn`, `dispatch`, `status`, `tasks`,
+  `unpair`, `approvals`, `events`, `limits`, `stats` (section 16.3), and the control methods `spawn`, `dispatch`, `status`, `tasks`,
   `watch`, `steer`, `approve`, `cancel`, `handover`, `kill`.
 - `comosd` to `comosd`: the same envelopes, one QUIC stream per request, JSON response back.
   See 12.1.
@@ -710,3 +711,65 @@ sum per worker lived only in the daemon's memory. On restart the daemon now sums
 of the worker's tasks again (`tasks.usage`). Only the tasks created since the worker started
 count, so an earlier, killed worker of the same name adds nothing. The restored total is that of
 the tasks: a turn outside any task, which the live sum included, is not stored and is not in it.
+
+### 16.3 Telemetry (2026-11-30)
+
+Goal: answer "how fast and how costly is my mesh" from stored data, with no log reading.
+
+**What is measured.** One table, `metrics`, made by the same schema and migration as the others:
+`kind` (`message`, `wake`, `task`, `approval`, `refusal`), `id` (the message, ask, task or
+request it is of), `at` (when it began, Unix milliseconds, indexed) and `data` (JSON: what it
+was and its later times in Unix milliseconds). A time that has not come is absent, and the first
+value of a field stays, so a second read or reply changes nothing.
+
+| Kind | `at` | `data` |
+|---|---|---|
+| `message` | created (`created_at` of the envelope) | `kind` (ask, tell, reply, error), `delivered` (stored in the inbox), `read`, and for an ask `replied` and `error` (whether the answer was an error), `woken` when it woke an agent, `remote` when the inbox is on a paired host |
+| `wake` | queued (waiting for a wake slot) | `agent`, `started`, `ended`, `outcome` (ok, error, timeout), `first_output_ms` |
+| `task` | queued (dispatched) | `worker`, `agent`, `root`, `model`, `started`, `ended`, `outcome`, `check_started`, `check_ended`, `check_passed`, `usage` |
+| `approval` | asked | `task`, `worker`, `by` (policy, supervisor, human), `rule` of the policy, `allow`, `answered` |
+| `refusal` | refused | `limit` (hop_limit, depth_limit, supervisor_limit, machine_limit, budget_exceeded) |
+
+Where it is written:
+
+- Messages in the store itself: `insert` measures the message and, for a reply or an error,
+  the ask it answers; `take_unread` and `mark_read` set `read`.
+- Tasks and approvals from the worker events, in the one place every event is recorded
+  (`Daemon::event_of` calls `measure_event`): `dispatched`, `started`, `checking`, `check`,
+  `turn_ended`, `approval_auto`, `approval_needed`, `approval_answered`. Tasks that a daemon
+  restart fails have no event, so `fail_unfinished_tasks` ends their measures.
+- Wakes where a wake is planned, gets its slot and ends. The cold start is the time from the
+  start of the process to its first output, kept only for the kinds whose headless CLI prints
+  as it works (codex, opencode, pi); claude and agy print one document at the end of the turn,
+  where that time would be the whole turn.
+- Refusals where a call answers: the socket's dispatch and the mesh's control and deliver
+  requests.
+
+**The report.** The daemon method `stats { since? }` (default `24h`; a number and `s`, `m`, `h`
+or `d`) reads the rows that began in the window and counts them in Rust. Percentiles are by
+nearest rank over the window. A row belongs to the window it began in. A row without the later
+time, as one still under way, is counted and is in no percentile.
+
+- `asks`: `count`, `answered`, `errors`, `p50_ms` and `p95_ms` from ask to reply, and the same
+  for `live` (a live session got it), `woken` and `remote`.
+- `wakes`: `count`, `failures`, `p50_ms` and `p95_ms` of the turn, `cold_start_p50_ms`, and
+  `by_kind`.
+- `tasks`: `count`, `by_outcome` (done, failed, cancelled, open), `p50_ms` and `p95_ms` from
+  start to end, `queue_p50_ms`, `checks`, `checks_passed`, `check_pass_rate`, `check_p50_ms`. A
+  cancelled check counts as neither.
+- `approvals`: `automatic` (the policy), `asked`, `allowed`, `denied`, `open`, `by_supervisor`,
+  `by_human`, `p50_ms` to the answer.
+- `tokens`: `input`, `output`, `cached`, `cost_usd` and `tasks`, in all, `by_model` (agent kind
+  and model) and `by_supervisor` (the root supervisor). These are the worker tasks' usage; the
+  wake adapters read no usage, so a woken turn's tokens are not in it.
+- `refusals`: a count per limit.
+
+Three readers use the one method: `comos stats [--since] [--json]` prints it to read or as JSON,
+`comos top` has a fourth view on `s` (also `--view stats`, for `--once` too) with a card for each
+part for the last hour, read only while that view shows, and the MCP tool `comos_stats` gives an
+agent the compact JSON, so a supervisor can check its own cost under `tokens.by_supervisor`.
+
+**Old databases** migrate in place: the table and its indexes are created on open and nothing
+else changes. What was stored before has no measures and is not in the report; reading or
+answering it later measures nothing. The report covers this machine's daemon only; it does not
+cross the mesh. The table is not pruned.

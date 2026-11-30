@@ -614,6 +614,7 @@ impl Daemon {
         if let Err(e) = added {
             eprintln!("comosd: could not record {kind} for {worker}: {e}");
         }
+        self.measure_event(task, worker, kind, &data, now);
         self.report(task, worker, kind, &data);
         self.notify.notify_waiters();
     }
@@ -710,6 +711,14 @@ impl Daemon {
                 ),
             }
         });
+    }
+
+    /// What the telemetry keeps of a worker with its tasks: its kind, its root supervisor and
+    /// its model, empty for none.
+    pub(super) fn measured_worker(&self, name: &str) -> Option<(AgentKind, String, String)> {
+        let workers = self.workers();
+        let info = &workers.get(name)?.info;
+        Some((info.kind, info.root.clone(), info.stamp()))
     }
 
     /// Whether `name` is a worker of this daemon that is running or being launched.

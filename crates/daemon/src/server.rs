@@ -23,6 +23,7 @@ mod control;
 mod mesh;
 mod nudge;
 mod policy;
+mod stats;
 
 pub use policy::{Subject, subject};
 
@@ -399,6 +400,9 @@ impl Daemon {
                 Ok(req) => {
                     let id = req.id.clone();
                     let out = self.dispatch(req, &mut registered).await;
+                    if let Err(refusal) = &out {
+                        self.measure_refusal(refusal);
+                    }
                     response(id, out)
                 }
                 Err(e) => response(
@@ -452,6 +456,7 @@ impl Daemon {
             method if mesh::CONTROL.contains(&method) => self.control(method, req.params).await,
             "approvals" => self.approvals(),
             "limits" => self.limits(),
+            "stats" => self.stats(params(req.params)?),
             "events" => self.events(params(req.params)?).await,
             other => Err(RpcError::method_not_found(other)),
         }
@@ -617,6 +622,7 @@ impl Daemon {
         };
         let woken = wake.is_some();
         if let Some(job) = wake {
+            self.wake_queued(env.id, job.kind);
             self.waking
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -749,6 +755,7 @@ impl Daemon {
     /// Run one headless turn of the woken agent and post its final text as the reply.
     async fn run_wake(self: Arc<Self>, job: WakeJob, ask: Envelope) {
         let outcome = self.wake_turn(&job, &ask).await;
+        self.wake_ended(ask.id, outcome.as_ref().err().map(String::as_str));
         let from = Address::Endpoint {
             name: job.endpoint.clone(),
             host: None,
@@ -796,6 +803,7 @@ impl Daemon {
 
     async fn wake_turn(&self, job: &WakeJob, ask: &Envelope) -> Result<adapters::Outcome, String> {
         let _slot = self.wake_slots.acquire().await.map_err(|e| e.to_string())?;
+        self.wake_started(ask.id);
         // The turn's own MCP server would otherwise see this ask in its inbox and reply twice.
         self.store()
             .mark_read(ask.id, OffsetDateTime::now_utc())
@@ -858,10 +866,11 @@ impl Daemon {
             .spawn()
             .map_err(|e| format!("cannot start {}: {e}", self.cfg.program(job.kind)))?;
         let wall = Duration::from_secs(u64::from(self.cfg.limits.wake_wall_s));
-        let out = tokio::time::timeout(wall, child.wait_with_output())
+        let (out, first_output) = tokio::time::timeout(wall, stats::output_timed(child))
             .await
             .map_err(|_| format!("timed out after {}s", wall.as_secs()))?
             .map_err(|e| e.to_string())?;
+        self.wake_first_output(ask.id, job.kind, first_output);
         let stdout = String::from_utf8_lossy(&out.stdout);
         adapters::parse(job.kind, &stdout).map_err(|e| {
             let stderr = String::from_utf8_lossy(&out.stderr);
