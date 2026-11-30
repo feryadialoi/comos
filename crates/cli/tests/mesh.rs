@@ -42,22 +42,24 @@ fn until(what: &str, secs: u64, mut ok: impl FnMut() -> bool) {
     }
 }
 
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .and_then(|s| s.local_addr())
-        .expect("udp port")
-        .port()
+/// The `[mesh]` config of a daemon that listens. It picks its port as it binds it, so nothing
+/// else can take the port first.
+const LISTEN: &str = "[mesh]\nlisten = \"127.0.0.1:0\"\n";
+
+/// The address `home`'s daemon listens on, which it does once a host is paired.
+fn listen_addr(home: &Path) -> String {
+    let hosts = comos(home, &["hosts"]);
+    let addr = hosts["listen"].as_str();
+    let addr = addr.unwrap_or_else(|| panic!("no listener: {hosts}"));
+    assert!(!addr.ends_with(":0"), "{hosts}");
+    addr.to_owned()
 }
 
 #[test]
 fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (a_home, b_home) = (dir.path().join("a"), dir.path().join("b"));
-    let port = free_udp_port();
-    for (h, extra) in [
-        (&a_home, String::new()),
-        (&b_home, format!("[mesh]\nlisten = \"127.0.0.1:{port}\"\n")),
-    ] {
+    for (h, extra) in [(&a_home, ""), (&b_home, LISTEN)] {
         std::fs::create_dir_all(h).expect("home");
         // Live delivery only: never wake a real agent from this test.
         std::fs::write(h.join("config.toml"), format!("[wake]\nenabled = false\n{extra}"))
@@ -74,14 +76,9 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
     let (a_fp, b_fp) = (a_fp.as_str().expect("fp"), b_fp.as_str().expect("fp"));
 
     comos(&b_home, &["pair", "mac", a_fp]);
-    assert_eq!(
-        comos(&b_home, &["hosts"])["listen"],
-        json!(format!("127.0.0.1:{port}"))
-    );
-    comos(
-        &a_home,
-        &["pair", "vps", b_fp, "--addr", &format!("127.0.0.1:{port}")],
-    );
+    let addr = listen_addr(&b_home);
+    assert!(addr.starts_with("127.0.0.1:"), "{addr}");
+    comos(&a_home, &["pair", "vps", b_fp, "--addr", &addr]);
     until("a to connect to vps", 20, || {
         host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
     });
@@ -161,6 +158,11 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
     // Starting the MCP server restarts vps's daemon and claims pi.q.1 again.
     let mut b = Mcp::start(&b_home, "pi", "q", dir.path());
     assert_eq!(b.tool("comos_whoami", json!({}))["name"], json!("pi.q.1"));
+    // It listens on a new port, so `a` is paired with that one. What waits for vps stays.
+    comos(
+        &a_home,
+        &["pair", "vps", b_fp, "--addr", &listen_addr(&b_home)],
+    );
     let late = b.tool("comos_wait", json!({ "timeout_s": 45 }));
     assert_eq!(late["messages"][0]["text"], json!("still there?"), "{late}");
     assert_eq!(late["messages"][0]["thread"], queued["thread"]);
@@ -173,18 +175,58 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
     // The mid-test stop was the restart; the guards stop the daemons this test started last.
 }
 
+#[test]
+fn pairing_with_a_new_address_does_not_wait_for_the_dial_to_the_old_one() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (a_home, b_home) = (dir.path().join("a"), dir.path().join("b"));
+    for (h, extra) in [(&a_home, ""), (&b_home, LISTEN)] {
+        std::fs::create_dir_all(h).expect("home");
+        std::fs::write(
+            h.join("config.toml"),
+            format!("[wake]\nenabled = false\n{extra}"),
+        )
+        .expect("config");
+    }
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    let fp = |h: &Path| {
+        comos(h, &["hosts"])["fingerprint"]
+            .as_str()
+            .expect("fp")
+            .to_owned()
+    };
+    let (a_fp, b_fp) = (fp(&a_home), fp(&b_home));
+    comos(&b_home, &["pair", "mac", &a_fp]);
+
+    // An address nothing answers at, held so that nothing else gets it. A packet there says
+    // that the dial is under way, and by itself it would take a minute to time out.
+    let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("silent socket");
+    silent
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .expect("read timeout");
+    let old = silent.local_addr().expect("addr").to_string();
+    comos(&a_home, &["pair", "vps", &b_fp, "--addr", &old]);
+    silent
+        .recv_from(&mut [0; 2048])
+        .expect("a dials the old address");
+
+    comos(
+        &a_home,
+        &["pair", "vps", &b_fp, "--addr", &listen_addr(&b_home)],
+    );
+    until("a to connect to the new address", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+}
+
 /// Two paired, connected daemons: `a` (called `mac` on b) dials `b` (called `vps` on a), which
 /// lets nobody control its workers yet. Returns both homes, and `a`'s fingerprint to pair it
 /// again.
 fn paired(dir: &Path, b_config: &str) -> (PathBuf, PathBuf, String) {
     let (a_home, b_home) = (dir.join("a"), dir.join("b"));
-    let port = free_udp_port();
     for (h, extra) in [
         (&a_home, String::new()),
-        (
-            &b_home,
-            format!("[mesh]\nlisten = \"127.0.0.1:{port}\"\n{b_config}"),
-        ),
+        (&b_home, format!("{LISTEN}{b_config}")),
     ] {
         std::fs::create_dir_all(h).expect("home");
         std::fs::write(
@@ -203,7 +245,7 @@ fn paired(dir: &Path, b_config: &str) -> (PathBuf, PathBuf, String) {
     comos(&b_home, &["pair", "mac", &a_fp]);
     comos(
         &a_home,
-        &["pair", "vps", &b_fp, "--addr", &format!("127.0.0.1:{port}")],
+        &["pair", "vps", &b_fp, "--addr", &listen_addr(&b_home)],
     );
     until("a to connect to vps", 20, || {
         host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
@@ -324,6 +366,107 @@ fn a_remote_spawn_is_limited_where_the_worker_runs_with_its_caller_as_a_root() {
     let items = status.as_array().expect("list");
     assert_eq!(items.len(), 1, "{status}");
     assert_ne!(items[0]["state"], json!("exited"), "{status}");
+}
+
+#[test]
+fn a_remote_supervisor_controls_what_its_worker_spawned() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let worker = dir.path().join("stays.sh");
+    std::fs::write(&worker, "#!/bin/sh\nwhile read -r line; do :; done\n").expect("script");
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let programs = format!("[programs]\nclaude = \"{}\"\n", worker.display());
+    let (a_home, b_home, a_fp) = paired(dir.path(), &programs);
+    let _a_guard = DaemonGuard::new(&a_home);
+    let _b_guard = DaemonGuard::new(&b_home);
+    comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
+    until("a to be connected again", 20, || {
+        host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)
+    });
+    let mut a = Mcp::start(&a_home, "claude", "p", dir.path());
+    let cwd = dir.path().to_str().expect("utf8");
+
+    // A worker of vps's own human, with a task, gone before `mac` takes its name.
+    let spawn = ["spawn", "--kind", "claude", "--cwd", cwd];
+    let old = comos(&b_home, &spawn)["name"].clone();
+    let old = old.as_str().expect("name");
+    let old_task = comos(&b_home, &["dispatch", old, "private"])["task"].clone();
+    comos(&b_home, &["kill", old]);
+    // The name is free a moment after the exit shows, so a spawn may still get the next one.
+    let args = json!({ "host": "vps", "kind": "claude", "cwd": cwd });
+    let lead = format!("{old}@vps");
+    until("mac to get the old worker's name", 40, || {
+        let name = a.tool("comos_spawn", args.clone())["name"].clone();
+        if name == json!(lead) {
+            return true;
+        }
+        a.tool("comos_kill", json!({ "worker": name }));
+        false
+    });
+    let lead = old;
+    // What a worker's own shell does over there.
+    let spawned_by = |worker: &str| {
+        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .args(spawn)
+            .env("COMOS_HOME", &b_home)
+            .env("COMOS_WORKER", worker)
+            .output()
+            .expect("run comos");
+        assert!(out.status.success(), "{out:?}");
+        let new: Value = serde_json::from_slice(&out.stdout).expect("json output");
+        new["name"].as_str().expect("name").to_owned()
+    };
+    let sub = spawned_by(lead);
+    let leaf = spawned_by(&sub);
+    let theirs = comos(&b_home, &spawn)["name"].clone();
+    let theirs = theirs.as_str().expect("name");
+    comos(&b_home, &["dispatch", theirs, "private too"]);
+    let task = comos(&b_home, &["dispatch", &leaf, "work"])["task"].clone();
+
+    // The whole subtree, down to level 3, with what a tree is drawn from.
+    let at = |name: &str| format!("{name}@vps");
+    let status = a.tool("comos_status", json!({ "host": "vps" }));
+    let mut tree: Vec<(Value, Value, Value)> = status["items"]
+        .as_array()
+        .expect("items")
+        .iter()
+        .filter(|w| w["state"] != json!("exited"))
+        .map(|w| (w["name"].clone(), w["depth"].clone(), w["supervisor"].clone()))
+        .collect();
+    tree.sort_by_key(|w| w.1.as_u64());
+    let expected = [
+        (json!(at(lead)), json!(1), json!("claude.p.1@mac")),
+        (json!(at(&sub)), json!(2), json!(at(lead))),
+        (json!(at(&leaf)), json!(3), json!(at(&sub))),
+    ];
+    assert_eq!(tree, expected, "{status}");
+    let one = a.tool("comos_status", json!({ "worker": at(&leaf) }));
+    assert_eq!(names(&one["items"], "name"), [at(&leaf)]);
+
+    // Only the leaf's task: neither the live nor the gone task of vps's own human's workers,
+    // though the gone one's worker had the name the lead has now. Limited after the filter.
+    for limit in ["50", "1"] {
+        let tasks = comos(&a_home, &["tasks", "--host", "vps", "--limit", limit]);
+        assert_eq!(names(&tasks, "id"), [task.as_str().expect("id")], "{tasks}");
+        assert_eq!(tasks[0]["worker"], json!(at(&leaf)), "{tasks}");
+        assert_eq!(tasks[0]["depth"], json!(3), "{tasks}");
+        assert_eq!(tasks[0]["worker_supervisor"], json!(at(&sub)), "{tasks}");
+        assert_eq!(tasks[0]["supervisor"], json!("human"), "{tasks}");
+    }
+    let args = json!({ "host": "vps", "task": old_task, "timeout_s": 0 });
+    let said = refused(&mut a, "comos_watch", args);
+    assert!(said.contains("supervised by human"), "{said}");
+
+    // The task is the human's over there, but the worker is under a caller on `mac`.
+    let args = json!({ "host": "vps", "task": task, "timeout_s": 0 });
+    let seen = a.tool("comos_watch", args);
+    assert_eq!(
+        seen["task"]["worker"],
+        json!(at(&leaf)),
+        "{seen}"
+    );
+    let killed = a.tool("comos_kill", json!({ "worker": at(lead) }));
+    let order = [at(&leaf), at(&sub), at(lead)];
+    assert_eq!(killed["stopped"], json!(order), "{killed}");
 }
 
 #[test]
@@ -482,7 +625,6 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
 
     let script = dir.path().join("notify.sh");
     std::fs::write(&script, "cat > \"$1/.$$\" && mv \"$1/.$$\" \"$1/$$.json\"\n").expect("script");
-    let port = free_udp_port();
     std::fs::write(
         a_home.join("config.toml"),
         format!(
@@ -494,9 +636,7 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
     .expect("a config");
     std::fs::write(
         b_home.join("config.toml"),
-        format!(
-            "[wake]\nenabled = false\n[mesh]\nlisten = \"127.0.0.1:{port}\"\n[programs]\nclaude = \"/usr/bin/false\"\n"
-        ),
+        format!("[wake]\nenabled = false\n{LISTEN}[programs]\nclaude = \"/usr/bin/false\"\n"),
     )
     .expect("b config");
 
@@ -510,7 +650,7 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
     comos(&b_home, &["pair", "mac", &a_fp, "--control"]);
     comos(
         &a_home,
-        &["pair", "vps", &b_fp, "--addr", &format!("127.0.0.1:{port}")],
+        &["pair", "vps", &b_fp, "--addr", &listen_addr(&b_home)],
     );
     until("a to connect to vps", 20, || {
         host(&comos(&a_home, &["hosts"]), "vps")["connected"] == json!(true)

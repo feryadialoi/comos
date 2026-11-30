@@ -18,7 +18,8 @@ use common::{DaemonGuard, Mcp};
 
 /// A worker that serves any number of turns, each using 1234 tokens. A prompt with
 /// `please-hold` runs until it is steered or aborted, one with `please-quit` ends the process,
-/// and one with `please-run` first runs the shell script `run-$COMOS_WORKER` beside this one,
+/// one with `please-linger` runs likewise and takes a second to end once told to, and one with
+/// `please-run` first runs the shell script `run-$COMOS_WORKER` beside this one,
 /// as an agent runs its shell tool: in a child of the worker process, with its environment.
 const WORKER: &str = r#"#!/bin/sh
 say() { printf '%s\n' "$1"; }
@@ -30,11 +31,14 @@ read -r state
 say '{"type":"response","command":"get_state","success":true,"data":{"sessionId":"s1","model":{"id":"claude-haiku-5-5","provider":"opencode-go"}}}'
 while read -r line; do
   case "$line" in
-    *'"type":"steer"'*|*'"type":"abort"'*) end_turn ;;
+    *'"type":"steer"'*|*'"type":"abort"'*)
+      if [ -n "$linger" ]; then sleep 1; linger=; fi
+      end_turn ;;
     *'"type":"prompt"'*)
       case "$line" in
         *please-quit*) exit 0 ;;
         *please-hold*) ;;
+        *please-linger*) linger=1 ;;
         *please-run*)
           run="$(dirname "$0")/run-$COMOS_WORKER"
           sh "$run" </dev/null >"$run.out" 2>&1
@@ -340,12 +344,7 @@ fn depth_three_is_allowed_and_four_is_refused_with_the_chain() {
     assert!(message.contains("depth 4, over max_depth 3"), "{message}");
     assert_eq!(d.workers(), 3, "nothing was added");
 
-    // A worker above that is gone makes nobody below it shallower.
-    d.kill(&w1);
-    d.kill(&w2);
-    assert_eq!(d.spawn_refused(&w3).0, "depth_limit");
-
-    // Nor does a restart, which restores only the worker that is left.
+    // A restart restores the chain with the depths it had.
     drop((root, p1, p2, p3));
     d.restart();
     assert_eq!(d.status(&w3)["depth"], json!(3));
@@ -880,4 +879,178 @@ fn a_done_check_acts_as_the_worker_whose_work_it_checks() {
     assert!(said.contains("depth_limit: "), "{said}");
     assert!(said.contains(&chain), "{said}");
     assert_eq!(d.workers(), 2, "nothing was added");
+}
+
+/// A chain of workers under an agent session, each spawned by the one above it, and so at
+/// depths 1 to 3. The first two are endpoints, as supervisors are.
+struct Chain {
+    d: Daemon,
+    root: Presence,
+    w1: String,
+    w2: String,
+    w3: String,
+    _above: [Presence; 2],
+}
+
+impl Chain {
+    fn start() -> Chain {
+        let d = Daemon::start("");
+        let root = d.session();
+        let w1 = d.spawn(&root.name);
+        let first = d.register(&w1);
+        let w2 = d.spawn(&w1);
+        let second = d.register(&w2);
+        let w3 = d.spawn(&w2);
+        Chain {
+            d,
+            root,
+            w1,
+            w2,
+            w3,
+            _above: [first, second],
+        }
+    }
+
+    /// The workers whose events of `kind` there are, in the order they happened.
+    fn who(&self, kind: &str) -> Vec<String> {
+        let params = json!({ "since": 0, "kinds": [kind] });
+        let events = self.d.call("events", params);
+        let events = events["events"].as_array().expect("events");
+        events.iter().map(|e| name_of(&e["worker"])).collect()
+    }
+
+    /// Whether `supervisor` has been mailed that `worker` exited.
+    fn was_told(&self, supervisor: &str, worker: &str) -> bool {
+        let inbox = self.d.call("inbox", json!({ "as": supervisor }));
+        let wanted = format!("worker {worker}: exited");
+        inbox.to_string().contains(&wanted)
+    }
+}
+
+#[test]
+fn every_supervisor_above_a_worker_controls_it_and_nobody_else_does() {
+    let c = Chain::start();
+    let (d, root) = (&c.d, c.root.name.as_str());
+    let side = d.spawn(&c.w1);
+    let asker = d.spawn_kind(&c.w2, "claude");
+    let stranger = d.session();
+    let held = d.dispatch(&c.w3, "please-hold");
+    d.until_task(&held, "running");
+
+    // Not its sibling, nothing under it, not itself, and no other session.
+    for (caller, target) in [
+        (&side, &c.w2),
+        (&side, &c.w3),
+        (&c.w3, &c.w2),
+        (&c.w3, &c.w1),
+        (&c.w3, &c.w3),
+        (&c.w2, &c.w1),
+        (&c.w2, &side),
+        (&stranger.name, &c.w3),
+    ] {
+        let said = d.refused("kill", json!({ "as": caller, "worker": target }));
+        assert_eq!(said.0, "not_supervisor", "{caller} on {target}: {said:?}");
+        let params = json!({ "as": caller, "worker": target, "prompt": "x" });
+        let said = d.refused("dispatch", params);
+        assert_eq!(said.0, "not_supervisor", "{caller} on {target}: {said:?}");
+    }
+    for (method, params) in [
+        ("steer", json!({ "as": side, "task": held, "text": "x" })),
+        ("cancel", json!({ "as": side, "task": held })),
+        ("handover", json!({ "as": side, "task": held, "to": "pi" })),
+    ] {
+        assert_eq!(d.refused(method, params).0, "not_supervisor", "{method}");
+    }
+
+    // The root, two levels up, and the worker between.
+    d.call(
+        "steer",
+        json!({ "as": root, "task": held, "text": "finish" }),
+    );
+    d.until_task(&held, "done");
+    let sent = d.call(
+        "dispatch",
+        json!({ "as": root, "worker": c.w3, "prompt": "please-hold" }),
+    );
+    let task = name_of(&sent["task"]);
+    d.until_task(&task, "running");
+    d.call("cancel", json!({ "as": c.w1, "task": task }));
+    d.until_task(&task, "cancelled");
+
+    let (asking, request) = d.ask_approval(&asker, "supervisor");
+    let allow = |caller: &str| json!({ "as": caller, "request_id": request, "allow": true });
+    assert_eq!(d.refused("approve", allow(&side)).0, "not_supervisor");
+    d.call("approve", allow(root));
+    assert_eq!(d.approval_of(&asking), None);
+
+    let task = d.dispatch(&c.w3, "please-hold");
+    d.until_task(&task, "running");
+    let moved = d.call("handover", json!({ "as": root, "task": task, "to": side }));
+    // Its prompt repeats the one that holds.
+    let moved = name_of(&moved["task"]);
+    d.until_task(&moved, "running");
+    d.call("cancel", json!({ "as": root, "task": moved }));
+    d.until_task(&moved, "cancelled");
+
+    let killed = d.call("kill", json!({ "as": root, "worker": c.w3 }));
+    assert_eq!(killed["stopped"], json!([c.w3]), "{killed}");
+    d.until_exited(&c.w3);
+    for up in [&c.w1, &c.w2, &side] {
+        assert_ne!(d.status(up)["state"], json!("exited"), "{up}");
+    }
+}
+
+#[test]
+fn killing_a_worker_stops_its_subtree_deepest_first() {
+    let c = Chain::start();
+    let d = &c.d;
+    // The deepest is slow to stop, so the ones above would be gone first if not held back.
+    let held = d.dispatch(&c.w3, "please-linger");
+    d.until_task(&held, "running");
+
+    let killed = d.call("kill", json!({ "as": c.root.name, "worker": c.w1 }));
+    let order = [c.w3.clone(), c.w2.clone(), c.w1.clone()];
+    assert_eq!(killed["stopped"], json!(order), "{killed}");
+    // None of them takes a new worker while it waits for those under it.
+    for stopping in [&c.w1, &c.w2] {
+        let said = d.spawn_refused(stopping);
+        assert_eq!(said.0, "supervisor_stopping", "{said:?}");
+    }
+    for worker in &order {
+        d.until_exited(worker);
+    }
+    wait_for("every exit being recorded", || c.who("exited").len() == 3);
+    assert_eq!(c.who("exited"), order);
+    assert_eq!(d.task(&held)["state"], json!("cancelled"));
+    // Each exit went to the supervisor of the one that exited.
+    wait_for("the root being told", || c.was_told(&c.root.name, &c.w1));
+    assert!(c.was_told(&c.w1, &c.w2));
+    assert!(c.was_told(&c.w2, &c.w3));
+    assert!(!c.was_told(&c.root.name, &c.w3));
+
+    d.restart();
+    assert_eq!(d.workers(), 0, "a restart brings none back");
+}
+
+#[test]
+fn a_worker_that_exits_on_its_own_takes_its_subtree_with_it() {
+    let c = Chain::start();
+    let d = &c.d;
+    let bystander = d.spawn(&c.root.name);
+    let held = d.dispatch(&c.w3, "please-hold");
+    d.until_task(&held, "running");
+
+    d.dispatch(&c.w1, "please-quit");
+    for worker in [&c.w1, &c.w2, &c.w3] {
+        d.until_exited(worker);
+    }
+    wait_for("every exit being recorded", || c.who("exited").len() == 3);
+    assert_eq!(c.who("exited"), [c.w1.clone(), c.w3.clone(), c.w2.clone()]);
+    // The ones the daemon stopped, in order, and who it stopped them under.
+    assert_eq!(c.who("kill_requested"), [c.w3.clone(), c.w2.clone()]);
+    assert!(c.was_told(&c.w2, &c.w3));
+    assert_ne!(d.status(&bystander)["state"], json!("exited"));
+
+    d.restart();
+    assert_eq!(d.workers(), 1, "only the bystander comes back");
 }

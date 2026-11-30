@@ -641,7 +641,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_kill",
-            "Stop a worker. Its unfinished tasks fail.",
+            "Stop a worker and all under it; tasks fail.",
             json!({ "worker": s() }),
             &["worker"],
         ),

@@ -23,6 +23,7 @@ use comos_proto::{Address, AgentKind, AskState, Envelope, MessageKind};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use time::OffsetDateTime;
+use tokio::sync::Notify;
 
 use super::control::HUMAN;
 use super::{Daemon, MAX_WAIT_S, RpcResult, ServeError, params, store_err, to_value};
@@ -40,6 +41,8 @@ pub(super) struct MeshState {
     flushing: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Labels with a dial loop running.
     dialing: Mutex<std::collections::HashSet<String>>,
+    /// A pairing changed, so a dial or a wait to dial may be after an old address.
+    paired: Notify,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -61,6 +64,7 @@ impl MeshState {
             conns: Mutex::new(HashMap::new()),
             flushing: Mutex::new(HashMap::new()),
             dialing: Mutex::new(Default::default()),
+            paired: Notify::new(),
         })
     }
 
@@ -167,10 +171,22 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
     match method {
         "spawn" => at(answer.get_mut("name")),
         "dispatch" | "handover" => at(answer.get_mut("worker")),
+        "kill" => {
+            let stopped = answer.get_mut("stopped").and_then(Value::as_array_mut);
+            for worker in stopped.into_iter().flatten() {
+                at(Some(worker));
+            }
+        }
         "status" | "tasks" => {
-            let key = if method == "status" { "name" } else { "worker" };
+            let (key, above) = match method {
+                "status" => ("name", "supervisor"),
+                _ => ("worker", "worker_supervisor"),
+            };
             for item in answer.as_array_mut().into_iter().flatten() {
                 at(item.get_mut(key));
+                // A supervisor without a host is a worker over there.
+                let above = item.get_mut(above);
+                at(above.filter(|s| s.as_str().is_some_and(|s| !s.contains('@'))));
             }
         }
         "watch" => {
@@ -185,7 +201,7 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
 }
 
 /// Whether `supervisor` is a caller on the paired host `host`.
-fn supervised_from(supervisor: &str, host: &str) -> bool {
+pub(super) fn supervised_from(supervisor: &str, host: &str) -> bool {
     supervisor.split_once('@').is_some_and(|(_, h)| h == host)
 }
 
@@ -260,6 +276,10 @@ impl Daemon {
         tokio::spawn(async move {
             let mut backoff = Duration::from_secs(1);
             loop {
+                // Taken before the address is read, so no pairing after that is missed.
+                let paired = d.mesh.paired.notified();
+                tokio::pin!(paired);
+                paired.as_mut().enable();
                 let host = match d.store().host(&label) {
                     Ok(Some(h)) => h,
                     _ => break,
@@ -271,10 +291,22 @@ impl Daemon {
                     conn.closed().await;
                     continue;
                 }
-                let dialed = match tokio::net::lookup_host(addr).await.map(|mut a| a.next()) {
-                    Ok(Some(sa)) => d.mesh.net.connect(sa, &host.fingerprint).await,
-                    Ok(None) => Err(comos_mesh::MeshError(format!("{addr} resolves to nothing"))),
-                    Err(e) => Err(e.into()),
+                let dial = async {
+                    match tokio::net::lookup_host(addr).await.map(|mut a| a.next()) {
+                        Ok(Some(sa)) => d.mesh.net.connect(sa, &host.fingerprint).await,
+                        Ok(None) => {
+                            Err(comos_mesh::MeshError(format!("{addr} resolves to nothing")))
+                        }
+                        Err(e) => Err(e.into()),
+                    }
+                };
+                // An attempt at a port nothing is on takes a minute to time out.
+                let dialed = tokio::select! {
+                    dialed = dial => dialed,
+                    () = &mut paired => {
+                        backoff = Duration::from_secs(1);
+                        continue;
+                    }
                 };
                 match dialed {
                     Ok(conn) => {
@@ -287,8 +319,12 @@ impl Daemon {
                             "comosd: mesh cannot reach {label} at {addr}: {e} (retry in {}s)",
                             backoff.as_secs()
                         );
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(30));
+                        tokio::select! {
+                            () = tokio::time::sleep(backoff) => {
+                                backoff = (backoff * 2).min(Duration::from_secs(30));
+                            }
+                            () = &mut paired => backoff = Duration::from_secs(1),
+                        }
                     }
                 }
             }
@@ -492,7 +528,7 @@ impl Daemon {
     /// A control call from the paired host `from`, allowed only if it was paired with
     /// `--control`. It runs as a local call would, for the caller `<endpoint>@<from>`: the host
     /// is the one the connection proved, never one the params claim. That host sees only the
-    /// workers and tasks its own callers supervise.
+    /// subtrees of its own callers: their workers, all under those, and the tasks of both.
     async fn on_control(
         self: &Arc<Self>,
         from: &str,
@@ -526,13 +562,17 @@ impl Daemon {
 
         if method == "watch"
             && let Some(id) = p["task"].as_str().and_then(|t| t.parse().ok())
-            && let Some(task) = self.store().task(id).map_err(store_err)?
-            && !supervised_from(&task.supervisor, from)
         {
-            return Err(RpcError::app(
-                "not_supervisor",
-                format!("task {id} is supervised by {}", task.supervisor),
-            ));
+            // A statement of its own, so the store is unlocked for the check.
+            let task = self.store().task(id).map_err(store_err)?;
+            if let Some(task) = task
+                && !self.task_seen_from(&task, from)?
+            {
+                return Err(RpcError::app(
+                    "not_supervisor",
+                    format!("task {id} is supervised by {}", task.supervisor),
+                ));
+            }
         }
         // The limit counts that host's tasks, so apply it after leaving out the others.
         let mut limit = usize::MAX;
@@ -541,17 +581,52 @@ impl Daemon {
             p["limit"] = json!(u32::MAX);
         }
         let mut answer = self.run_control(&method, p).await?;
-        if matches!(method.as_str(), "status" | "tasks")
-            && let Some(items) = answer.as_array_mut()
-        {
-            items.retain(|i| {
-                i["supervisor"]
-                    .as_str()
-                    .is_some_and(|s| supervised_from(s, from))
-            });
-            items.drain(..items.len().saturating_sub(limit));
+        if let Some(items) = answer.as_array_mut() {
+            match method.as_str() {
+                "status" => items.retain(|i| {
+                    i["name"]
+                        .as_str()
+                        .is_some_and(|w| self.has_supervisor_from(w, from))
+                }),
+                "tasks" => {
+                    *items = self.tasks_seen_from(std::mem::take(items), from)?;
+                    items.drain(..items.len().saturating_sub(limit));
+                }
+                _ => {}
+            }
         }
         Ok(answer)
+    }
+
+    /// Whether the paired host `host` may see `task`: a caller there dispatched it, or is above
+    /// the worker it was given to. A caller on another host is no worker here, so it is above
+    /// one only as the root of its chain. The task keeps that root, so a later worker of the
+    /// same name does not show it.
+    fn task_seen_from(&self, task: &comos_store::Task, host: &str) -> Result<bool, RpcError> {
+        if supervised_from(&task.supervisor, host) {
+            return Ok(true);
+        }
+        let root = self.store().task_root(task.id).map_err(store_err)?;
+        Ok(root.is_some_and(|r| supervised_from(&r, host)))
+    }
+
+    /// The `tasks` that `host` may see, each with its worker's `depth` and `worker_supervisor`
+    /// while that worker is known.
+    fn tasks_seen_from(&self, tasks: Vec<Value>, host: &str) -> Result<Vec<Value>, RpcError> {
+        let mut seen = Vec::new();
+        for mut item in tasks {
+            let task = comos_store::Task::deserialize(&item)
+                .map_err(|e| RpcError::app("internal", e.to_string()))?;
+            if !self.task_seen_from(&task, host)? {
+                continue;
+            }
+            if let Some((depth, above)) = self.place_of(&task.worker, task.created_at) {
+                item["depth"] = json!(depth);
+                item["worker_supervisor"] = json!(above);
+            }
+            seen.push(item);
+        }
+        Ok(seen)
     }
 
     /// A control call from the socket: run it here, or on the paired host it names.
@@ -725,6 +800,7 @@ impl Daemon {
         if host.addr.is_some() {
             self.start_dialing(p.label.clone());
         }
+        self.mesh.paired.notify_waiters();
         eprintln!(
             "comosd: paired host {}{}",
             p.label,

@@ -425,7 +425,7 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_approve` | `request_id`, `allow`, `note?` | ok |
 | `comos_cancel` | `task`, `wrap_up?` | ok |
 | `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
-| `comos_kill` | `worker` | ok |
+| `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
 
 On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
 `approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
@@ -504,7 +504,8 @@ after a turn that ends `done`, with the worker's `COMOS_WORKER` and `COMOS_MANAG
 supervisor, session, worktree). On start the daemon spawns each one again, resuming its session
 (claude `--resume`, codex `thread/resume`, ACP `session/load`, pi its session file), and the
 supervisor gets a `tell` that it came back. A task that was running is `failed` ("daemon
-restarted"); queued tasks run again. `comos_kill` removes the row.
+restarted"); queued tasks run again. `comos_kill` removes the row. A worker that cannot be
+started again takes the workers under it with it (section 10).
 
 **Human approvals reach the human.** `[notify] command = ["..."]` in `config.toml` runs on every
 event for a `human` approval or a human-supervised task, with the event as JSON on stdin (a
@@ -521,9 +522,19 @@ Without the flag the host is refused with `control_not_allowed`.
 
 The receiving daemon names the caller `<endpoint>@<from-host>`, taking the host from the
 certificate the connection proved, never from the params. So a remote supervisor controls only
-its own workers, and cannot answer `human` approvals. `status`, `tasks` and `watch` show a
-remote host only what its own callers supervise. A control call is not queued: if the host is
-not connected it fails with `host_unreachable`, and a call whose answer was lost may have run.
+its own workers and those under them (section 10), and cannot answer `human` approvals.
+`status`, `tasks` and `watch` show a remote host the subtrees of its own callers (since
+2026-11-30; before, `status` and `tasks` listed only what they supervised directly). `status`
+lists every worker with one of those callers anywhere above it, with its `depth` and
+`supervisor`; a supervisor that is a worker there is named `<worker>@<host>` too, so the entries
+form a tree. `tasks` and `watch` cover a task that one of those callers dispatched, or that went
+to a worker under one. That is judged from the root stored with the task, as a caller on another
+host is always a root: the task stays visible when its worker is gone, and a later worker of the
+same name does not reveal an earlier one's tasks. Each entry of a remote `tasks` also has the
+worker's `depth` and `worker_supervisor` (`supervisor` stays who dispatched the task), except
+once the daemon has forgotten the worker (its name reused, or ended before a restart). A control
+call is not queued: if the host is not connected it fails with `host_unreachable`, and a call
+whose answer was lost may have run.
 
 ### 9.7 Phase 6, part 2: lifecycle, handover and approval policy
 
@@ -532,7 +543,8 @@ Found while supervising the phase 6 workers with ComOS itself.
 **Kill the whole tree, gracefully.** A worker runs in its own process group (`process_group(0)`),
 so a kill reaches what it started (test daemons, `cargo test`, their own workers), not only the
 CLI. `comos_kill` interrupts a running turn, waits up to 10 s for it to end, then sends SIGTERM to
-the group, and SIGKILL after 5 s more.
+the group, and SIGKILL after 5 s more. The workers a worker spawned run in groups of their own,
+so the daemon stops them itself, before it (section 10).
 
 **A cancel the CLI ignores escalates.** If a cancelled turn has not ended 30 s after the
 interrupt, the task fails with "cancel not honored" and the worker is killed as above.
@@ -556,7 +568,10 @@ paths); everything else goes to the supervisor as before. `hold` rules are regex
 `[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
 `rm -r /...`, `kill`, `ssh` and the real `~/.comos`. The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
-(decided 2026-11-28): workers keep test homes and notes there. `[policy] allow_tools = [...]`
+(decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
+commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
+(`edit_in_temp`) when the path, normalized and with its links resolved, stays in one of them,
+never under `~/.comos`; a link that leads out, or to nothing, is held. `[policy] allow_tools = [...]`
 names tools allowed without asking, matched exactly (section 16). Each automatic answer is an
 `approval_auto` event with the rule that decided it, so the supervisor can audit it.
 
@@ -576,10 +591,23 @@ event travels over the mesh and that host runs its own `[notify]` command.
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
   `human`. It starts no daemon and reads only this machine's, as `approvals` and `events` do not
   cross the mesh.
+- The time beside a worker's state in `comos top` (fixed 2026-11-30) counts from when it entered
+  that state: busy since its turn began, an answered approval included; checking since the
+  check began; waiting since the first of the requests it has waited on without a break. Before,
+  every state showed the task's age, so a 78 s done check read as 56 min. The task's age follows
+  as `· task 56m`, dimmed, when it differs and there is room: in the tree if the state column
+  can grow without shrinking names or models, in a graph card within its widest size, in a focus
+  card if the task's id still shows after it. The times come from the events; where those do not
+  say when a state began, no time is shown for it.
 - `comos top` focus (`f`, or `--focus <supervisor|worker|project>`; added 2026-11-29): one root
   supervisor's subtree, as a card per worker and an activity card in the `comos events` line
   format; `[` and `]` switch, `esc` leaves. The tool calls of the focused workers only are read,
-  from their latest 50 on.
+  from their latest 50 on. The cards are the subtree depth first (since 2026-11-30; a flat grid
+  made a chain of workers look like siblings): siblings in spawn order with exited ones last and
+  dimmed, each card three columns in per worker above it, with the tree view's branch lines. A
+  nested card, or one with workers under it, has its own row; other direct workers pair up where
+  there is room, and up and down move by these rows. Where the screen is too narrow for every
+  step (a card keeps 24 columns), the outermost are left out and the title says `under <name>`.
 - Each event stores the model its worker ran when it was recorded (`events.model`, empty for
   none), so a reused or killed name keeps its history; only rows from before the column take the
   current worker's model (added 2026-11-29).
@@ -601,6 +629,10 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - An exited worker's name is freed before its `exited` event is recorded (2026-11-30), so whoever
   sees that event can spawn the name again. Before, the state showed `exited` while the name was
   still held, and a spawn right after it could get the next name.
+- A paired host's `status` and `tasks` list its callers' whole subtrees, not only their direct
+  workers (added 2026-11-30, section 9.6). This also closes a hole in `watch`, which looked up
+  who was above the worker now holding the task's worker name, so a host whose worker reused a
+  name could watch an earlier worker's tasks.
 
 ## 10. Loop and cost safety
 
@@ -622,8 +654,23 @@ All are keys of `[limits]` in `config.toml`. The last four bound supervision, as
 own `comos mcp` and can spawn workers that spawn workers:
 
 - A worker's depth is 1 when its supervisor is not a worker (an agent session or `human`), else
-  its supervisor's depth plus 1. The chain is stored with the worker at its spawn, so a worker
-  above it that exits or is killed makes it no shallower.
+  its supervisor's depth plus 1. The chain is stored with the worker at its spawn.
+- Every supervisor in that chain controls the worker (since 2026-11-30; before, only its own
+  did, so the supervisor of a killed worker could not stop what that one had spawned):
+  `dispatch`, `watch`, `steer`, `approve`, `cancel`, `handover` and `kill`, besides `human`.
+  A worker controls neither its siblings, nor itself, nor anything above it. Mail still goes to
+  whoever dispatched the task, else to the worker's own supervisor.
+- No worker outlives a supervisor that is a worker (since 2026-11-30). Killing a worker stops
+  its whole subtree, deepest first, each with the graceful stop of 9.7: a depth is gone before
+  the one above is told to stop. The same follows when a worker exits on its own, when it is
+  killed for ignoring a cancel, when `kill_old` ends it after a handover, and when it cannot be
+  restored after a daemon restart. `kill` answers at once with `stopped`, naming who is being
+  stopped. Each exit is reported to that worker's own supervisor as any exit is, and each worker
+  stopped this way gets a `kill_requested` event naming `under`, the worker it was stopped with;
+  its stored row is removed, so a restart brings none back. While the stop is under way, nothing
+  in the subtree can spawn (`supervisor_stopping`), and a spawn that was already under way is
+  stopped too. `kill` of a worker that has already exited stops whatever is still under it. A
+  supervisor that is no worker, such as an agent session, takes nothing with it when it ends.
 - A worker is live until it has exited. Depth and both counts are checked in the locked step that
   reserves the new worker's name, and a spawn under way counts, so of two spawns only one can
   have the last place. A refused spawn reserves nothing and makes no worktree or branch.
@@ -644,7 +691,7 @@ own `comos mcp` and can spawn workers that spawn workers:
   same (and `COMOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
   of a worktree a worker's spawn makes (section 16). Where it is set
   `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
-  worker, not as `human`: the same limits, only its own workers, and no `human` approvals.
+  worker, not as `human`: the same limits, only the workers under it, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
   without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
   unchanged. This stops a worker that loops or oversteps, not a hostile one: it can unset the
@@ -683,7 +730,7 @@ own `comos mcp` and can spawn workers that spawn workers:
 |---|---|
 | Identity | `$COMOS_HOME/mesh/cert.der` and `key.der` (0600), self-signed ECDSA P-256, made on the daemon's first start. `comos hosts` shows its fingerprint |
 | Pairing | `comos pair <label> <fingerprint> [--addr ip:port] [--control]` on each machine with the other's fingerprint. Stored in the `hosts` table; takes effect without a restart |
-| Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
+| Connections | One QUIC connection per host, used both ways, whichever side dialed. A host with `--addr` is dialed and redialed (backoff 1 s to 30 s; pairing again drops a dial or backoff under way, so a corrected address is tried at once, where an attempt at a dead port took a minute to give up, since 2026-11-30); a host without one (behind NAT) is reached over the connection it opened. Keep-alive 10 s, idle timeout 60 s |
 | Requests | One bidirectional stream per request, JSON each way: `deliver {envelope}` -> `{ok, to_endpoint, woken}` or `{ok: false, reason, message}`; `peers {kind, project}` -> live endpoints; `control {method, params}` -> `{ok, result}` (section 9.6); `ping` |
 | Routing | An address with a host goes to the outbox. The receiver sets `from` to its own label for the sender, drops the host from `to`, then routes it as a local send (live, else wake for an ask). Only direct peers; no relaying |
 | Delivery | At-least-once: an envelope leaves the `outbox` table only when the peer answered for it; a dropped connection keeps it for the next one. The receiver dedupes by id. A refusal (no live endpoint for a tell, hop limit, expired) comes back to the local sender as an `error` message on the thread |

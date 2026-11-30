@@ -211,7 +211,7 @@ sequenceDiagram
 | Start a worker | `comos_spawn` with `kind`, `tier`, and `worktree: true` for its own branch under `<repo>/.comos/worktrees` |
 | Give it work | `comos_dispatch` with `prompt`; tasks queue while it is busy |
 | Prove it is done | `check`: a shell command run after the turn; a non-zero exit fails the task |
-| Let it work alone | `policy: "worktree"`: edits and commands inside its directory are approved, and so are reads of system paths and temp directories; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
+| Let it work alone | `policy: "worktree"`: edits and commands inside its directory or the system temp directories are approved, and so are reads of system paths; anything matching a hold rule (push, `sudo`, `ssh`, `rm -r /…`) waits for you |
 | Hear back | the result arrives as mail on thread = task id; `comos_wait` on it, no polling. A final text over 2000 characters is cut in the mail; `comos_watch` has it whole |
 | Change course | `comos_steer` mid-turn; `comos_cancel`, with `wrap_up` to commit WIP and write a handoff note first |
 | Hand it on | `comos_handover` to another worker or kind: wrap-up, then a new task with the note and the commit |
@@ -226,7 +226,8 @@ allow_tools = ["mcp__memoryos__commit_facts", "mcp__memoryos__recall_candidates"
 ```
 
 Workers survive a daemon restart and resume their sessions. A worker runs in its own process
-group, so stopping it stops everything it started.
+group, so stopping it stops everything it started, and the workers it spawned are stopped before
+it, deepest first, whether it is killed or exits on its own.
 
 A worker can supervise workers of its own, within limits set in `[limits]` of
 `~/.comos/config.toml`: `max_depth = 3` (a worker under an agent session or you is at depth 1),
@@ -238,6 +239,10 @@ that never resets. A refusal says which limit and why, and for the budget when i
 `comos top` shows each worker's depth, which supervisor is `full`, and when focused the usage
 against the budget (`1.2k of 5.0k today`). The `comos` CLI run from a worker's own shell acts
 as that worker, not as you.
+
+A supervisor controls every worker below it, not only the ones it spawned itself: if your worker's
+worker spawned another, you can watch, steer, approve and kill that one too. A worker cannot
+control its siblings or anyone above it.
 
 From the terminal, as the human supervisor:
 
@@ -276,6 +281,11 @@ cut; `--json` carries it whole as `model`.
 `comos top` is the dashboard for supervising them: who supervises whom, what waits on you, and
 what the selected worker is doing, read from the daemon about once a second.
 
+The time beside a state is how long the worker has been in it: `busy` since its turn began,
+`checking` since the done check began, `waiting on you` (or another supervisor) since the
+request. Where the task has run for a different time, that follows, dimmed, if there is room:
+`◐ checking 1m18s · task 56m`.
+
 ```
 ╭─ ComOS ─ mac ────────────────────────────────────────────────────────────────────────────────────╮
 │                                                 3 workers live · 1 waiting on you · 45.0k tokens │
@@ -284,7 +294,7 @@ what the selected worker is doing, read from the daemon about once a second.
 │   ▾ • human                                    supervisor                                        │
 │ › └─ ▾ ✻ claude.comos.w1    claude-sonnet-5-5  ● busy 19m00s            40.0k                    │
 │      ├─   π pi.comos.w1     claude-haiku-5-5   ○ idle                    5.0k                    │
-│      └─   ◆ codex.comos.w1  default            ⏸ waiting on you 10m00s                           │
+│      └─   ◆ codex.comos.w1  default            ⏸ waiting on you 5m00s · task 10m                 │
 │             ⇠ handed over from pi.comos.w1                                                       │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ ⏸ ◆ codex.comos.w1 wants to run ──────────────────────────── held: matched hold rule: git push ─╮
@@ -312,9 +322,12 @@ g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter det
 
 With several supervisors at once, such as one per project, `f` focuses one: a card for each
 worker under it (what it runs now, its done check, usage and branch, or the command that waits
-on you and why), parents before the workers they spawned, and the activity of those workers
-only, tool calls included, in the lines of `comos events`. `a`, `d`, `n`, `c` and `h` act on
-the selected card. `comos top --focus <name>` opens focused, by supervisor, worker or project.
+on you and why), and the activity of those workers only, tool calls included, in the lines of
+`comos events`. The cards are the tree: a worker's own workers follow it, indented under it with
+branch lines, in the order they were spawned, and exited ones come last and dimmed. Direct
+workers with none of their own share a row where the screen is wide enough. `a`, `d`, `n`, `c`
+and `h` act on the selected card. `comos top --focus <name>` opens focused, by supervisor,
+worker or project.
 
 ```
 ╭─ ComOS ─ mac ─ focus: • human · 1 of 2 ─────────────────────────────────── [ ] switch · esc all ─╮
@@ -327,18 +340,18 @@ the selected card. `comos top --focus <name>` opens focused, by supervisor, work
 │ │ check cargo test --workspace · failed: 1 test failed                                         │ │
 │ │ 40.0k · comos/claude.comos.w1                                                                │ │
 │ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-│ ╭─ π pi.comos.w1 · claude-haiku-5-5 · under claude.comos.w1 ───────────────────────────────────╮ │
-│ │ ○ idle  task 2b8d06f3 Sketch the parser                                                      │ │
-│ │ now no tool call yet                                                                         │ │
-│ │ no done check                                                                                │ │
-│ │ █  5.0k · no worktree                                                                        │ │
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
-│ ╭─ ◆ codex.comos.w1 · default · under claude.comos.w1 ─────────────────────────────────────────╮ │
-│ │ ⏸ waiting on you 10m00s  task e5a1c97b Finish the parser                                     │ │
-│ │ git push origin main                                                                         │ │
-│ │ held: matched hold rule: git push                                                            │ │
-│ │ no usage yet · no worktree                                                                   │ │
-│ ╰──────────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ ├─ ╭─ π pi.comos.w1 · claude-haiku-5-5 ────────────────────────────────────────────────────────╮ │
+│ │  │ ○ idle  task 2b8d06f3 Sketch the parser                                                   │ │
+│ │  │ now no tool call yet                                                                      │ │
+│ │  │ no done check                                                                             │ │
+│ │  │ █  5.0k · no worktree                                                                     │ │
+│ │  ╰───────────────────────────────────────────────────────────────────────────────────────────╯ │
+│ └─ ╭─ ◆ codex.comos.w1 · default ──────────────────────────────────────────────────────────────╮ │
+│    │ ⏸ waiting on you 10m00s  task e5a1c97b Finish the parser                                  │ │
+│    │ git push origin main                                                                      │ │
+│    │ held: matched hold rule: git push                                                         │ │
+│    │ no usage yet · no worktree                                                                │ │
+│    ╰───────────────────────────────────────────────────────────────────────────────────────────╯ │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭─ activity · these workers only ──────────────────────────────────────────────────────────────────╮
 │ 10:00:00  spawned       ✻ claude.comos.w1       claude-sonnet-5-5   in /w                        │
@@ -458,6 +471,11 @@ until the machine that runs them allows it:
 comos pair mac <mac fingerprint> --control                             # on the server
 comos spawn --host vps --kind claude --tier fast --cwd /home/me/work   # on the laptop
 ```
+
+From the other machine, `status`, `tasks` and `watch` show only what is yours there: the workers
+your side spawned, everything those workers spawned, and their tasks. `status` gives each
+worker's `depth` and `supervisor`, and `tasks` gives `depth` and `worker_supervisor` while the
+worker is still known, so you can draw the tree.
 
 On a server, run `comos daemon` as a service (for example a systemd user unit with your login
 `PATH`, so it can start the agent CLIs).

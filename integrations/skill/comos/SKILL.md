@@ -99,6 +99,9 @@ A worker is a persistent agent you drive across several tasks.
 4. `comos_approve` with `request_id` and `allow`. Allow only what you would run yourself.
 5. `comos_steer` redirects a running task, `comos_cancel` stops it, `comos_kill` stops the
    worker, `comos_status` shows all of them.
+   `comos_kill` also stops every worker under it, deepest first, and returns their names in
+   `stopped`; a worker that exits on its own takes them with it too. These tools work on any
+   worker below you, such as one your worker spawned, never on a sibling or anyone above you.
 
 **Hand over** an unfinished task with `comos_handover` (`task`, `to`): approve the old task's
 commit if asked. `comos_cancel` with `wrap_up` does the first half only and keeps the note as

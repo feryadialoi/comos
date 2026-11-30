@@ -25,8 +25,8 @@ type Pieces = Vec<(String, Style)>;
 
 fn main_height(app: &App, width: u16) -> u16 {
     let inner = usize::from(width.saturating_sub(4));
-    let cells = layout::focus_cells(app.focus_cards().len(), inner);
-    let rows = cells.last().map_or(0, |(row, _, _)| row + 1);
+    let cells = layout::focus_cells(&app.focus_depths(), inner);
+    let rows = cells.last().map_or(0, |cell| cell.row + 1);
     u16::try_from(rows * FOCUS_CARD_HEIGHT + 2).unwrap_or(u16::MAX)
 }
 
@@ -64,19 +64,20 @@ fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Se
         return;
     }
     let workers = app.focus_cards();
-    let cells = layout::focus_cells(workers.len(), usize::from(area.width.saturating_sub(4)));
+    let inner = usize::from(area.width.saturating_sub(4));
+    let cells = layout::focus_cells(&app.focus_depths(), inner);
     let selected = app.selected.as_ref().map(NodeId::name);
     let selected_row = workers
         .iter()
         .zip(&cells)
         .find(|((w, _), _)| selected == Some(w.name.as_str()))
-        .map_or(0, |(_, cell)| cell.0);
-    let rows = cells.last().map_or(0, |(row, _, _)| row + 1);
+        .map_or(0, |(_, cell)| cell.row);
+    let rows = cells.last().map_or(0, |cell| cell.row + 1);
     let room = usize::from(area.height.saturating_sub(2));
     let fitting = (room / FOCUS_CARD_HEIGHT).max(1);
     let from = layout::pan(selected_row, 1, rows, fitting);
     let shown: Vec<usize> = (0..cells.len())
-        .filter(|i| (from..from + fitting).contains(&cells[*i].0))
+        .filter(|i| (from..from + fitting).contains(&cells[*i].row))
         .collect();
     // A card out of sight may be the one that waits, so say that there are more.
     let more = (shown.len() < cells.len())
@@ -89,14 +90,24 @@ fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Se
     let inside = card(buf, area, title, more, dim());
     for i in shown {
         let (worker, parent) = workers[i];
-        let (row, x, width) = cells[i];
-        let y = ((row - from) * FOCUS_CARD_HEIGHT) as u16;
+        let cell = &cells[i];
+        let y = ((cell.row - from) * FOCUS_CARD_HEIGHT) as u16;
         let part = Rect {
-            x: inside.x + x as u16,
+            x: inside.x + cell.x as u16,
             y: inside.y + y,
-            width: width as u16,
+            width: cell.width as u16,
             height: (FOCUS_CARD_HEIGHT as u16).min(inside.height.saturating_sub(y)),
         };
+        // The branch lines end at the card, in the columns its indent leaves.
+        let lead = columns(&cell.branch) as u16;
+        for row in 0..part.height {
+            let text = if row == 0 { &cell.branch } else { &cell.below };
+            if lead > 0 {
+                buf.set_string(part.x - lead, part.y + row, text, dim());
+            }
+        }
+        // The indent says who spawned a card, so the title does only where it cannot.
+        let parent = parent.filter(|_| !cell.whole);
         let is_selected = selected == Some(worker.name.as_str());
         seen.extend(worker_card(
             buf,
@@ -107,10 +118,13 @@ fn workers_card(buf: &mut Buffer, area: Rect, app: &App, now: i64, seen: &mut Se
             is_selected,
             now,
         ));
+        if worker.state == "exited" {
+            buf.set_style(part, dim());
+        }
     }
 }
 
-/// `<mark> <worker> · <model>`, and who spawned it. The model gives way first, so both names
+/// `<mark> <worker> · <model>`, and who spawned it when `parent` is given. The model gives way first, so both names
 /// stay whole where they can.
 fn card_title(worker: &WorkerRow, parent: Option<&str>, selected: bool, width: usize) -> Pieces {
     let (glyph, glyph_style) = mark(&worker.name);
@@ -180,7 +194,17 @@ fn card_lines(app: &App, worker: &WorkerRow, width: usize, now: i64) -> [Pieces;
         }
         None => "  no task yet".to_owned(),
     };
-    let first = vec![state, (said, Style::new())];
+    // The total goes in only where the task's id still shows after it.
+    let taken = columns(&state.text) + "  task ".len() + SHORT_ID;
+    let total = state
+        .total
+        .filter(|t| taken + columns(t) <= width)
+        .unwrap_or_default();
+    let first = vec![
+        (state.text, state.style),
+        (total, dim()),
+        (said, Style::new()),
+    ];
     let [second, third] = match app.approvals.iter().find(|a| a.worker == worker.name) {
         // What it wants to do, and why that is yours to answer.
         Some(request) => {
@@ -290,14 +314,14 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::KeyCode;
-    use ratatui::style::Color;
+    use ratatui::style::{Color, Modifier};
     use serde_json::json;
 
     use super::*;
-    use crate::top::draw::tests::{has, now, render, scene};
+    use crate::top::draw::tests::{checking_scene, has, now, render, scene};
     use crate::top::draw::{self, text_of};
-    use crate::top::state::Update;
     use crate::top::state::tests::*;
+    use crate::top::state::{Tree, Update};
 
     /// The draw tests' scene with a done check on the lead's task, its branch and tool calls,
     /// and a second supervisor with one worker.
@@ -366,6 +390,20 @@ mod tests {
     }
 
     #[test]
+    fn focus_cards_time_each_state_and_show_the_task_total_where_it_fits() {
+        let mut app = checking_scene();
+        app.focus = Some("human".into());
+        let wide = render(&app, 120, natural_height(&app, 120));
+        has(&wide, "◐ checking 1m18s · task 19m  task ead-0001 Prompt");
+        has(&wide, "⏸ waiting on you 5m00s · task 10m  task ext-0002");
+
+        // No room for the total beside the task's id, so the total is what goes.
+        let narrow = render(&app, 48, natural_height(&app, 48));
+        has(&narrow, "⏸ waiting on you 5m00s  task ext-000");
+        assert!(!narrow.contains("5m00s · task"), "{narrow}");
+    }
+
+    #[test]
     fn the_focused_frame_shows_one_subtree() {
         let app = two_supervisors();
         let frame = whole(&app, 100);
@@ -373,14 +411,10 @@ mod tests {
         has(&frame, "[ ] switch · esc all ─╮");
         has(&frame, "3 workers live · 1 waiting on you · 45.0k tokens");
         has(&frame, "╭─ › ✻ claude.comos.w1 · claude-sonnet-5-5 ─");
-        has(
-            &frame,
-            "╭─ π pi.comos.w1 · claude-haiku-5-5 · under claude.comos.w1 ─",
-        );
-        has(
-            &frame,
-            "╭─ ◆ codex.comos.w1 · default · under claude.comos.w1 ─",
-        );
+        // The indent shows who spawned them, so the titles do not.
+        has(&frame, "├─ ╭─ π pi.comos.w1 · claude-haiku-5-5 ─");
+        has(&frame, "└─ ╭─ ◆ codex.comos.w1 · default ─");
+        assert!(!frame.contains(" · under "), "{frame}");
         // The ids are shown by their last characters.
         has(
             &frame,
@@ -400,7 +434,7 @@ mod tests {
         let rows: Vec<&str> = frame.lines().collect();
         let waits = rows
             .iter()
-            .position(|l| l.contains("⏸ waiting on you 10m00s  task ext-0002"))
+            .position(|l| l.contains("⏸ waiting on you 5m00s · task 10m  task ext-0002"))
             .expect("codex's state");
         assert!(
             rows[waits + 1].contains("│ git push origin main "),
@@ -467,19 +501,22 @@ mod tests {
                 .max()
                 .unwrap_or(0)
         };
-        assert_eq!([80, 120, 160].map(titles_on_a_row), [1, 2, 2]);
-        let frame = whole(&app, 120);
-        let pair = frame
-            .lines()
-            .find(|l| l.contains("claude.comos.w1 ·"))
-            .expect("first row");
-        assert!(pair.contains("╭─ π pi.comos.w1"), "{frame}");
-        // In half of 120 columns the nested card's model is cut, not the names.
-        has(
-            &frame,
-            "π pi.comos.w1 · claude-hai… · under claude.comos.w1",
-        );
-        has(&whole(&app, 160), "pi.comos.w1 · claude-haiku-5-5 · under");
+        // A worker with workers of its own and the ones under it each take a row.
+        assert_eq!([80, 120, 160].map(titles_on_a_row), [1, 1, 1]);
+        // Direct workers with none share one where there is room.
+        let mut flat = two_supervisors();
+        for w in &mut flat.workers {
+            if w.name.ends_with(".comos.w1") {
+                w.supervisor = "human".into();
+            }
+        }
+        flat.tree = Tree::build(&flat.workers);
+        let on_a_row = |width: u16| {
+            let frame = whole(&flat, width);
+            let rows = frame.lines().map(|l| l.matches("╭─ ").count());
+            rows.max().unwrap_or(0)
+        };
+        assert_eq!([80, 120, 160].map(on_a_row), [1, 2, 2]);
         has(
             &whole(&app, 80),
             "c cancel · h handover  [ ] switch · esc all · q",
@@ -503,6 +540,111 @@ mod tests {
                 render(&app, width, height);
             }
         }
+    }
+
+    /// human -> w1 -> w2 -> w3, as when each worker spawns the next, with `w4` under the first
+    /// exited before `w5` was spawned there.
+    fn chain() -> App {
+        let mut gone = worker("claude.deep.w4", "claude.deep.w1", 3);
+        gone.state = "exited".into();
+        let mut app = app(
+            vec![
+                worker("claude.deep.w1", "human", 0),
+                worker("claude.deep.w2", "claude.deep.w1", 1),
+                worker("claude.deep.w3", "claude.deep.w2", 2),
+                gone,
+                worker("claude.deep.w5", "claude.deep.w1", 4),
+            ],
+            Vec::new(),
+        );
+        app.selected = Some(NodeId::Worker("claude.deep.w1".into()));
+        press(&mut app, KeyCode::Char('f'), 0);
+        app
+    }
+
+    /// The line of `frame` with the title of `name`'s card, and the column its corner is in.
+    fn title_of(frame: &str, name: &str) -> (usize, usize) {
+        let wanted = format!(" {name} · ");
+        let (y, line) = frame
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("╭─ ") && l.contains(&wanted))
+            .unwrap_or_else(|| panic!("no card of {name}:\n{frame}"));
+        let before = &line[..line.find(&wanted).expect("title")];
+        let corner = before.rfind('╭').expect("corner");
+        (y, columns(&line[..corner]))
+    }
+
+    #[test]
+    fn a_chain_of_workers_is_drawn_as_a_tree() {
+        let app = chain();
+        let names: Vec<&str> = app
+            .focus_cards()
+            .iter()
+            .map(|(w, _)| w.name.as_str())
+            .collect();
+        // Depth first, and the exited one after its live sibling.
+        let wanted = ["w1", "w2", "w3", "w5", "w4"].map(|w| format!("claude.deep.{w}"));
+        assert_eq!(names, wanted);
+        assert_eq!(app.focus_depths(), [0, 1, 2, 1, 1]);
+        for width in [60, 100, 160] {
+            let frame = whole(&app, width);
+            assert!(frame.lines().all(|l| columns(l) <= width.into()), "{frame}");
+            assert!(!frame.contains(" · under "), "{frame}");
+            let at = wanted.each_ref().map(|name| title_of(&frame, name));
+            // Each card is below the one before it, so none overlap, and a step in per depth.
+            assert!(at.windows(2).all(|w| w[1].0 == w[0].0 + FOCUS_CARD_HEIGHT));
+            let left = at[0].1;
+            assert_eq!(
+                at.map(|(_, x)| x),
+                [0, 3, 6, 3, 3].map(|x| left + x),
+                "{frame}"
+            );
+            let rows: Vec<&str> = frame.lines().collect();
+            // The indent column of each of the cards' lines, from the first nested card on.
+            let indent: Vec<String> = (at[1].0..at[4].0 + FOCUS_CARD_HEIGHT)
+                .map(|y| rows[y].chars().skip(left).take(6).collect())
+                .collect();
+            let wanted = [
+                ("├─ ╭─ ", "│  │ ", "│  ╰─"),
+                ("│  └─ ", "│     ", "│     "),
+                ("├─ ╭─ ", "│  │ ", "│  ╰─"),
+                ("└─ ╭─ ", "   │ ", "   ╰─"),
+            ];
+            for (card, (first, middle, last)) in indent.chunks(FOCUS_CARD_HEIGHT).zip(wanted) {
+                assert_eq!(card[0], first, "{frame}");
+                assert!(card[1..5].iter().all(|l| l.starts_with(middle)), "{frame}");
+                assert!(card[5].starts_with(last), "{frame}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_deep_card_scrolls_into_view_and_an_exited_one_is_dim() {
+        let mut app = chain();
+        press(&mut app, KeyCode::Down, 0);
+        press(&mut app, KeyCode::Down, 0);
+        let frame = render(&app, 60, 14);
+        has(&frame, "│  └─ ╭─ › ✻ claude.deep.w3 ");
+        has(&frame, "of 5 ─╮");
+        assert!(!frame.contains("claude.deep.w1 · "), "{frame}");
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 60)).expect("terminal");
+        terminal
+            .draw(|f| {
+                draw::draw(f, &app, now());
+            })
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let text = text_of(buf);
+        let dimmed = |name: &str| {
+            let (y, x) = title_of(&text, name);
+            // The state on the card's first line, which only the card's dimming makes dim.
+            let cell = &buf[(x as u16 + 2, y as u16 + 1)];
+            cell.modifier.contains(Modifier::DIM)
+        };
+        assert!(dimmed("claude.deep.w4"), "{text}");
+        assert!(!dimmed("claude.deep.w5"), "{text}");
     }
 
     #[test]

@@ -336,13 +336,26 @@ pub fn age(ms: i64) -> String {
     }
 }
 
+/// A duration to the minute, for one that is only background: `42s`, `56m`, `1h04m`.
+pub fn rough_age(ms: i64) -> String {
+    match ms.max(0) / 1000 {
+        s @ 60..3600 => format!("{}m", s / 60),
+        _ => age(ms),
+    }
+}
+
 /// Rows of a focused worker's card: four lines and the border.
 pub const FOCUS_CARD_HEIGHT: usize = 6;
 /// The narrowest a focused card gets before it takes a row of its own.
 const FOCUS_CARD_MIN: usize = 50;
 const FOCUS_GAP: usize = 2;
 
-/// Focused cards side by side in `inner` columns.
+/// The columns a focused card steps in for each worker above it.
+const FOCUS_INDENT: usize = 3;
+/// The narrowest the indent may leave a card.
+const FOCUS_NESTED_MIN: usize = 24;
+
+/// How many focused cards go side by side in `inner` columns.
 pub fn focus_per_row(inner: usize) -> usize {
     if inner >= 2 * FOCUS_CARD_MIN + FOCUS_GAP {
         2
@@ -351,26 +364,104 @@ pub fn focus_per_row(inner: usize) -> usize {
     }
 }
 
-/// Where each of `count` focused cards goes in `inner` columns: its row, column and width.
-pub fn focus_cells(count: usize, inner: usize) -> Vec<(usize, usize, usize)> {
+/// The row and the place in it of each focused card, given their depths, depth first (0 is a
+/// direct worker of the supervisor). Only direct workers with none of their own share a row.
+pub fn focus_slots(depths: &[usize], per_row: usize) -> Vec<(usize, usize)> {
+    let mut slots: Vec<(usize, usize)> = Vec::with_capacity(depths.len());
+    let mut shared_before = false;
+    for (i, depth) in depths.iter().enumerate() {
+        let shares = *depth == 0 && depths.get(i + 1).is_none_or(|next| next <= depth);
+        let slot = match slots.last() {
+            Some(&(row, place)) if shares && shared_before && place + 1 < per_row => {
+                (row, place + 1)
+            }
+            Some(&(row, _)) => (row + 1, 0),
+            None => (0, 0),
+        };
+        slots.push(slot);
+        shared_before = shares;
+    }
+    slots
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FocusCell {
+    pub row: usize,
+    /// Where the card starts and how wide it is.
+    pub x: usize,
+    pub width: usize,
+    /// The branch lines left of the card's first row, and of the rows below it.
+    pub branch: String,
+    pub below: String,
+    /// Whether the indent has a step for every worker above this one. Where it is too narrow
+    /// for that, the outermost steps are left out.
+    pub whole: bool,
+}
+
+/// Where each focused card goes in `inner` columns, given their depths as in [`focus_slots`].
+pub fn focus_cells(depths: &[usize], inner: usize) -> Vec<FocusCell> {
     let per_row = focus_per_row(inner);
-    let width = inner.saturating_sub(FOCUS_GAP * (per_row - 1)) / per_row;
-    (0..count)
-        .map(|i| (i / per_row, (i % per_row) * (width + FOCUS_GAP), width))
+    let half = inner.saturating_sub(FOCUS_GAP * (per_row - 1)) / per_row;
+    let most = inner.saturating_sub(FOCUS_NESTED_MIN) / FOCUS_INDENT;
+    let slots = focus_slots(depths, per_row);
+    // Whether a card after `i` is a later sibling of the one at `level` on the way to `i`.
+    let more = |i: usize, level: usize| {
+        let after = depths[i + 1..].iter().find(|d| **d <= level);
+        after == Some(&level)
+    };
+    (0..depths.len())
+        .map(|i| {
+            let depth = depths[i];
+            let (row, place) = slots[i];
+            let levels = depth.min(most);
+            let (mut branch, mut below) = (String::new(), String::new());
+            for level in depth - levels + 1..=depth {
+                let (here, next) = match (level == depth, more(i, level)) {
+                    (true, true) => ("├─ ", "│  "),
+                    (true, false) => ("└─ ", "   "),
+                    (false, true) => ("│  ", "│  "),
+                    (false, false) => ("   ", "   "),
+                };
+                branch.push_str(here);
+                below.push_str(next);
+            }
+            // A direct worker with workers of its own has the whole row.
+            let alone = depth > 0 || depths.get(i + 1).is_some_and(|next| *next > depth);
+            let (x, width) = if alone {
+                (levels * FOCUS_INDENT, inner - levels * FOCUS_INDENT)
+            } else {
+                (place * (half + FOCUS_GAP), half)
+            };
+            FocusCell {
+                row,
+                x,
+                width,
+                branch,
+                below,
+                whole: levels == depth,
+            }
+        })
         .collect()
 }
 
-/// The card a row below or above `at` in a grid of `count`; a shorter last row is reached at
+/// The card a row below or above `at`, at the same place in it; a shorter row is reached at
 /// its last card.
-pub fn grid_step(at: usize, count: usize, per_row: usize, down: bool) -> usize {
-    let per_row = per_row.max(1);
-    if !down {
-        at.checked_sub(per_row).unwrap_or(at)
-    } else if at / per_row < count.saturating_sub(1) / per_row {
-        (at + per_row).min(count - 1)
+pub fn focus_step(slots: &[(usize, usize)], at: usize, down: bool) -> usize {
+    let Some(&(row, place)) = slots.get(at) else {
+        return at;
+    };
+    let wanted = if down {
+        Some(row + 1)
     } else {
-        at
-    }
+        row.checked_sub(1)
+    };
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| Some(slot.0) == wanted && slot.1 <= place)
+        .map(|(i, _)| i)
+        .next_back()
+        .unwrap_or(at)
 }
 
 pub const HEADER_HEIGHT: u16 = 3;
@@ -542,22 +633,67 @@ mod tests {
     #[test]
     fn focused_cards_pair_up_only_when_there_is_room() {
         // The screens' insides: the main card takes two columns of border and two of margin.
-        let at = |screen: usize| focus_cells(3, screen - 4);
+        let at = |screen: usize| {
+            let cells = focus_cells(&[0, 0, 0], screen - 4);
+            cells
+                .iter()
+                .map(|c| (c.row, c.x, c.width))
+                .collect::<Vec<_>>()
+        };
         assert_eq!(at(80), [(0, 0, 76), (1, 0, 76), (2, 0, 76)]);
         assert_eq!(at(120), [(0, 0, 57), (0, 59, 57), (1, 0, 57)]);
         assert_eq!(at(160), [(0, 0, 77), (0, 79, 77), (1, 0, 77)]);
         assert_eq!((focus_per_row(101), focus_per_row(102)), (1, 2));
-        assert_eq!(focus_cells(1, 0), [(0, 0, 0)]);
+        assert_eq!(focus_cells(&[0], 0)[0].width, 0);
     }
 
     #[test]
-    fn up_and_down_move_a_row_in_the_grid() {
-        let down: Vec<usize> = (0..5).map(|i| grid_step(i, 5, 2, true)).collect();
+    fn nested_focus_cards_take_a_row_each_under_their_parent() {
+        // a, a > b, a > b > c, a > d, then e and f with no workers, then g > h.
+        let depths = [0, 1, 2, 1, 0, 0, 0, 1];
+        let cells = focus_cells(&depths, 116);
+        let placed: Vec<_> = cells
+            .iter()
+            .map(|c| (c.row, c.x, c.width, c.branch.as_str(), c.below.as_str()))
+            .collect();
+        assert_eq!(
+            placed,
+            [
+                (0, 0, 116, "", ""),
+                (1, 3, 113, "├─ ", "│  "),
+                (2, 6, 110, "│  └─ ", "│     "),
+                (3, 3, 113, "└─ ", "   "),
+                (4, 0, 57, "", ""),
+                (4, 59, 57, "", ""),
+                (5, 0, 116, "", ""),
+                (6, 3, 113, "└─ ", "   "),
+            ]
+        );
+        assert!(cells.iter().all(|c| c.whole));
+        // Too narrow for every step: the outermost go first, and the card says so.
+        let narrow = focus_cells(&[0, 1, 2], 27);
+        assert_eq!((narrow[2].x, narrow[2].branch.as_str()), (3, "└─ "));
+        assert_eq!(
+            narrow.iter().map(|c| c.whole).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_a_row_of_the_focused_cards() {
+        let grid = focus_slots(&[0; 5], 2);
+        let down: Vec<usize> = (0..5).map(|i| focus_step(&grid, i, true)).collect();
         assert_eq!(down, [2, 3, 4, 4, 4]);
-        let up: Vec<usize> = (0..5).map(|i| grid_step(i, 5, 2, false)).collect();
+        let up: Vec<usize> = (0..5).map(|i| focus_step(&grid, i, false)).collect();
         assert_eq!(up, [0, 1, 0, 1, 2]);
-        assert_eq!(grid_step(1, 3, 1, true), 2);
-        assert_eq!(grid_step(0, 1, 0, true), 0);
+        // A pair, then a worker with its own.
+        let mixed = focus_slots(&[0, 0, 0, 1], 2);
+        assert_eq!(mixed, [(0, 0), (0, 1), (1, 0), (2, 0)]);
+        let down: Vec<usize> = (0..4).map(|i| focus_step(&mixed, i, true)).collect();
+        assert_eq!(down, [2, 2, 3, 3]);
+        assert_eq!(focus_step(&mixed, 2, false), 0);
+        assert_eq!(focus_step(&focus_slots(&[0, 0, 0], 1), 1, true), 2);
+        assert_eq!(focus_step(&focus_slots(&[0], 0), 0, true), 0);
     }
 
     #[test]
@@ -600,6 +736,10 @@ mod tests {
         assert_eq!(
             [42_000, 192_000, 3_840_000].map(age),
             ["42s", "3m12s", "1h04m"]
+        );
+        assert_eq!(
+            [42_000, 192_000, 3_381_000, 3_840_000].map(rough_age),
+            ["42s", "3m", "56m", "1h04m"]
         );
         assert_eq!(sparkline([0, 50, 100]), "▁▄█");
         assert_eq!(sparkline([0, 0]), "▁▁");

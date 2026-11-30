@@ -461,19 +461,33 @@ fn stats_view(buf: &mut Buffer, area: Rect, app: &App) {
     }
 }
 
-/// The state of a worker with the time on its current task.
-pub(super) fn state_text(app: &App, name: &str, now: i64) -> (String, Style) {
+/// A worker's state as every view words it.
+#[derive(Default)]
+pub(super) struct StateText {
+    /// The state and how long the worker has been in it.
+    pub text: String,
+    pub style: Style,
+    /// ` · task 56m`, how long the whole task has run, where that is not the same time. A view
+    /// shows it dimmed, and only where it has room.
+    pub total: Option<String>,
+}
+
+pub(super) fn state_text(app: &App, name: &str, now: i64) -> StateText {
     let Some(w) = app.worker(name) else {
-        return (String::new(), Style::new());
+        return StateText::default();
     };
     let shown = app.shown(w);
-    let age = app
+    let in_state = app.state_age(w, now);
+    let age = in_state.map_or_else(String::new, |ms| format!(" {}", layout::age(ms)));
+    let total = app
         .task_age(w, now)
-        .map_or_else(String::new, |ms| format!(" {}", layout::age(ms)));
-    (
-        format!("{} {}{age}", shown.glyph(), shown.word()),
-        state_style(shown),
-    )
+        .filter(|ms| Some(*ms) != in_state)
+        .map(|ms| format!(" · task {}", layout::rough_age(ms)));
+    StateText {
+        text: format!("{} {}{age}", shown.glyph(), shown.word()),
+        style: state_style(shown),
+        total,
+    }
 }
 
 /// The tree view's lines, and which of them belong to the selection: its first and how many.
@@ -510,6 +524,18 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
     let spare = room.saturating_sub(widest + 2).max(MODEL_MIN);
     let model_width = model_widest.min(spare);
     let name_width = widest.min(room.saturating_sub(model_width + 2).max(24));
+    // The state column grows for the tasks' totals only where that takes nothing from the
+    // rest of a row.
+    let with_totals = app
+        .workers
+        .iter()
+        .map(|w| {
+            let state = state_text(app, &w.name, now);
+            columns(&state.text) + state.total.map_or(0, |t| columns(&t))
+        })
+        .fold(STATE_WIDTH, usize::max);
+    let totals = name_width + model_width + 4 + with_totals + TOKENS_WIDTH <= width;
+    let state_width = if totals { with_totals } else { STATE_WIDTH };
     let mut lines = Vec::new();
     let mut selected = (0, 1);
     for row in rows {
@@ -536,11 +562,22 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             (false, true) => dim(),
             (false, false) => Style::new(),
         };
-        let (state, state_color) = match worker {
+        let state = match worker {
             Some(_) => state_text(app, name, now),
-            None if app.full(name) => ("supervisor · full".to_owned(), amber()),
-            None => ("supervisor".to_owned(), dim()),
+            None => {
+                let (text, style) = match app.full(name) {
+                    true => ("supervisor · full", amber()),
+                    false => ("supervisor", dim()),
+                };
+                StateText {
+                    text: text.to_owned(),
+                    style,
+                    total: None,
+                }
+            }
         };
+        let total = state.total.filter(|_| totals).unwrap_or_default();
+        let state_pad = state_width.saturating_sub(columns(&state.text) + columns(&total));
         let (model, model_dim) = match worker {
             Some(w) => (model_name(w.model.as_deref()), exited),
             None => match app.supervisor_model(name) {
@@ -567,13 +604,9 @@ fn tree_lines(app: &App, width: usize, now: i64) -> (Vec<Line<'static>>, (usize,
             (" ".repeat(pad + 2), Style::new()),
             (model, if model_dim { dim() } else { Style::new() }),
             (model_pad, Style::new()),
-            (
-                format!(
-                    "{state}{}",
-                    " ".repeat(STATE_WIDTH.saturating_sub(columns(&state)))
-                ),
-                state_color,
-            ),
+            (state.text, state.style),
+            (total, dim()),
+            (" ".repeat(state_pad), Style::new()),
             (format!("{spent:>TOKENS_WIDTH$}"), Style::new()),
         ];
         let tags = worker
@@ -627,8 +660,9 @@ fn tree_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
 }
 
 /// The three lines inside a graph card: the state, the model under it, and the usage or what a
-/// folded branch adds up to.
-fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
+/// folded branch adds up to. Beside them, what goes dimmed after the state: the task's total,
+/// where the widest card has room for it.
+fn card_lines(app: &App, node: usize, now: i64) -> ([(String, Style); 3], String) {
     let id = &app.tree.nodes[node].id;
     let folded = app.collapsed.contains(id);
     let sum = app.rollup(node);
@@ -645,12 +679,17 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
             true => ("supervisor · full".into(), amber()),
             false => ("supervisor".into(), dim()),
         };
-        if let Some(model) = app.supervisor_model(id.name()) {
-            return [role, (model, dim()), summary];
-        }
-        return [role, summary, (String::new(), dim())];
+        let lines = match app.supervisor_model(id.name()) {
+            Some(model) => [role, (model, dim()), summary],
+            None => [role, summary, (String::new(), dim())],
+        };
+        return (lines, String::new());
     };
     let state = state_text(app, name, now);
+    let room = (CARD_MAX - 4).saturating_sub(columns(&state.text));
+    let total = state.total.filter(|t| columns(t) <= room);
+    let total = total.unwrap_or_default();
+    let state = (state.text, state.style);
     let worker = app.worker(name);
     let model = model_name(worker.and_then(|w| w.model.as_deref()));
     let model = match worker.and_then(|w| app.limit_tags(w)) {
@@ -663,9 +702,10 @@ fn card_lines(app: &App, node: usize, now: i64) -> [(String, Style); 3] {
     };
     let model = (model, dim());
     if folded {
-        return [state, model, summary];
+        return ([state, model, summary], total);
     }
-    [state, model, (usage_text(app, name), Style::new())]
+    let usage = (usage_text(app, name), Style::new());
+    ([state, model, usage], total)
 }
 
 /// A worker's latest turns as a sparkline, and its total tokens.
@@ -700,10 +740,12 @@ fn graph_of(app: &App, now: i64) -> layout::Graph {
     let width = |node: usize| {
         // `╭─ ✻ name ─╮` takes the name and seven more.
         let title = columns(app.tree.nodes[node].id.name()) + 9;
-        card_lines(app, node, now)
+        let (lines, total) = card_lines(app, node, now);
+        let state = columns(&lines[0].0) + columns(&total) + 4;
+        lines
             .iter()
             .map(|(text, _)| columns(text) + 4)
-            .fold(title, usize::max)
+            .fold(title.max(state), usize::max)
             .clamp(CARD_MIN, CARD_MAX)
     };
     layout::graph(&app.tree, &app.collapsed, width, &handed)
@@ -781,10 +823,15 @@ fn graph_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
             &format!(" {}╮", "─".repeat(fill)),
             border,
         );
-        for (i, (text, style)) in card_lines(app, p.node, now).into_iter().enumerate() {
+        let (lines, total) = card_lines(app, p.node, now);
+        let after = columns(&lines[0].0);
+        for (i, (text, style)) in lines.into_iter().enumerate() {
             let y = p.y + 1 + i;
             paint(p.x, y, &format!("│{}│", " ".repeat(p.width - 2)), border);
             paint(p.x + 2, y, &cut(&text, p.width - 4), style);
+        }
+        if after + columns(&total) <= p.width - 4 {
+            paint(p.x + 2 + after, p.y + 1, &total, dim());
         }
         let bottom = format!("╰{}╯", "─".repeat(p.width - 2));
         paint(p.x, p.y + CARD_HEIGHT - 1, &bottom, border);
@@ -1294,6 +1341,23 @@ pub(super) mod tests {
         app
     }
 
+    /// The scene with the lead's done check running for 78 s of its 19 minute task.
+    pub(in crate::top) fn checking_scene() -> App {
+        let mut app = scene();
+        app.workers[0].state = "checking".into();
+        let check = event(
+            11,
+            1122,
+            "claude.comos.w1",
+            "task-lead-0001",
+            "checking",
+            json!({ "command": "cargo test" }),
+        );
+        let history = app.history.get_mut("claude.comos.w1");
+        history.expect("the lead's history").apply(&check);
+        app
+    }
+
     /// 20 minutes after the test's start.
     pub(in crate::top) fn now() -> i64 {
         ms(1200)
@@ -1328,6 +1392,53 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_tree_times_each_state_and_shows_the_task_total_where_it_fits() {
+        let app = checking_scene();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("terminal");
+        terminal
+            .draw(|f| {
+                draw(f, &app, now());
+            })
+            .expect("draw");
+        let buffer = terminal.backend().buffer();
+        let wide = text_of(buffer);
+        has(&wide, "◐ checking 1m18s · task 19m");
+        has(&wide, "⏸ waiting on you 5m00s · task 10m");
+        // The total is dimmed and the state is not.
+        let (row, line) = wide
+            .lines()
+            .enumerate()
+            .find(|(_, l)| l.contains("checking 1m18s"))
+            .expect("the lead's row");
+        let dimmed = |what: &str| {
+            let x = columns(&line[..line.find(what).expect("on the row")]);
+            buffer[(x as u16, row as u16)].modifier.contains(Modifier::DIM)
+        };
+        assert!(dimmed("task 19m"), "{wide}");
+        assert!(!dimmed("checking"), "{wide}");
+
+        let narrow = render(&app, 80, 40);
+        has(&narrow, "◐ checking 1m18s ");
+        has(&narrow, "⏸ waiting on you 5m00s ");
+        assert!(!narrow.contains("· task"), "{narrow}");
+
+        // Busy for as long as the task has run: one time says both.
+        let busy = render(&scene(), 120, 40);
+        has(&busy, "● busy 19m00s ");
+        assert!(!busy.contains("busy 19m00s · task"), "{busy}");
+    }
+
+    #[test]
+    fn graph_cards_time_each_state_and_show_the_task_total() {
+        let mut app = checking_scene();
+        app.view = View::Graph;
+        let frame = render(&app, 140, natural_height(&app, 140, now()));
+        has(&frame, "│ ◐ checking 1m18s · task 19m");
+        has(&frame, "│ ⏸ waiting on you 5m00s · task 10m");
+        assert!(!frame.contains("busy 19m00s · task"), "{frame}");
+    }
+
+    #[test]
     fn the_tree_frame_has_every_card() {
         let app = scene();
         let frame = render(&app, 100, natural_height(&app, 100, now()));
@@ -1339,7 +1450,7 @@ pub(super) mod tests {
         has(&frame, "● busy 19m00s");
         has(&frame, "├─   π pi.comos.w1");
         has(&frame, "○ idle");
-        has(&frame, "⏸ waiting on you 10m00s");
+        has(&frame, "⏸ waiting on you 5m00s");
         has(&frame, "⇠ handed over from pi.comos.w1");
         has(&frame, "╭─ ⏸ ◆ codex.comos.w1 wants to run ─");
         has(&frame, "held: matched hold rule: git push ─╮");
@@ -1384,7 +1495,7 @@ pub(super) mod tests {
         let frame = render(&app, 80, natural_height(&app, 80, now()));
         assert!(frame.lines().all(|l| columns(l) <= 80), "{frame}");
         has(&frame, "1 waiting on you");
-        has(&frame, "⏸ waiting on you 10m00s");
+        has(&frame, "⏸ waiting on you 5m00s");
         has(&frame, "40.0k");
         has(&frame, "⇠ handed over from pi.comos.w1");
         has(&frame, "a allow · d deny · n note");
@@ -1575,7 +1686,7 @@ pub(super) mod tests {
         has(&frame, "╭─ π pi.comos.w1 ─");
         has(&frame, "╭─ ◆ codex.comos.w1 ─");
         has(&frame, "│ ● busy 19m00s");
-        has(&frame, "│ ⏸ waiting on you 10m00s");
+        has(&frame, "│ ⏸ waiting on you 5m00s");
         has(&frame, "│ █  5.0k");
         // The model is on its own line under the state, dimmed.
         let rows: Vec<&str> = frame.lines().collect();
@@ -1733,12 +1844,12 @@ pub(super) mod tests {
                     [Whole; 6],
                 ],
             ),
-            // Focused cards at 120 columns sit two to a row, so this is cut there too.
+            // At 120 columns a nested focused card has the whole row but for its indent.
             (
                 PUSH.to_owned(),
                 [
                     [Cut, Cut, Cut, Whole, Whole, Whole],
-                    [Hidden, Cut, Cut, Hidden, Cut, Cut],
+                    [Hidden, Cut, Cut, Hidden, Whole, Whole],
                     [Whole; 6],
                 ],
             ),
