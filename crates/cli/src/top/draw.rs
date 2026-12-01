@@ -167,6 +167,8 @@ fn main_height(app: &App, width: u16, now: i64) -> u16 {
         View::Timeline => app.workers.len() + 2,
         // A line per ask, and the selected one's text under it.
         View::Asks => app.asks.len() + usize::from(!app.asks.is_empty()),
+        // The header line and a line per task.
+        View::Board => app.tasks.len() + 1,
         // Cards of their own in place of the main card.
         View::Stats => {
             let rows: usize = stats_cards(app).iter().map(|(_, lines)| lines.len() + 2).sum();
@@ -418,11 +420,15 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Timeline => "timeline · last 30 minutes",
         View::Stats => return stats_view(buf, area, app),
         View::Asks => "asks · open threads between any agents",
+        View::Board => "board · tasks, latest change first",
     };
     let inside = card(buf, area, vec![(title.into(), bold())], None, dim());
     // Asks between live agents are there with no worker at all.
     if app.view == View::Asks {
         return asks_view(buf, inside, app, now);
+    }
+    if app.view == View::Board {
+        return board_view(buf, inside, app, now);
     }
     if app.workers.is_empty() {
         let asks = format!(
@@ -442,7 +448,7 @@ fn main_card(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
         View::Tree => tree_view(buf, inside, app, now),
         View::Graph => graph_view(buf, inside, app, now),
         View::Timeline => timeline_view(buf, inside, app, now),
-        View::Stats | View::Asks => {}
+        View::Stats | View::Asks | View::Board => {}
     }
 }
 
@@ -525,6 +531,120 @@ fn asks_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
     let skip = (at + 1).saturating_sub(height);
     for (row, text) in rows.iter().skip(skip).enumerate() {
         put(buf, area, row as u16, text);
+    }
+}
+
+/// The last path segment of a git remote, without `.git`: `git@h:org/repo.git` is `repo`.
+fn short_repo(remote: &str) -> String {
+    let trimmed = remote.trim().trim_end_matches('/');
+    let last = trimmed.rsplit(['/', ':']).next().unwrap_or(trimmed);
+    last.strip_suffix(".git").unwrap_or(last).to_owned()
+}
+
+/// A pull request as the board shows it: `#12` for a `.../pull/12` link, else as given.
+fn short_pr(pr: &str) -> String {
+    let pr = pr.trim().trim_end_matches('/');
+    match pr.rsplit_once("/pull/") {
+        Some((_, number)) => format!("#{number}"),
+        None => pr.to_owned(),
+    }
+}
+
+/// The board view: a table with a line per task, unfinished ones first and the latest change
+/// first in each part. An unfinished task whose pull request another worker also implements
+/// is amber and marked.
+fn board_view(buf: &mut Buffer, area: Rect, app: &App, now: i64) {
+    let width = usize::from(area.width);
+    if app.tasks.is_empty() {
+        let text = match app.link {
+            Link::Online => "no tasks yet",
+            _ => "waiting for comosd (an agent session or `comos daemon` starts it)",
+        };
+        put(buf, area, 0, &line(vec![(text.into(), dim())], width));
+        return;
+    }
+    const HEAD: [&str; 8] = [
+        "task",
+        "worker",
+        "repo",
+        "branch",
+        "PR",
+        "role",
+        "state",
+        "last change",
+    ];
+    let tasks = app.board();
+    let cells: Vec<[String; 8]> = tasks
+        .iter()
+        .map(|t| {
+            let or_dash = |v: Option<String>| v.map_or_else(|| "-".to_owned(), |v| one_line(&v));
+            [
+                t.id.chars().take(8).collect(),
+                one_line(&t.worker),
+                or_dash(t.repo.as_deref().map(short_repo).filter(|r| !r.is_empty())),
+                or_dash(t.branch.clone()),
+                or_dash(t.pr.as_deref().map(short_pr).filter(|p| !p.is_empty())),
+                or_dash(t.role.clone()),
+                t.state.clone(),
+                t.changed_ms()
+                    .map_or_else(|| "-".to_owned(), |ms| layout::rough_age(now - ms)),
+            ]
+        })
+        .collect();
+    // Each column is as wide as its widest cell, up to a cap; too wide a table takes columns
+    // from the widest first, down to a floor, and the last cut is the line's.
+    let caps = [8, 28, 20, 28, 12, 11, 15, 11];
+    let mut widths: Vec<usize> = (0..8)
+        .map(|c| {
+            let longest = cells.iter().map(|r| columns(&r[c])).max().unwrap_or(0);
+            longest.max(columns(HEAD[c])).min(caps[c])
+        })
+        .collect();
+    // Two columns for the mark, two between columns.
+    let spare = |w: &[usize]| 2 + w.iter().sum::<usize>() + 2 * (w.len() - 1);
+    while spare(&widths) > width {
+        let (widest, longest) = widths
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, w)| **w)
+            .map(|(i, w)| (i, *w))
+            .unwrap_or((0, 0));
+        if longest <= 4 {
+            break;
+        }
+        widths[widest] -= 1;
+    }
+    let row = |texts: Vec<&str>, mark: &str, style: Style| {
+        let mut pieces = vec![(mark.to_owned(), style)];
+        for (c, text) in texts.into_iter().enumerate() {
+            let (cut, _, _) = fit(text, widths[c]);
+            let pad = widths[c].saturating_sub(columns(&cut));
+            let gap = if c + 1 < widths.len() { "  " } else { "" };
+            pieces.push((format!("{cut}{}{gap}", " ".repeat(pad)), style));
+        }
+        line(pieces, width)
+    };
+    put(buf, area, 0, &row(HEAD.to_vec(), "  ", dim()));
+    for (at, (task, cell)) in tasks.iter().zip(&cells).enumerate() {
+        let clash = app.pr_clash(task);
+        let style = if clash {
+            amber()
+        } else if task.finished() {
+            dim()
+        } else {
+            match task.state.as_str() {
+                "running" => Style::new().fg(Color::Green),
+                "awaiting_approval" => amber(),
+                _ => Style::new(),
+            }
+        };
+        let texts = cell.iter().map(String::as_str).collect();
+        put(
+            buf,
+            area,
+            at as u16 + 1,
+            &row(texts, if clash { "⚠ " } else { "  " }, style),
+        );
     }
 }
 
@@ -1317,11 +1437,11 @@ fn keys(width: usize, focused: bool) -> &'static str {
     } else {
         (
             vec![
-                "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
-                "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
-                "g/w/t/s/k view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · k asks · b board · f focus  ←↑↓→ · enter detail · c cancel · h handover · q",
+                "g graph · w tree · t timeline · s stats · k asks · b board · f focus  ←↑↓→ · enter · c cancel · h handover · q",
+                "g/w/t/s/k/b view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
             ],
-            "g w t s k · f focus · q quit",
+            "g w t s k b · f focus · q quit",
         )
     };
     hints
@@ -1397,6 +1517,7 @@ pub(super) mod tests {
             handed_from: from.map(str::to_owned),
             check: None,
             created_at: at(secs),
+            ..TaskRow::default()
         };
         let spawned = |seq: i64, name: &str, secs: i64| {
             event(
@@ -1641,7 +1762,7 @@ pub(super) mod tests {
         has(&frame, "10:01:03  tool          Read src/lib.rs");
         has(
             &frame,
-            "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q",
+            "g/w/t/s/k/b view · f focus · ←↑↓→ · enter · c cancel · h handover · q",
         );
         assert!(!frame.contains("second line"), "{frame}");
         // Newest last.
