@@ -23,13 +23,17 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
+use crate::{
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+};
 
 pub struct Claude {
     model: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
     user_mcp: Option<std::path::PathBuf>,
+    /// Kept servers whose tools are allowed without asking.
+    allow_mcp: Vec<String>,
     resume: Option<String>,
     session: Option<String>,
     ready: bool,
@@ -56,6 +60,7 @@ impl Claude {
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
             user_mcp: spec.user_mcp.config.clone(),
+            allow_mcp: spec.user_mcp.allow.clone(),
             resume: spec.resume.clone(),
             session: None,
             ready: false,
@@ -191,6 +196,9 @@ impl Protocol for Claude {
         }
         if let Some(file) = &self.user_mcp {
             a.extend(["--mcp-config".into(), file.display().to_string()]);
+            for server in &self.allow_mcp {
+                a.extend(["--allowedTools".into(), format!("mcp__{server}")]);
+            }
         }
         a
     }
@@ -252,7 +260,9 @@ impl Protocol for Claude {
                         Some("text") => {
                             let text = str_at(&b, "/text").unwrap_or("").trim();
                             if !text.is_empty() {
-                                out.event(Event::Said { text: text.to_owned() });
+                                out.event(Event::Said {
+                                    text: text.to_owned(),
+                                });
                             }
                         }
                         _ => {}
@@ -544,7 +554,9 @@ mod tests {
             .enumerate()
             .map(|(i, d)| json!({ "task_id": format!("b{i}"), "task_type": "local_bash", "description": d }))
             .collect();
-        Step::Line(json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks }))
+        Step::Line(
+            json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks }),
+        )
     }
 
     /// A turn that ends with a background job running is not the task's end: the turn the CLI
@@ -564,14 +576,19 @@ mod tests {
         );
         assert!(ends(&events).is_empty(), "{events:?}");
         assert!(p.is_busy(), "the task goes on while the job runs");
-        let note = events.iter().any(|e| matches!(e, Event::Note { text }
-            if text.contains("1 background job(s) running") && text.contains("e2e flicker test")));
+        let note = events.iter().any(|e| {
+            matches!(e, Event::Note { text }
+            if text.contains("1 background job(s) running") && text.contains("e2e flicker test"))
+        });
         assert!(note, "{events:?}");
 
         // Its end, then the CLI's own turn about it.
         let (_, events) = run(
             &mut p,
-            vec![jobs(&[]), own_result("The flicker test passed against dev.")],
+            vec![
+                jobs(&[]),
+                own_result("The flicker test passed against dev."),
+            ],
         );
         assert_eq!(
             ends(&events),
@@ -615,19 +632,26 @@ mod tests {
         run(&mut p, waiting());
         // No turn runs, so nothing would answer an interrupt: the task ends cancelled now.
         let (writes, events) = run(&mut p, vec![Step::Cmd(Command::Cancel)]);
-        assert_eq!(
-            ends(&events),
-            [(Outcome::Cancelled, "started the server")]
+        assert_eq!(ends(&events), [(Outcome::Cancelled, "started the server")]);
+        assert!(
+            !writes
+                .iter()
+                .any(|w| w["request"]["subtype"] == json!("interrupt"))
         );
-        assert!(!writes.iter().any(|w| w["request"]["subtype"] == json!("interrupt")));
 
         let mut p = Claude::new(&spec(AgentKind::Claude));
         run(&mut p, waiting());
         let (writes, events) = run(&mut p, vec![Step::Cmd(Command::Steer("stop it".into()))]);
         assert!(ends(&events).is_empty());
-        assert_eq!(writes.last().expect("write")["message"]["content"], json!("stop it"));
+        assert_eq!(
+            writes.last().expect("write")["message"]["content"],
+            json!("stop it")
+        );
         // The steer's turn ends the task when no job is left.
-        let (_, events) = run(&mut p, vec![taken_up("stop it"), jobs(&[]), result("stopped")]);
+        let (_, events) = run(
+            &mut p,
+            vec![taken_up("stop it"), jobs(&[]), result("stopped")],
+        );
         assert_eq!(ends(&events), [(Outcome::Done, "stopped")]);
     }
 

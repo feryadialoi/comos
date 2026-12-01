@@ -591,7 +591,7 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `comos top [--once] [--view tree|graph|timeline|stats]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+- `comos top [--once] [--view tree|graph|timeline|stats|board]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
   `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
   for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
@@ -1152,3 +1152,49 @@ is gone or made anew. That covers a test that forgets to stop its daemon, one th
 before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
 removed, which has no store or socket left to serve.
 
+
+### 16.12 Who owns a pull request, and the MCP servers a worker was meant to have (2026-12-01)
+
+Feedback: a review done by one worker went out under another worker's identity, because it was
+posted through that other worker. And Claude and agy workers could not use the Bitbucket or
+Jira MCP tools; they fell back to curl with a token from the environment.
+
+**Ownership board.** A task now carries `repo`, `branch`, `pr` and `role`, stored as columns of
+`tasks` (added by `migrate`) and returned in `tasks`, `status` and `watch` when set.
+
+- `comos_dispatch` and `comos dispatch` take optional `pr` (URL or number) and `role`
+  (`implementer` or `reviewer`; a missing role counts as implementer for the warning).
+- `repo` is the worker's `origin` URL with any credentials removed; `branch` is the worker row's
+  branch, else the checked out one.
+- A dispatch naming a `pr` that an unfinished task of a different worker holds as implementer
+  still succeeds. The reply carries `warning: "PR <x> is owned by <worker> (implementer, task
+  <id>)"` and an `ownership_warning` event is recorded on the new task. It is never a refusal.
+- `comos top --view board` (key `b`): a table of task, worker, repo, branch, PR, role, state and
+  age of the last change. A PR held as implementer by two workers is highlighted.
+
+**Workers without the user's MCP tools.** Confirmed in the code:
+
+- A kept server of `[workers] mcp` is looked up for claude only in `~/.claude.json`: the user
+  scope and the local scope of the cwd or its nearest ancestor. Project `.mcp.json` files, plugin
+  servers and claude.ai connectors were not read. claude.ai connectors (listed by claude under
+  `claudeAiMcpEverConnected`, names like `claude.ai Atlassian`) belong to the account and cannot
+  be passed to a headless `claude -p --mcp-config`; with `--strict-mcp-config` they never start.
+- `--allowedTools` held only `mcp__comos`, so every tool of a kept server is a `can_use_tool`
+  request. The worktree policy answers only file and shell tools and returns "tool X is not
+  covered by worktree policy", so the request waits for the supervisor (or the human).
+- `missing` (names `[workers] mcp` lists that the config does not have) only became a `note`
+  event, never part of the spawn reply.
+
+Changed: claude now also reads `.mcp.json` from the cwd and every ancestor (user scope, then
+those files with the nearest winning, then local scope). The spawn reply's `note` says, for each
+requested name not given to the worker, why (connector, plugin, or not in any scope), and, when
+servers were kept, that their calls arrive as `mcp__<server>__...` approval requests. New
+`[workers] mcp_allow = true` (default false) adds `--allowedTools mcp__<server>` for each kept
+claude server, so their tools run without asking; `[policy] allow_tools` still allows single
+tools. A name that is only a claude.ai connector (here `Atlassian`; `bitbucket` is in no config
+on this machine) has to be added as a local server (`claude mcp add`) before a worker can have it.
+
+Not verified against a real claude: that `-p` takes `.mcp.json` servers through `--mcp-config`
+without a trust prompt, and that `--allowedTools mcp__<server>` allows a whole server under
+`--permission-prompt-tool stdio`. That the approval wait is what made the servers look unusable
+is a hypothesis; it was not reproduced.
