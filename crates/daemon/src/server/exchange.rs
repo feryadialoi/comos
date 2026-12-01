@@ -324,17 +324,15 @@ impl Daemon {
             .count())
     }
 
-    /// One ask to each of several targets, on one thread (DESIGN.md section 5.2). A target
-    /// that cannot be asked is reported in `failed`; the call fails only if none could be.
+    /// One ask to each of several targets, on one thread (DESIGN.md section 5.2), or one tell
+    /// to each, every tell on its own thread with its own id (`ids`, in `to_endpoint` order).
+    /// A target that cannot be reached is reported in `failed`; the call fails only if none
+    /// could be.
     pub(super) fn fan_out(self: &Arc<Self>, p: SendParams) -> RpcResult {
         let Some(Targets::Many(targets)) = p.to.clone() else {
             return Err(RpcError::invalid_params("a fan-out has a list of targets"));
         };
-        if p.kind != MessageKind::Ask {
-            return Err(RpcError::invalid_params(
-                "only an ask goes to several targets",
-            ));
-        }
+        let ask = p.kind == MessageKind::Ask;
         if p.thread.is_some() {
             return Err(RpcError::invalid_params("a follow-up goes to one target"));
         }
@@ -345,14 +343,16 @@ impl Daemon {
         }
         let mut thread: Option<Uuid> = None;
         let (mut to, mut failed, mut woken) = (Vec::new(), Vec::new(), false);
+        let mut ids = Vec::new();
         let mut first_error = None;
         for t in targets {
             let mut q = p.clone();
             q.to = Some(Targets::One(t.clone()));
-            q.fan_thread = thread;
+            q.fan_thread = thread.filter(|_| ask);
             match self.send_now(q) {
                 Ok(sent) => {
                     thread = thread.or_else(|| serde_json::from_value(sent["thread"].clone()).ok());
+                    ids.push(sent["id"].clone());
                     woken |= sent["woken"] == json!(true);
                     to.push(sent["to_endpoint"].clone());
                 }
@@ -369,7 +369,11 @@ impl Daemon {
         let Some(thread) = thread else {
             return Err(first_error.unwrap_or_else(|| RpcError::invalid_params("no targets")));
         };
-        let mut out = json!({ "thread": thread, "to_endpoint": to, "woken": woken });
+        let mut out = if ask {
+            json!({ "thread": thread, "to_endpoint": to, "woken": woken })
+        } else {
+            json!({ "ids": ids, "to_endpoint": to, "woken": woken })
+        };
         if !failed.is_empty() {
             out["failed"] = json!(failed);
         }

@@ -311,7 +311,8 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
                 .find_map(|k| args.get(*k).and_then(Value::as_u64))
                 .unwrap_or(30);
             let all = args.get("all").and_then(Value::as_bool).unwrap_or(false);
-            let p = json!({ "thread": args.get("thread"), "timeout_s": timeout, "all": all });
+            let any = args.get("any").and_then(Value::as_bool).unwrap_or(false);
+            let p = json!({ "thread": args.get("thread"), "timeout_s": timeout, "all": all, "any": any });
             state.call_as("wait", p).await
         }
         "comos_inbox" => state.call_as("inbox", json!({})).await,
@@ -417,6 +418,9 @@ fn lean_mail(v: &Value, out: &mut Value) {
     } else if let Some(msgs) = v["messages"].as_array() {
         out["messages"] = msgs.iter().map(lean_message).collect();
     }
+    if let Some(n) = v.get("more") {
+        out["more"] = n.clone();
+    }
     // Where the caller's open ask on the thread is (DESIGN.md section 5.1).
     for k in ["state", "progress", "answering", "waiting_on"] {
         if let Some(x) = v.get(k) {
@@ -465,6 +469,8 @@ fn lean(tool: &str, mut v: Value) -> Value {
             // An ask starts its thread, so its id is the thread.
             let key = if tool == "comos_ask" { "thread" } else { "id" };
             out[key] = v[key].clone();
+            // A tell to several targets: one id each, in the order of `to`.
+            out["ids"] = v.get("ids").cloned().unwrap_or(Value::Null);
             if v["woken"] == json!(true) {
                 out["woken"] = json!(true);
             }
@@ -537,7 +543,7 @@ fn tools() -> Value {
         tool(
             "comos_send",
             "Tell an agent something: no reply expected, nobody woken.",
-            json!({ "to": text("An address, as in comos_ask."), "text": s(), "refs": refs("As in comos_ask.") }),
+            json!({ "to": text("One address or up to 5, comma-separated or a list (as in comos_ask)."), "text": s(), "refs": refs("As in comos_ask.") }),
             &["to", "text"],
         ),
         tool(
@@ -560,7 +566,7 @@ fn tools() -> Value {
         tool(
             "comos_wait",
             "Wait up to timeout_s (max 50, default 30) for mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
-            json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end.") }),
+            json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end."), "any": flag("Return the first new message on any thread: your workers' task mail too; more says how many wait.") }),
             &[],
         ),
         tool("comos_inbox", "Unread messages to you, now; marks them read.", json!({}), &[]),
