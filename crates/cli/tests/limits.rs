@@ -1054,3 +1054,101 @@ fn a_worker_that_exits_on_its_own_takes_its_subtree_with_it() {
     d.restart();
     assert_eq!(d.workers(), 1, "only the bystander comes back");
 }
+
+#[test]
+fn prune_forgets_only_exited_workers_below_the_caller_and_keeps_the_totals() {
+    let d = Daemon::start("subtree_token_budget = 2468\nbudget_window = \"total\"\n");
+    let root = d.session();
+    let other = d.session();
+    let quit = d.spawn(&root.name);
+    let live = d.spawn(&root.name);
+    let theirs = d.spawn(&other.name);
+    d.turn(&quit);
+    d.turn(&quit);
+    d.turn(&theirs);
+    for worker in [&quit, &theirs] {
+        let task = d.dispatch(worker, "please-quit");
+        d.until_exited(worker);
+        d.until_task(&task, "failed");
+        wait_for(&format!("the exit of {worker}"), || {
+            let params = json!({ "since": 0, "worker": worker, "kinds": ["exited"] });
+            d.call("events", params)["events"] != json!([])
+        });
+    }
+    let of = |worker: &str| {
+        let tasks = d.call("tasks", json!({ "limit": 200 }));
+        let tasks = tasks.as_array().expect("tasks");
+        tasks.iter().filter(|t| t["worker"] == json!(worker)).count()
+    };
+    let events = |worker: &str| {
+        let kinds = ["spawned", "turn_ended", "exited"];
+        let params = json!({ "since": 0, "worker": worker, "kinds": kinds });
+        d.call("events", params)["events"].as_array().map_or(0, Vec::len)
+    };
+    let tokens = || d.call("stats", json!({}))["tokens"].clone();
+    let before = tokens();
+    let prune = |caller: &str, older: Value| {
+        d.call("prune", json!({ "as": caller, "older_than": older }))
+    };
+
+    // None is old enough yet, and a worker may not forget its sibling.
+    assert_eq!(prune("human", json!("1h"))["pruned"], json!([]));
+    let _live = d.register(&live);
+    assert_eq!(prune(&live, Value::Null)["pruned"], json!([]));
+    let (reason, message) = d.refused("prune", json!({ "as": "human", "older_than": "soon" }));
+    assert_eq!(reason, "", "{message}");
+    assert!(message.contains("older_than must be"), "{message}");
+    assert_eq!(of(&quit), 3);
+
+    let done = prune(&root.name, Value::Null);
+    assert_eq!(done["pruned"], json!([quit]), "{done}");
+    assert_eq!(done["tasks"], json!(3), "{done}");
+    assert_eq!((of(&quit), events(&quit)), (0, 0));
+    assert_eq!(d.status(&quit), Value::Null);
+    // The other supervisor's is untouched.
+    assert_eq!(of(&theirs), 2);
+    assert_eq!(d.status(&theirs)["state"], json!("exited"));
+    // Neither stats nor the budget forgets what the pruned tasks used.
+    assert_eq!(tokens(), before);
+    let limits = d.call("limits", json!({}));
+    assert_eq!(limits["subtree_tokens"][&root.name], json!(2468), "{limits}");
+    d.turn(&live);
+    assert_eq!(d.spawn_refused(&root.name).0, "budget_exceeded");
+
+    // After a restart only the stored row knows of the other one.
+    drop((_live, root, other));
+    d.restart();
+    let root = d.session();
+    assert_eq!(root.name, "claude.home.1");
+    assert_eq!(d.status(&theirs), Value::Null);
+    assert_eq!(prune(&root.name, Value::Null)["pruned"], json!([]));
+    assert_eq!(prune("human", Value::Null)["pruned"], json!([theirs]));
+    assert_eq!(of(&theirs), 0);
+    assert_eq!(prune("human", Value::Null)["pruned"], json!([]));
+}
+
+#[test]
+fn a_killed_worker_leaves_top_and_an_exited_one_is_counted_as_hidden() {
+    let d = Daemon::start("");
+    let killed = d.spawn("human");
+    let quit = d.spawn("human");
+    let live = d.spawn("human");
+    d.kill(&killed);
+    d.dispatch(&quit, "please-quit");
+    d.until_exited(&quit);
+    assert_eq!(d.status(&killed)["killed"], json!(true));
+    assert_eq!(d.status(&quit)["killed"], Value::Null);
+    for view in ["tree", "graph", "timeline"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_comos"))
+            .args(["top", "--once", "--view", view])
+            .env("COMOS_HOME", &d.home)
+            .env("COLUMNS", "160")
+            .env_remove("COMOS_WORKER")
+            .output()
+            .expect("run comos top");
+        let frame = String::from_utf8_lossy(&out.stdout);
+        assert!(frame.contains(&live), "{view}: {frame}");
+        assert!(!frame.contains(&quit), "{view}: {frame}");
+        assert!(!frame.contains(&killed), "{view}: {frame}");
+    }
+}

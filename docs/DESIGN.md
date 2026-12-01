@@ -451,9 +451,10 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_cancel` | `task`, `wrap_up?` | ok |
 | `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
 | `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
+| `comos_prune` | `older_than?` (`30m`, `24h`, `7d`) | `pruned` names, and how many `tasks` and `events` went. This machine only: it takes no `host` |
 
 On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `result`, `watch`, `events`, `approvals`,
-`approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
+`approve`, `cancel`, `handover`, `kill`, `prune [--older-than <dur>]`, acting as `human`, or in a worker's shell as that
 worker (section 10).
 
 ### 9.5 Model selection
@@ -772,7 +773,7 @@ own `comos mcp` and can spawn workers that spawn workers:
   `COMOS_WORKER=<name>`, which its shells and tools inherit, and runs its done check with the
   same (and `COMOS_MANAGED`), as a check may run code the worker wrote; so does the git hook
   of a worktree a worker's spawn makes (section 16). Where it is set
-  `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill` and the actions of `comos top` act as that
+  `comos spawn`, `dispatch`, `approve`, `cancel`, `handover`, `kill`, `prune` and the actions of `comos top` act as that
   worker, not as `human`: the same limits, only the workers under it, and no `human` approvals.
   comosd takes one of its running workers as a caller even without an endpoint (a worker
   without `comos mcp`). Reading (`status`, `tasks`, `events`, `peers`, `log`, `top`) is
@@ -1102,7 +1103,7 @@ The byte counts are also checked by `crates/cli/tests/bench.rs`.
   everything.
 - **Lean tool list.** `tools/list` is in every session's context. Its descriptions (tools and
   parameters) went from 5073 to under 2600 characters and the answer from 8819 to about 6100
-  bytes: each description says what is needed to choose and call the tool, once; `host` is
+  bytes (before `comos_prune` raised the bound to 2700, section 16.17): each description says what is needed to choose and call the tool, once; `host` is
   explained once in the server instructions instead of in seven schemas; `comos_send` lost
   `tier` and `model`, which a tell never used (it wakes nobody). The skill
   (`integrations/skill/comos/SKILL.md`) says the rest and no longer repeats the schemas.
@@ -1406,3 +1407,28 @@ live check showed it with a tier mapped to `gemini-3.8-flash-low`, an id `agy mo
 lists. `session/new` and `session/load` list `models.availableModels`; when the model asked for is
 not among them, the worker reports the model it really runs and a `note` event names the model,
 what agy offers and what runs.
+
+### 16.17 Exited workers: hidden in `comos top`, forgotten by `prune` (2026-12-01)
+
+Exited workers flooded the tree, the graph and the timeline, and nothing cleared them.
+
+- **Hidden by default.** The three views and focus leave out exited workers, and a supervisor
+  with nothing left to show. One that has a live worker under it stays, so that one keeps its
+  place. `e` shows and hides them, and the footer says how many are hidden. Header totals
+  still count every worker's tokens.
+- **Killed ones are gone.** `kill` (a `fresh` dispatch uses it too) marks its worker and all
+  under it `killed` in `status`, and `comos top` never shows them, `e` or not. A handover's
+  `kill_old` is not a `kill`: that worker is an ordinary exited one, hidden until `e`.
+- **`prune`** (`comos prune [--older-than <dur>]`, `comos_prune`) forgets the exited workers
+  below the caller, by the rule of `kill` (the human: all): the slot, the stored row, their
+  finished tasks, and the events of those and of the worker. `--older-than` counts from the
+  recorded exit. An earlier worker of the same name keeps its own. Left for later: one with a
+  live worker still under it, and one whose task is being handed over. Mail and worktrees are
+  not touched.
+- **Totals stay.** `stats` reads only `metrics`, which `prune` does not touch. The token
+  budget summed the `tasks` table, so deleting tasks would have given a subtree its budget
+  back: what a pruned task used moves to `pruned_usage` (root, end time, tokens), which the
+  budget adds in.
+- A worker killed before a daemon restart has no row and no slot left, so its tasks and
+  events stay in the store. No view lists it as a worker.
+

@@ -303,6 +303,12 @@ enum Cmd {
     },
     /// Stop a worker.
     Kill { worker: String },
+    /// Forget exited workers, their finished tasks and events; `stats` totals stay.
+    Prune {
+        /// Only those that exited longer ago than this, such as 30m, 24h or 7d.
+        #[arg(long, value_name = "DUR")]
+        older_than: Option<String>,
+    },
     /// Update ComOS and restart the daemon when it is safe.
     Update {
         /// Run <checkout>/install.sh instead of downloading install.sh.
@@ -652,6 +658,11 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
         Cmd::Kill { worker } => print(
             Client::new(paths)
                 .call("kill", json!({ "as": caller(), "worker": worker }))
+                .await,
+        ),
+        Cmd::Prune { older_than } => print(
+            Client::new(paths)
+                .call("prune", json!({ "as": caller(), "older_than": older_than }))
                 .await,
         ),
         Cmd::Update {

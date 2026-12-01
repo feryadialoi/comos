@@ -319,7 +319,8 @@ async fn call_tool(state: &State, name: &str, args: Value) -> Result<Value, Stri
         "comos_inbox" => state.call_as("inbox", json!({})).await,
         // Control plane (DESIGN.md 9.4): each maps to the daemon method of the same name.
         "comos_spawn" | "comos_dispatch" | "comos_steer" | "comos_approve" | "comos_cancel"
-        | "comos_kill" | "comos_status" | "comos_watch" | "comos_handover" | "comos_result" => {
+        | "comos_kill" | "comos_status" | "comos_watch" | "comos_handover" | "comos_result"
+        | "comos_prune" => {
             let method = name.trim_start_matches("comos_");
             let mut p = if args.is_object() { args } else { json!({}) };
             if method == "watch" && p.get("timeout_s").is_none() {
@@ -544,7 +545,7 @@ fn tools() -> Value {
         tool(
             "comos_send",
             "Tell an agent something: no reply expected, nobody woken.",
-            json!({ "to": text("One address or up to 5, comma-separated or a list (as in comos_ask)."), "text": s(), "refs": refs("As in comos_ask.") }),
+            json!({ "to": text("Up to 5 addresses, as in comos_ask."), "text": s(), "refs": refs("As in comos_ask.") }),
             &["to", "text"],
         ),
         tool(
@@ -566,7 +567,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_wait",
-            "Wait up to timeout_s (max 50, default 30) for mail, on thread if given; marks it read. pending=true: none yet; see state, progress, answering, waiting_on.",
+            "Wait up to timeout_s (max 50, default 30) for mail, on thread if given; marks it read. pending=true: none yet.",
             json!({ "thread": s(), "timeout_s": secs(), "all": flag("Wait until all your asks there end."), "any": flag("Return the first new message on any thread: your workers' task mail too; more says how many wait.") }),
             &[],
         ),
@@ -637,7 +638,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_watch",
-            "A task's events after cursor since (tools, approvals, final text); waits up to timeout_s (max 50). Pass the cursor back.",
+            "A task's events after cursor since; waits up to timeout_s (max 50). Pass the cursor back.",
             json!({ "task": s(), "since": int(), "timeout_s": secs(), "host": s() }),
             &["task"],
         ),
@@ -655,7 +656,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_approve",
-            "Answer a worker's permission request (request_id from its mail); allow only what you would run.",
+            "Answer a worker's permission request; allow only what you would run.",
             json!({
                 "request_id": s(),
                 "allow": { "type": "boolean" },
@@ -676,7 +677,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_handover",
-            "Move an unfinished task to another worker; the old one commits and leaves a handoff note. Answer its approvals meanwhile.",
+            "Move an unfinished task to another worker, with the old one's WIP commit and handoff note.",
             json!({
                 "task": s(),
                 "to": text("A kind (spawned in the same directory) or a worker."),
@@ -692,8 +693,14 @@ fn tools() -> Value {
             &["worker"],
         ),
         tool(
+            "comos_prune",
+            "Forget your exited workers, their tasks and events.",
+            json!({ "older_than": text("30m, 7d; default all.") }),
+            &[],
+        ),
+        tool(
             "comos_stats",
-            "Speed and cost: p50/p95 ms of asks, wakes, tasks, approvals; tokens and cost by model.",
+            "Latency p50/p95 and token cost by model.",
             json!({ "since": text("1h, 24h (default), 7d.") }),
             &[],
         ),

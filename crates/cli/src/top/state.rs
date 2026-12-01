@@ -63,6 +63,9 @@ pub struct WorkerRow {
     #[serde(default)]
     pub root: String,
     pub state: String,
+    /// Stopped by `comos_kill`: never shown. A daemon older than the field says nothing.
+    #[serde(default)]
+    pub killed: bool,
     pub current_task: Option<String>,
     pub usage: Option<Usage>,
     /// The tokens its last model call read; a daemon older than the field sends none.
@@ -365,6 +368,26 @@ pub struct Tree {
     pub roots: Vec<usize>,
 }
 
+/// The workers `top` shows: none that was killed, and an exited one only with `exited`, or
+/// while a worker under it is live, so that one keeps its place in the tree.
+fn visible(workers: &[WorkerRow], exited: bool) -> Vec<WorkerRow> {
+    let mut keep: HashSet<&str> = HashSet::new();
+    for w in workers.iter().filter(|w| !w.killed) {
+        if !exited && w.state == "exited" {
+            continue;
+        }
+        let mut at = Some(w);
+        while let Some(w) = at.filter(|w| !w.killed && keep.insert(w.name.as_str())) {
+            at = workers.iter().find(|up| up.name == w.supervisor);
+        }
+    }
+    workers
+        .iter()
+        .filter(|w| keep.contains(w.name.as_str()))
+        .cloned()
+        .collect()
+}
+
 impl Tree {
     pub fn build(workers: &[WorkerRow]) -> Tree {
         let mut order: Vec<&WorkerRow> = workers.iter().collect();
@@ -633,6 +656,8 @@ pub struct App {
     /// when focused.
     pub focus_collapsed: HashSet<NodeId>,
     pub detail_open: bool,
+    /// Whether the views show exited workers too.
+    pub show_exited: bool,
     /// The supervisor whose workers are all that shows.
     pub focus: Option<String>,
     /// A name to focus once the workers are read (`--focus`).
@@ -678,6 +703,7 @@ impl App {
             collapsed: HashSet::new(),
             focus_collapsed: HashSet::new(),
             detail_open: true,
+            show_exited: false,
             focus: None,
             wanted_focus: None,
             mode: Mode::Normal,
@@ -753,12 +779,7 @@ impl App {
         let approvals = &self.approvals;
         self.reading
             .take_if(|id| !approvals.iter().any(|a| a.request_id == *id));
-        self.tree = Tree::build(&self.workers);
-        if self.focus_root().is_none()
-            && let Some(gone) = self.focus.take()
-        {
-            self.notify(format!("{gone} has no workers any more"), true, now);
-        }
+        self.rebuild(now);
         if let Some(name) = self.wanted_focus.take()
             && let Err(e) = self.focus_named(&name)
         {
@@ -769,6 +790,22 @@ impl App {
         if next.is_some() && next != card {
             self.swapped_at = Some(now);
         }
+    }
+
+    /// Build the tree of the workers that show, and leave a focus that has none of them.
+    fn rebuild(&mut self, now: i64) {
+        self.tree = Tree::build(&visible(&self.workers, self.show_exited));
+        if self.focus_root().is_none()
+            && let Some(gone) = self.focus.take()
+        {
+            self.notify(format!("{gone} has no workers any more"), true, now);
+        }
+    }
+
+    /// How many exited workers there are that `e` shows or hides: all but the killed ones,
+    /// and but those that show either way for the live workers under them.
+    pub fn exited_count(&self) -> usize {
+        visible(&self.workers, true).len() - visible(&self.workers, false).len()
     }
 
     /// Fill the screen with `node`'s live view, from its latest.
@@ -1624,6 +1661,11 @@ impl App {
         }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
+            KeyCode::Char('e') => {
+                self.show_exited = !self.show_exited;
+                self.rebuild(now);
+                self.keep_selection();
+            }
             KeyCode::Char(view @ ('g' | 'w' | 't' | 's' | 'k' | 'b')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
@@ -1765,6 +1807,43 @@ pub mod tests {
         millis(&at(seconds)).expect("time")
     }
 
+    #[test]
+    fn exited_workers_hide_until_e_and_killed_ones_always() {
+        let mut workers: Vec<WorkerRow> = [
+            ("lead", "human"),
+            ("child", "lead"),
+            ("old", "human"),
+            ("removed", "human"),
+        ]
+        .map(|(name, above)| worker(name, above, 0))
+        .into();
+        for at in [0, 2, 3] {
+            workers[at].state = "exited".into();
+        }
+        workers[3].killed = true;
+        let mut app = App::new("host".into(), UtcOffset::UTC);
+        let update = Update {
+            workers,
+            ..Update::default()
+        };
+        app.apply(update, ms(1));
+        let names = |app: &App| -> Vec<String> {
+            let all = app.tree.all().into_iter();
+            all.map(|n| app.tree.nodes[n].id.name().to_owned()).collect()
+        };
+        // An exited worker over a live one keeps its place.
+        assert_eq!(names(&app), ["human", "lead", "child"]);
+        assert_eq!(app.exited_count(), 1);
+        let e = KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE);
+        app.key(e, ms(2));
+        assert_eq!(names(&app), ["human", "lead", "child", "old"]);
+        assert_eq!(app.exited_count(), 1);
+        app.selected = Some(NodeId::Worker("old".into()));
+        app.key(e, ms(3));
+        assert_eq!(names(&app), ["human", "lead", "child"]);
+        assert_ne!(app.selected, Some(NodeId::Worker("old".into())));
+    }
+
     pub fn worker(name: &str, supervisor: &str, started: i64) -> WorkerRow {
         WorkerRow {
             name: name.into(),
@@ -1772,6 +1851,7 @@ pub mod tests {
             model: None,
             cwd: "/w".into(),
             branch: None,
+            killed: false,
             supervisor: supervisor.into(),
             depth: 0,
             root: String::new(),

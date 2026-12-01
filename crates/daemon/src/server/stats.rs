@@ -31,10 +31,10 @@ pub(super) struct StatsParams {
 }
 
 /// The length of a window such as `1h`, in seconds.
-fn window(since: &str) -> Result<i64, RpcError> {
+pub(super) fn window(name: &str, since: &str) -> Result<i64, RpcError> {
     let bad = || {
         RpcError::invalid_params(format!(
-            "since must be a number and s, m, h or d, such as 1h, 24h or 7d; got {since:?}"
+            "{name} must be a number and s, m, h or d, such as 1h, 24h or 7d; got {since:?}"
         ))
     };
     let since = since.trim();
@@ -322,7 +322,7 @@ impl Daemon {
     /// `comos_stats` tool all show.
     pub(super) fn stats(&self, p: StatsParams) -> RpcResult {
         let since = p.since.as_deref().unwrap_or(DEFAULT_SINCE);
-        let seconds = window(since)?;
+        let seconds = window("since", since)?;
         let now = OffsetDateTime::now_utc();
         let from = now - time::Duration::seconds(seconds);
         let rows = self.store().metrics_since(from).map_err(store_err)?;
@@ -701,9 +701,9 @@ mod tests {
     #[test]
     fn a_window_is_a_count_and_a_unit() {
         for (since, seconds) in [("90s", 90), ("30m", 1800), ("1h", 3600), ("24h", 86400)] {
-            assert_eq!(window(since).expect("a window"), seconds, "{since}");
+            assert_eq!(window("since", since).expect("a window"), seconds, "{since}");
         }
-        assert_eq!(window(" 7d ").expect("a window"), 604_800);
+        assert_eq!(window("since", " 7d ").expect("a window"), 604_800);
         for bad in [
             "",
             "h",
@@ -714,7 +714,7 @@ mod tests {
             "1.5h",
             "99999999999999999999d",
         ] {
-            assert!(window(bad).is_err(), "{bad}");
+            assert!(window("since", bad).is_err(), "{bad}");
         }
     }
 

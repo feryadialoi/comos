@@ -383,6 +383,11 @@ CREATE TABLE IF NOT EXISTS events (
     model  TEXT
 );
 CREATE INDEX IF NOT EXISTS events_task ON events (task, seq);
+CREATE TABLE IF NOT EXISTS pruned_usage (
+    root     TEXT NOT NULL,
+    usage_at INTEGER,
+    tokens   INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS hosts (
     label       TEXT PRIMARY KEY,
     fingerprint TEXT NOT NULL UNIQUE,
@@ -452,6 +457,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     }
     Ok(())
 }
+
+/// Every token of one `tasks` row, as SQL, the cached ones too.
+const TASK_TOKENS: &str = "COALESCE(json_extract(usage, '$.input_tokens'), 0) + COALESCE(json_extract(usage, '$.output_tokens'), 0) + COALESCE(json_extract(usage, '$.cached_tokens'), 0)";
 
 fn ts(t: OffsetDateTime) -> Result<String> {
     t.format(&Rfc3339)
@@ -841,12 +849,14 @@ impl Store {
     /// usage kept its end time counts only with no `since`.
     pub fn root_tokens(&self, root: &str, since: Option<OffsetDateTime>) -> Result<u64> {
         let total: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(
-                COALESCE(json_extract(usage, '$.input_tokens'), 0)
-                + COALESCE(json_extract(usage, '$.output_tokens'), 0)
-                + COALESCE(json_extract(usage, '$.cached_tokens'), 0)), 0)
-             FROM tasks WHERE root = ?1 AND usage IS NOT NULL
-               AND (?2 IS NULL OR usage_at >= ?2)",
+            &format!(
+                "SELECT COALESCE(SUM(tokens), 0) FROM (
+                    SELECT {TASK_TOKENS} AS tokens FROM tasks
+                    WHERE root = ?1 AND usage IS NOT NULL AND (?2 IS NULL OR usage_at >= ?2)
+                    UNION ALL
+                    SELECT tokens FROM pruned_usage
+                    WHERE root = ?1 AND (?2 IS NULL OR usage_at >= ?2))"
+            ),
             params![root, since.map(unix_ms)],
             |r| r.get(0),
         )?;
@@ -912,6 +922,61 @@ impl Store {
              WHERE state IN ('running', 'awaiting_approval')",
             params![ts(now)?],
         )?)
+    }
+
+    /// When the worker named `worker` that started at `since` last exited, if it is recorded.
+    pub fn exited_at(&self, worker: &str, since: OffsetDateTime) -> Result<Option<OffsetDateTime>> {
+        let at: Option<OffsetDateTime> = self
+            .conn
+            .query_row(
+                "SELECT at FROM events WHERE worker = ?1 AND kind = 'exited'
+                 ORDER BY seq DESC LIMIT 1",
+                params![worker],
+                |r| parse_ts(&r.get::<_, String>(0)?),
+            )
+            .optional()?;
+        Ok(at.filter(|at| *at >= since))
+    }
+
+    /// Whether an unfinished task is taking over from one given to `worker`.
+    pub fn worker_has_successor(&self, worker: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM tasks AS next JOIN tasks AS old ON next.handed_from = old.id
+             WHERE old.worker = ?1 AND next.state NOT IN ('done', 'cancelled', 'failed')",
+            params![worker],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Forget the worker named `worker` that started at `since`: its stored row, its finished
+    /// tasks, and the events of those and of the worker itself. What the tasks used stays in
+    /// the token total of their root, and measures are not touched, so neither a budget nor
+    /// `stats` changes. An earlier worker of the same name keeps its own. Returns how many
+    /// tasks and events went.
+    pub fn prune_worker(&mut self, worker: &str, since: OffsetDateTime) -> Result<(usize, usize)> {
+        const GONE: &str = "worker = ?1 AND state IN ('done', 'cancelled', 'failed') \
+                            AND julianday(created_at) >= julianday(?2)";
+        let since = ts(since)?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            &format!(
+                "INSERT INTO pruned_usage (root, usage_at, tokens)
+                 SELECT root, usage_at, {TASK_TOKENS} FROM tasks
+                 WHERE {GONE} AND root IS NOT NULL AND usage IS NOT NULL"
+            ),
+            params![worker, since],
+        )?;
+        let events = tx.execute(
+            &format!(
+                "DELETE FROM events WHERE task IN (SELECT id FROM tasks WHERE {GONE})
+                    OR (task IS NULL AND worker = ?1 AND julianday(at) >= julianday(?2))"
+            ),
+            params![worker, since],
+        )?;
+        let tasks = tx.execute(&format!("DELETE FROM tasks WHERE {GONE}"), params![worker, since])?;
+        tx.execute("DELETE FROM workers WHERE name = ?1", params![worker])?;
+        tx.commit()?;
+        Ok((tasks, events))
     }
 
     pub fn add_event(
