@@ -1448,8 +1448,9 @@ an approval except for held requests. It also found three gaps, fixed here.
 - **A held command took the rest of its call with it.** claude ran `git add && git commit &&
   git push` as one call; the push was held and denied, so the commit never ran. A denial of a
   request a hold rule held now carries a note naming the rule and saying the other commands of
-  that call may run on their own (claude passes it to the model; ACP and codex rejections carry
-  no message, so there it is in the event and mail only).
+  that call may run on their own. claude passes it to the model with the denial; a codex decline
+  carries no message, so the note goes in as a `turn/steer` of the running turn; an ACP rejection
+  carries none either, and the go-on prompt below carries it.
 - **agy and opencode stopped without a report after a denial.** agy ends the turn 3 ms after a
   rejected permission with no text at all (its usage shows tokens it never streamed), and opencode
   cancels the whole turn. The task then ended with no report and no `result_json`. Once per task,

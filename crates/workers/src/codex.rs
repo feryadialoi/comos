@@ -110,6 +110,18 @@ impl Codex {
         self.thread_tokens = Some(total);
     }
 
+    /// Add `text` to the running turn (`turn/steer`); the caller made sure one is running.
+    fn steer_in_place(&mut self, text: String, out: &mut Out) {
+        let tid = self.thread.clone().unwrap_or_default();
+        let turn = self.active_turn.clone().unwrap_or_default();
+        self.request(
+            "turn/steer",
+            json!({ "threadId": tid, "expectedTurnId": turn, "input": [{ "type": "text", "text": text }] }),
+            Pending::Other,
+            out,
+        );
+    }
+
     fn interrupt(&mut self, out: &mut Out) {
         if !self.turn.busy {
             return;
@@ -425,14 +437,8 @@ impl Protocol for Codex {
                 self.interrupt(out);
             }
             Command::Steer(t) => match (self.turn.busy, self.active_turn.clone()) {
-                (true, Some(turn)) => {
-                    let tid = self.thread.clone().unwrap_or_default();
-                    self.request(
-                        "turn/steer",
-                        json!({ "threadId": tid, "expectedTurnId": turn, "input": [{ "type": "text", "text": t }] }),
-                        Pending::Other,
-                        out,
-                    );
+                (true, Some(_)) => {
+                    self.steer_in_place(t, out);
                     out.event(Event::Note {
                         text: "steered the running turn".into(),
                     });
@@ -443,10 +449,23 @@ impl Protocol for Codex {
                 }
                 (false, _) => self.start_turn(t, out),
             },
-            Command::Answer { request, allow, .. } => match self.perms.remove(&request) {
+            Command::Answer {
+                request,
+                allow,
+                note,
+            } => match self.perms.remove(&request) {
                 Some(id) => {
                     let decision = if allow { "accept" } else { "decline" };
                     out.write(json!({ "id": id, "result": { "decision": decision } }));
+                    // A decline carries no message, so the note (why it was denied, and that
+                    // the other commands of that call may run on their own) goes in as a steer
+                    // of the running turn.
+                    if let Some(note) = note.filter(|n| !allow && !n.trim().is_empty())
+                        && self.turn.busy
+                        && self.active_turn.is_some()
+                    {
+                        self.steer_in_place(format!("Your request was denied: {note}"), out);
+                    }
                 }
                 None => out.event(Event::Note {
                     text: format!("no open permission request {request}"),
@@ -467,6 +486,33 @@ mod tests {
             Step::Line(json!({ "id": 1, "result": { "userAgent": "x" } })),
             Step::Line(json!({ "id": 2, "result": { "thread": { "id": "T1" } } })),
         ]
+    }
+
+    #[test]
+    fn a_denial_with_a_note_steers_the_running_turn() {
+        let mut p = Codex::new(&spec(AgentKind::Codex));
+        let mut steps = ready();
+        steps.extend([
+            Step::Cmd(Command::Prompt("commit and push".into())),
+            Step::Line(json!({ "id": 3, "result": { "turn": { "id": "U1" } } })),
+            Step::Line(json!({ "id": 9, "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": "T1", "turnId": "U1", "itemId": "e1", "command": "git add x && git commit -m x && git push" } })),
+            Step::Cmd(Command::Answer { request: "codex-9".into(), allow: false, note: Some("held: cmd:git push *".into()) }),
+        ]);
+        let (writes, _) = run(&mut p, steps);
+        assert!(
+            writes.contains(&json!({ "id": 9, "result": { "decision": "decline" } })),
+            "{writes:?}"
+        );
+        let steer = writes
+            .iter()
+            .find(|w| w["method"] == "turn/steer")
+            .expect("steer");
+        assert_eq!(steer["params"]["expectedTurnId"], "U1");
+        let text = steer["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(text.contains("held: cmd:git push *"), "{text}");
     }
 
     #[test]
