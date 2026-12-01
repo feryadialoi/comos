@@ -393,6 +393,9 @@ struct WaitParams {
     /// On a thread: return only when every ask the caller has open there has ended.
     #[serde(default)]
     all: bool,
+    /// Return the first new message on any thread (oldest first); `more` counts the rest.
+    #[serde(default)]
+    any: bool,
 }
 
 #[derive(Deserialize)]
@@ -650,6 +653,7 @@ impl Daemon {
                     thread,
                     timeout_s,
                     all: fan,
+                    any: false,
                 })
                 .await?;
             for k in ["pending", "messages", "state", "progress", "answering", "waiting_on"] {
@@ -1170,6 +1174,11 @@ impl Daemon {
 
     async fn wait(self: &Arc<Self>, p: WaitParams) -> RpcResult {
         self.check_caller(&self.store(), &p.caller)?;
+        if p.any && (p.thread.is_some() || p.all) {
+            return Err(RpcError::invalid_params(
+                "any cannot be combined with thread or all",
+            ));
+        }
         let deadline = Instant::now() + Duration::from_secs(p.timeout_s.min(MAX_WAIT_S));
         loop {
             // Register for the wake-up before reading, so a message stored in between is not missed.
@@ -1187,13 +1196,43 @@ impl Daemon {
                 }
                 continue;
             }
+            // `any`: only the first message on any thread, the rest left for the next call.
+            if p.any {
+                self.drop_stale(&p.caller)?;
+                let first = match self.nudges.take_first_kept(&p.caller) {
+                    Some(k) => Some(k),
+                    None => self
+                        .store()
+                        .take_first_unread(&p.caller, OffsetDateTime::now_utc())
+                        .map_err(store_err)?
+                        .map(|m| (m, 0)),
+                };
+                if let Some((m, kept_left)) = first {
+                    let more = kept_left
+                        + self
+                            .store()
+                            .count_unread(&p.caller)
+                            .map_err(store_err)?;
+                    let msgs = vec![m];
+                    self.took(&msgs);
+                    let mut out = json!({ "pending": false, "messages": msgs });
+                    if more > 0 {
+                        out["more"] = json!(more);
+                    }
+                    return Ok(out);
+                }
+                if Instant::now() >= deadline {
+                    return Ok(json!({ "pending": true, "messages": [] }));
+                }
+                tokio::select! {
+                    _ = &mut notified => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+                continue;
+            }
             // First what a nudge showed cut (DESIGN.md 16.8), whole; then the unread mail.
             let mut msgs = self.nudges.take_kept(&p.caller, p.thread);
-            msgs.extend(
-                self.store()
-                    .take_unread(&p.caller, p.thread, OffsetDateTime::now_utc())
-                    .map_err(store_err)?,
-            );
+            msgs.extend(self.take_filtered(&p.caller, p.thread, false)?.0);
             self.took(&msgs);
             if !msgs.is_empty() || Instant::now() >= deadline {
                 let mut out = json!({ "pending": msgs.is_empty(), "messages": msgs });

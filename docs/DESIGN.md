@@ -164,7 +164,9 @@ connected, and applied only to an ask that host was sent.
 - **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `comos_wait`
   there returns the replies so far and `waiting_on` (each open ask's target and state); `all:
   true` returns only when every ask is answered or failed (or at the timeout). `comos_ask` with
-  `wait_s` and several targets waits for all.
+  `wait_s` and several targets waits for all. `comos_send` (a tell) takes the same list: one
+  tell and one id per target, each on its own thread (`ids`, in `to` order); an unreachable
+  target is in `failed`, and the call fails only if none was sent.
 - **Structured answers.** An ask with `expects: "json"` (and an optional `shape` hint) tells the
   receiver to answer with `comos_reply` `data`. A woken turn's final text is read as JSON, or its
   last fenced `json` block. A reply with no valid data is still delivered, with `data: null` and
@@ -263,9 +265,9 @@ Message plane (the control tools are in section 9.4):
 |---|---|---|
 | `comos_whoami` | | own endpoint name, kind and project |
 | `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
-| `comos_send` | `to`, `text`, `refs?` | message id (`tell`) |
+| `comos_send` | `to` (one or up to 5), `text`, `refs?` | message id, or one per target (`tell`) |
 | `comos_ask` | `to` (one or up to 5), `text`, `thread?`, `refs?`, `expects?`, `shape?`, `deadline_s?`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` with `state` |
-| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?` | unread messages (on that thread), or `pending`; on an ask thread `state`, `progress`, `waiting_on` |
+| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?`, `any?` | unread messages (on that thread), or `pending`; `any` returns only the oldest unread message on any thread (task mail of all workers included) with `more` = how many others wait, and cannot be combined with `thread` or `all`; on an ask thread `state`, `progress`, `waiting_on` |
 | `comos_inbox` | | unread messages, marked read |
 | `comos_reply` | `message_id`, `text`, `status?`, `data?`, `refs?` | message id |
 | `comos_progress` | `message_id?`, `text` | nothing; the asker's `comos_wait` shows it |
@@ -286,6 +288,15 @@ Events (the `nudge` RPC):
 - `idle`: the session is idle. Blocks (up to a day) until mail arrives, then returns it, for a
   hook that can start a turn by itself. One watch per endpoint: a newer `idle` or a `busy` ends
   the older one.
+
+`busy`, `stop` and `idle` return only mail that still needs a decision. An `approval_needed`
+tell whose request is no longer open (answered, turn ended, cancelled, killed, restarted) is
+stale: it is marked read and never returned, here or by `comos_inbox` and `comos_wait`. Info is
+collapsed: a worker's `tell` to its own supervisor with no `data.mail` marker, and the
+`resumed` notice, stay unread and come back as `collapsed: [{from, count}]` beside `messages`;
+the hook adds one line per sender (`3 progress updates from <worker> (read with
+comos_inbox)`). Info alone never returns mail, never keeps a `stop` turn going and never ends
+an `idle` watch; `comos_inbox` and `comos_wait` still return it.
 
 ### 8.1 Per agent, as built and checked against each real CLI (phase 5)
 
@@ -489,7 +500,11 @@ Phase 3 left the supervisor polling: worker events went only to the event log, s
 the worker's name, on thread = the task id. So the phase 5 nudges wake an idle supervisor, and
 `comos_wait` with `thread` set to the task id blocks until that task needs the supervisor. The
 body is one line of state plus the detail (final text, the tool and `request_id`, or the exit
-reason). A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
+reason). The envelope's `data` says what the mail is: `{"mail": "turn_ended" | "approval_needed"
+| "exited"}`, with `request_id` for an approval, and `{"mail": "resumed"}` for the notice that a
+worker came back after a restart. At delivery, an `approval_needed` whose `request_id` is no
+longer an open approval of this daemon is dropped as stale (mail from a paired host cannot be
+checked and is delivered). See section 8. With several workers, `comos_wait` with `any: true` returns the first new message on any thread, one at a time (`more` counts the rest), so no worker's mail waits behind another's thread. A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
 
 **Worktree per worker.** `comos_spawn` takes `worktree: true`. The daemon runs
 `git worktree add <repo>/.comos/worktrees/<worker> -b comos/<worker>` from the git repo that holds
@@ -1152,3 +1167,29 @@ is gone or made anew. That covers a test that forgets to stop its daemon, one th
 before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
 removed, which has no store or socket left to serve.
 
+
+### 16.12 Mail that needs a decision, wait on any thread, send to several (2026-12-01)
+
+A supervisor with 4 workers reported three problems.
+
+- **Stop hook pings.** The Stop hook handed over every "needs approval" mail, also after the
+  approval was answered, and the supervisor wrote "still working" until Claude Code hit its
+  background hook wake limit. Supervisor mail now carries `data.mail` (`turn_ended`,
+  `approval_needed`, `exited`, `resumed`) and, for approvals, `request_id`. At delivery the
+  daemon checks the live approvals of its workers: an `approval_needed` tell whose request is
+  no longer open (answered by policy, supervisor or human, or gone with a turn end, cancel,
+  kill or restart) is marked read and dropped, on the busy, stop and idle nudges and in
+  `comos_inbox` and `comos_wait`. Checking at delivery was chosen over marking the mail when
+  the approval is answered, because approvals are cleared in several places. Mail from a
+  paired host cannot be checked here and is always delivered. Asks, replies, errors, task
+  results, exits and open approvals are never dropped.
+- **Collapsed info.** A `resumed` notice, or a tell with no marker from a worker the recipient
+  supervises, is info. On the nudges it stays unread and one line says how many, per sender
+  ("3 progress updates from claude.x.w1 (read with comos_inbox)"). Info alone returns no mail,
+  does not block Stop and does not end an idle watch; `comos_inbox` and `comos_wait` return it.
+- **`comos_wait` with `any: true`** returns the oldest unread message on any thread (task mail
+  from all workers too), with its thread id, and `more` counts the rest. It cannot be combined
+  with `thread` or `all`. There is no `comos wait` CLI command, so no `--any`.
+- **`comos_send`** takes up to 5 targets as a list or comma-separated, like `comos_ask`. Each
+  tell has its own id (`ids`, in the order of `to`); a target that cannot be reached is in
+  `failed`.
