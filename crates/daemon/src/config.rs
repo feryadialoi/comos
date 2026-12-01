@@ -22,6 +22,10 @@
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"
 //!
+//! [tiers]
+//! allow_default_model = false  # true: a tier with no model runs the CLI's own default model
+//!                              # (often its costliest) instead of refusing the spawn
+//!
 //! [tiers.pi]
 //! fast = { model = "opencode-go/claude-haiku-5-5" }
 //!
@@ -47,6 +51,9 @@
 //! mcp = ["memoryos"]
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
+//! # Permission mode of a spawn that names none: "ask" (the default), "worktree" or "auto".
+//! # "bypass" is only ever an explicit choice of a spawn, so it is refused here.
+//! default = "ask"
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
 //! hold = ["\\bgit\\s+push\\b"]
@@ -57,7 +64,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use comos_proto::{AgentKind, Limits, ModelChoice, Tier};
+use comos_proto::{AgentKind, Limits, ModelChoice, Permissions, Tier};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,6 +128,9 @@ pub struct NotifyConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
+    /// The permission mode of a spawn that names none; unset means `ask`. Never `bypass`.
+    #[serde(deserialize_with = "default_mode")]
+    pub default: Option<Permissions>,
     /// Regexes matched against shell commands; any match holds the request for the supervisor.
     pub hold: Vec<String>,
     /// Tool names the policy allows without asking, matched exactly.
@@ -130,9 +140,20 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
+            default: None,
             hold: default_hold_rules(),
             allow_tools: Vec::new(),
         }
+    }
+}
+
+/// `[policy] default` as a mode that may be a default: bypass is a spawn's own choice.
+fn default_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Permissions>, D::Error> {
+    match Option::<Permissions>::deserialize(d)? {
+        Some(Permissions::Bypass) => Err(serde::de::Error::custom(
+            "[policy] default cannot be \"bypass\": bypass is chosen by a spawn, one worker at a time",
+        )),
+        mode => Ok(mode),
     }
 }
 
@@ -224,6 +245,17 @@ impl Default for WorkersConfig {
     }
 }
 
+/// `[tiers]`: which model each tier is, per kind, and what a tier with none does.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Tiers {
+    /// Let a spawn whose tier has no model run the CLI's own default model, as the spawn's
+    /// own `allow_default_model` does. Off: such a spawn is refused.
+    #[serde(default)]
+    pub allow_default_model: bool,
+    #[serde(flatten)]
+    pub kinds: HashMap<AgentKind, HashMap<Tier, TierModel>>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -236,13 +268,13 @@ pub struct Config {
     pub wake: WakeConfig,
     pub limits: Limits,
     pub programs: HashMap<AgentKind, String>,
-    /// kind -> tier -> model. Merged over the built-in Claude tiers.
-    pub tiers: HashMap<AgentKind, HashMap<Tier, TierModel>>,
+    /// kind -> tier -> model. Merged over the built-in tiers.
+    pub tiers: Tiers,
     pub defaults: Defaults,
 }
 
-/// The only tier mapping ComOS ships: Claude model ids are stable and known.
-/// Other kinds use their CLI's default model unless config.toml maps the tier.
+/// The tier mappings ComOS ships: Claude and agy model ids are known.
+/// Other kinds have none unless config.toml maps the tier.
 fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
     let m = |model: &str, effort: Option<&str>| TierModel {
         model: Some(model.to_owned()),
@@ -252,6 +284,9 @@ fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
         (AgentKind::Claude, Tier::Deep) => m("claude-opus-5-5", Some("high")),
         (AgentKind::Claude, Tier::Standard) => m("claude-sonnet-5-5", None),
         (AgentKind::Claude, Tier::Fast) => m("claude-haiku-5-5", Some("low")),
+        (AgentKind::Agy, Tier::Fast) => m("gemini-4-hydrogen-low", None),
+        (AgentKind::Agy, Tier::Standard) => m("gemini-4-carbon-medium", None),
+        (AgentKind::Agy, Tier::Deep) => m("gemini-4-neon-high", None),
         _ => TierModel::default(),
     }
 }
@@ -271,6 +306,7 @@ impl Config {
         let tier = choice.tier.unwrap_or(self.defaults.tier);
         let mapped = self
             .tiers
+            .kinds
             .get(&kind)
             .and_then(|t| t.get(&tier))
             .cloned()
@@ -337,6 +373,49 @@ mod tests {
     }
 
     #[test]
+    fn tiers_allow_default_model_and_agy_builtins() {
+        assert!(!Config::default().tiers.allow_default_model);
+        let cfg: Config = toml::from_str(
+            "[tiers]\nallow_default_model = true\n[tiers.pi]\nfast = { model = \"m\" }\n",
+        )
+        .expect("parse");
+        assert!(cfg.tiers.allow_default_model);
+        let fast = ModelChoice {
+            tier: Some(Tier::Fast),
+            model: None,
+        };
+        assert_eq!(
+            cfg.model_for(AgentKind::Pi, &fast).model.as_deref(),
+            Some("m")
+        );
+        let agy = |tier| ModelChoice {
+            tier: Some(tier),
+            model: None,
+        };
+        let got = |tier| {
+            Config::default()
+                .model_for(AgentKind::Agy, &agy(tier))
+                .model
+        };
+        assert_eq!(got(Tier::Fast).as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(
+            got(Tier::Standard).as_deref(),
+            Some("gemini-4-carbon-medium")
+        );
+        assert_eq!(got(Tier::Deep).as_deref(), Some("gemini-4-neon-high"));
+        assert!(toml::from_str::<Config>("[tiers]\nallow_default_model = 1\n").is_err());
+    }
+
+    #[test]
+    fn policy_default_mode_is_never_bypass() {
+        assert_eq!(Config::default().policy.default, None);
+        let auto: Config = toml::from_str("[policy]\ndefault = \"auto\"\n").expect("parse");
+        assert_eq!(auto.policy.default, Some(Permissions::Auto));
+        assert!(toml::from_str::<Config>("[policy]\ndefault = \"bypass\"\n").is_err());
+        assert!(toml::from_str::<Config>("[policy]\ndefault = \"nope\"\n").is_err());
+    }
+
+    #[test]
     fn defaults_without_a_file() {
         let cfg = Config::load(Path::new("/nonexistent/comos/config.toml")).expect("defaults");
         assert!(cfg.wake.enabled);
@@ -350,7 +429,11 @@ mod tests {
     fn supervision_limits_defaults_and_override() {
         let def = Config::default().limits;
         assert_eq!(
-            (def.max_depth, def.max_workers_per_supervisor, def.max_workers),
+            (
+                def.max_depth,
+                def.max_workers_per_supervisor,
+                def.max_workers
+            ),
             (3, 6, 10)
         );
         assert_eq!(def.subtree_token_budget, None);
@@ -412,14 +495,16 @@ mod tests {
     fn policy_config_defaults_and_override() {
         let def = Config::default();
         assert!(!def.policy.hold.is_empty());
-        let custom: Config =
-            toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
+        let custom: Config = toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
         assert_eq!(custom.policy.hold, vec!["custom-rule"]);
         assert!(def.policy.allow_tools.is_empty() && custom.policy.allow_tools.is_empty());
         let tools: Config =
             toml::from_str("[policy]\nallow_tools = [\"mcp__memoryos__commit_facts\"]\n")
                 .expect("parse");
-        assert_eq!(tools.policy.allow_tools, vec!["mcp__memoryos__commit_facts"]);
+        assert_eq!(
+            tools.policy.allow_tools,
+            vec!["mcp__memoryos__commit_facts"]
+        );
         assert!(!tools.policy.hold.is_empty(), "the default hold rules stay");
         assert!(toml::from_str::<Config>("[policy]\nunknown = []\n").is_err());
     }

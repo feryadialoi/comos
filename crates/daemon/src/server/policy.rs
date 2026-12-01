@@ -374,11 +374,8 @@ fn decide_shell(
         Ok(c) => c,
         Err(why) => return Decision::Ask(why),
     };
-    let runs = hold_text(&cmd);
-    for re in hold {
-        if re.is_match(&runs) {
-            return Decision::Ask(format!("matched hold rule: {}", re.as_str()));
-        }
+    if let Some(why) = matched_hold_rule(&cmd, hold) {
+        return Decision::Ask(why);
     }
     let mut rule = "shell_in_cwd";
     for raw in extract_shell_absolute_paths(&cmd) {
@@ -402,6 +399,40 @@ fn decide_shell(
         return Decision::Ask(format!("absolute path outside cwd: {raw}"));
     }
     Decision::Allow(rule.into())
+}
+
+/// Which hold rule, if any, matches what the command `cmd` runs.
+fn matched_hold_rule(cmd: &str, hold: &[Regex]) -> Option<String> {
+    let runs = hold_text(cmd);
+    hold.iter()
+        .find(|re| re.is_match(&runs))
+        .map(|re| format!("matched hold rule: {}", re.as_str()))
+}
+
+/// Why a call must go to the supervisor under `auto`: a shell command that matches a hold
+/// rule, or an edit of a file under the real `~/.comos`. `None` lets it run.
+pub fn held(tool: &str, detail: &str, hold: &[Regex]) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    held_with(tool, detail, hold, home.as_deref())
+}
+
+fn held_with(tool: &str, detail: &str, hold: &[Regex], home: Option<&Path>) -> Option<String> {
+    if is_file_call(tool, detail) {
+        if is_read(tool, detail) {
+            return None;
+        }
+        return extract_edit_paths(detail)
+            .into_iter()
+            .find(|raw| is_under_real_comos(raw, home))
+            .map(|raw| format!("path targets ~/.comos: {raw}"));
+    }
+    if is_shell_call(tool, detail) {
+        let cmd = extract_command(detail).unwrap_or_else(|_| detail.to_owned());
+        return matched_hold_rule(&cmd, hold);
+    }
+    None
 }
 
 fn extract_edit_paths(detail: &str) -> Vec<String> {
@@ -1167,6 +1198,25 @@ mod tests {
     fn eval_bash(cmd: &str) -> Decision {
         let detail = json!({ "command": cmd }).to_string();
         eval("Bash", &detail)
+    }
+
+    fn held_in_test(tool: &str, detail: &str) -> Option<String> {
+        held_with(tool, detail, &default_hold(), Some(test_home()))
+    }
+
+    #[test]
+    fn held_catches_hold_rules_and_comos_edits_only() {
+        let push = json!({ "command": "git push origin main" }).to_string();
+        let why = held_in_test("Bash", &push).expect("held");
+        assert!(why.starts_with("matched hold rule:"), "{why}");
+        let msg = json!({ "command": "git commit -m \"do not git push yet\"" }).to_string();
+        assert_eq!(held_in_test("Bash", &msg), None);
+        let inside = json!({ "file_path": "src/lib.rs", "new_string": "x" }).to_string();
+        assert_eq!(held_in_test("Edit", &inside), None);
+        let comos = json!({ "file_path": "/Users/tester/.comos/config.toml", "new_string": "x" })
+            .to_string();
+        let why = held_in_test("Edit", &comos).expect("held");
+        assert!(why.starts_with("path targets ~/.comos:"), "{why}");
     }
 
     fn assert_allow(d: Decision) {

@@ -390,7 +390,7 @@ async fn workers_belong_to_their_supervisor_and_an_exited_worker_takes_no_tasks(
         .client
         .call(
             "spawn",
-            json!({ "as": a.name, "kind": "pi", "tier": "fast" }),
+            json!({ "as": a.name, "kind": "pi", "tier": "fast", "allow_default_model": true }),
         )
         .await
         .expect("spawn");

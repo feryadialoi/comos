@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::ops::{Deref, DerefMut};
 
-use comos_proto::{BudgetWindow, Limits};
+use comos_proto::{BudgetWindow, Limits, Permissions};
 use comos_workers::{Command, Event, Mcp, Outcome, Spec, Usage};
 use serde::Serialize;
 use tokio::io::AsyncWriteExt;
@@ -211,6 +211,9 @@ pub(super) struct WorkerInfo {
     /// What the CLI says it runs; until it says, the model asked for.
     model: Option<String>,
     effort: Option<String>,
+    /// How its approval requests are answered, and whether `[policy] hold` rules apply to it.
+    permissions: Permissions,
+    hold: bool,
     worktree: Option<String>,
     branch: Option<String>,
     supervisor: String,
@@ -236,6 +239,81 @@ impl WorkerInfo {
     /// The model as an event keeps it, empty for none.
     fn stamp(&self) -> String {
         self.model.clone().unwrap_or_default()
+    }
+
+    fn mode(&self) -> Mode {
+        Mode {
+            permissions: self.permissions,
+            hold: self.hold,
+        }
+    }
+}
+
+/// How a worker's approval requests are answered (DESIGN.md section 9.7): the permission mode,
+/// and whether the `[policy] hold` rules apply under `auto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Mode {
+    pub(super) permissions: Permissions,
+    pub(super) hold: bool,
+}
+
+impl Default for Mode {
+    fn default() -> Self {
+        Mode {
+            permissions: Permissions::default(),
+            hold: true,
+        }
+    }
+}
+
+/// The mode a task runs under, resolved in one place: the task's policy and hold when it has
+/// them, else the worker's.
+fn effective_mode(worker: Mode, task: Option<&comos_store::Task>) -> Mode {
+    let permissions = task
+        .and_then(|t| t.policy.as_deref())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or(worker.permissions);
+    Mode {
+        permissions,
+        hold: task.and_then(|t| t.hold).unwrap_or(worker.hold),
+    }
+}
+
+/// What the approval policy does with a request.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// Allow it now, by this rule.
+    Allow(String),
+    /// Leave it to the approver, with why the policy held it if it did.
+    Ask(Option<String>),
+}
+
+/// Whether a request is allowed at once or goes to the approver, under `mode`.
+fn approval_verdict(
+    mode: Mode,
+    cwd: &std::path::Path,
+    tool: &str,
+    full: &str,
+    hold: &[regex::Regex],
+    allow_tools: &[String],
+    extra: policy::Extra,
+) -> Verdict {
+    match mode.permissions {
+        // Bypass never asks; if it got here, a person is the safest answer.
+        Permissions::Ask | Permissions::Bypass => Verdict::Ask(None),
+        Permissions::Worktree => match policy::decide(cwd, tool, full, hold, allow_tools, extra) {
+            policy::Decision::Allow(rule) => Verdict::Allow(rule),
+            policy::Decision::Ask(why) => Verdict::Ask(Some(why)),
+        },
+        Permissions::Auto => {
+            if allow_tools.iter().any(|t| t == tool) {
+                return Verdict::Allow("allowed_tool".into());
+            }
+            match mode.hold.then(|| policy::held(tool, full, hold)).flatten() {
+                Some(why) => Verdict::Ask(Some(why)),
+                None => Verdict::Allow("auto".into()),
+            }
+        }
     }
 }
 
@@ -299,6 +377,13 @@ pub(super) struct SpawnParams {
     /// Where the worktree's branch starts, as git names a commit (`origin/dev`); a remote's
     /// branch is fetched first. The repository's HEAD without it.
     base: Option<String>,
+    /// How its approval requests are answered; `[policy] default`, else ask, without it.
+    permissions: Option<Permissions>,
+    /// Whether `[policy] hold` rules apply under `auto`; true without it.
+    hold: Option<bool>,
+    /// Run the CLI's own default model when the tier has none for this kind.
+    #[serde(default)]
+    allow_default_model: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -309,6 +394,8 @@ pub(super) struct DispatchParams {
     prompt: String,
     approvals: Option<String>,
     policy: Option<String>,
+    /// Whether `[policy] hold` rules apply to this task under `auto`; the worker's without it.
+    hold: Option<bool>,
     wall_s: Option<u64>,
     check: Option<String>,
     /// Paths outside the worker's directory the worktree policy lets it read, or also write:
@@ -539,7 +626,10 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
                 format!("Answer with comos_approve: request_id {id}, allow true or false.")
             };
             let held = match data["held_by_policy"].as_str() {
-                Some(why) => format!("held by the worktree policy: {why}\n"),
+                Some(why) => format!(
+                    "held by the {} policy: {why}\n",
+                    data["policy"].as_str().unwrap_or("worktree")
+                ),
                 None => String::new(),
             };
             fit(
@@ -1104,6 +1194,29 @@ impl Daemon {
             tier: p.tier,
             model: p.model,
         };
+        // No model for this tier and kind: the CLI's own default would run, often its costliest.
+        let unmapped = self.cfg.model_for(p.kind, &choice).model.is_none();
+        let tier = serde_json::to_value(choice.tier.unwrap_or(self.cfg.defaults.tier))
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let kind = p.kind;
+        if unmapped && !(p.allow_default_model.unwrap_or(false) || self.cfg.tiers.allow_default_model) {
+            return Err(RpcError::app(
+                "no_model_for_tier",
+                format!(
+                    "tier {tier} has no model for {kind} in [tiers.{kind}] of config.toml; pass \
+                     model, map the tier, or allow_default_model: true to run {kind}'s own \
+                     default (often its most costly)"
+                ),
+            ));
+        }
+        let mode = Mode {
+            permissions: p
+                .permissions
+                .unwrap_or_else(|| self.cfg.policy.default.unwrap_or_default()),
+            hold: p.hold.unwrap_or(true),
+        };
         let under = Under::Supervisor(p.caller);
         let base = p.base.filter(|b| !b.trim().is_empty());
         if base.is_some() && !p.worktree {
@@ -1113,20 +1226,26 @@ impl Daemon {
             prepare_base(&repo_root(&cwd)?, base)?;
         }
         let deep = choice.tier == Some(Tier::Deep) && choice.model.is_none();
-        // No model for this tier and kind: the CLI's own default runs, often its costliest.
-        let tier = serde_json::to_value(choice.tier.unwrap_or(self.cfg.defaults.tier))
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
-        let unmapped = self.cfg.model_for(p.kind, &choice).model.is_none();
-        let kind = p.kind;
-        let mut out = to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base)?)?;
+        let mut out =
+            to_value(self.start_worker(p.kind, cwd, choice, under, p.worktree, base, mode)?)?;
         // Said where the choice is made: the tier is most of a worker's cost.
         let mut notes = Vec::new();
         if unmapped {
             notes.push(format!(
                 "tier {tier} has no model for {kind} in [tiers.{kind}] of config.toml, so it runs \
                  {kind}'s own default model, which is often its most costly; tell your user"
+            ));
+        }
+        if mode.permissions == Permissions::Bypass {
+            let never_asks = matches!(kind, AgentKind::Opencode | AgentKind::Pi);
+            notes.push(format!(
+                "bypass: the worker runs with {kind}'s own permission bypass: its tool calls run \
+                 unattended and ComOS keeps no audit of them{}.",
+                if never_asks {
+                    format!(" ({kind} never asks for permission anyway)")
+                } else {
+                    String::new()
+                }
             ));
         }
         if deep {
@@ -1144,6 +1263,7 @@ impl Daemon {
     }
 
     /// Start a new worker: name it, give it a worktree when asked, persist it, launch it.
+    #[allow(clippy::too_many_arguments)]
     fn start_worker(
         self: &Arc<Self>,
         kind: AgentKind,
@@ -1152,6 +1272,7 @@ impl Daemon {
         under: Under,
         worktree: bool,
         base: Option<String>,
+        mode: Mode,
     ) -> Result<WorkerInfo, RpcError> {
         let lineage = match under {
             Under::Supervisor(supervisor) => self.workers().lineage_under(&supervisor),
@@ -1181,6 +1302,8 @@ impl Daemon {
             cwd,
             model: model.model.clone(),
             effort: model.effort.clone(),
+            permissions: mode.permissions,
+            hold: mode.hold,
             supervisor,
             lineage,
             session: None,
@@ -1444,6 +1567,7 @@ impl Daemon {
             cwd: row.cwd.clone().into(),
             model: row.model.clone(),
             effort: row.effort.clone(),
+            bypass: row.permissions == Permissions::Bypass,
             resume,
             mcp: attach.then(|| Mcp {
                 exe: self.exe.clone(),
@@ -1467,6 +1591,8 @@ impl Daemon {
             cwd: row.cwd.clone(),
             model: row.model.clone(),
             effort: row.effort.clone(),
+            permissions: row.permissions,
+            hold: row.hold,
             worktree: row.worktree.clone(),
             branch: row.branch.clone(),
             supervisor: row.supervisor.clone(),
@@ -1606,46 +1732,44 @@ impl Daemon {
                 let task_row = self.store().task(task).ok().flatten();
                 // Why the policy left this one to the supervisor, shown in the mail.
                 let mut held = None;
-                if task_row
-                    .as_ref()
-                    .and_then(|t| t.policy.as_deref())
-                    == Some("worktree")
-                {
-                    let worker_ctx = self
-                        .workers()
-                        .get(name)
-                        .map(|w| (w.info.cwd.clone(), w.commands.clone()));
-                    if let Some((cwd, commands)) = worker_ctx {
-                        // The policy reads the whole request; `detail` is cut for display.
-                        let allow = task_row.as_ref().map(|t| &t.allow);
-                        let extra = policy::Extra {
-                            read: allow.map_or(&[][..], |a| &a.read),
-                            write: allow.map_or(&[][..], |a| &a.write),
-                        };
-                        match policy::decide(
-                            std::path::Path::new(&cwd),
-                            &tool,
-                            &full,
-                            &self.policy_hold,
-                            &self.cfg.policy.allow_tools,
-                            extra,
-                        ) {
-                            policy::Decision::Allow(rule) => {
-                                let _ = commands.send(Command::Answer {
-                                    request,
-                                    allow: true,
-                                    note: None,
-                                });
-                                self.event(
-                                    Some(task),
-                                    name,
-                                    "approval_auto",
-                                    json!({ "tool": tool, "detail": detail, "rule": rule, "cwd": cwd }),
-                                );
-                                return;
-                            }
-                            policy::Decision::Ask(reason) => held = Some(reason),
+                let worker_ctx = self
+                    .workers()
+                    .get(name)
+                    .map(|w| (w.info.cwd.clone(), w.commands.clone(), w.info.mode()));
+                let mut policy_name = Permissions::Ask;
+                if let Some((cwd, commands, worker_mode)) = worker_ctx {
+                    let mode = effective_mode(worker_mode, task_row.as_ref());
+                    policy_name = mode.permissions;
+                    // The policy reads the whole request; `detail` is cut for display.
+                    let allow = task_row.as_ref().map(|t| &t.allow);
+                    let extra = policy::Extra {
+                        read: allow.map_or(&[][..], |a| &a.read),
+                        write: allow.map_or(&[][..], |a| &a.write),
+                    };
+                    match approval_verdict(
+                        mode,
+                        std::path::Path::new(&cwd),
+                        &tool,
+                        &full,
+                        &self.policy_hold,
+                        &self.cfg.policy.allow_tools,
+                        extra,
+                    ) {
+                        Verdict::Allow(rule) => {
+                            let _ = commands.send(Command::Answer {
+                                request,
+                                allow: true,
+                                note: None,
+                            });
+                            self.event(
+                                Some(task),
+                                name,
+                                "approval_auto",
+                                json!({ "tool": tool, "detail": detail, "rule": rule, "cwd": cwd }),
+                            );
+                            return;
                         }
+                        Verdict::Ask(why) => held = why,
                     }
                 }
                 let public = Uuid::now_v7().to_string();
@@ -1677,7 +1801,7 @@ impl Daemon {
                     Some(task),
                     name,
                     "approval_needed",
-                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor, "held_by_policy": held, "cwd": cwd }),
+                    json!({ "request_id": public, "tool": tool, "detail": detail, "approvals": approvals, "supervisor": supervisor, "held_by_policy": held, "policy": policy_name.as_str(), "cwd": cwd }),
                 );
             }
             Event::TurnEnded {
@@ -1952,7 +2076,7 @@ impl Daemon {
     /// under its supervisor, so the next task starts a new session there. Returns the new
     /// worker's name. The old one is stopped; its worktree stays, as the new worker uses it.
     fn fresh_successor(self: &Arc<Self>, caller: &str, old: &str) -> Result<String, RpcError> {
-        let (kind, cwd, choice, lineage) = {
+        let (kind, cwd, choice, lineage, mode) = {
             let workers = self.workers();
             let w = workers
                 .get(old)
@@ -1970,9 +2094,23 @@ impl Daemon {
                     format!("{old} supervises workers: fresh would stop them"),
                 ));
             }
-            (w.info.kind, w.info.cwd.clone(), w.choice.clone(), w.lineage.clone())
+            (
+                w.info.kind,
+                w.info.cwd.clone(),
+                w.choice.clone(),
+                w.lineage.clone(),
+                w.info.mode(),
+            )
         };
-        let info = self.start_worker(kind, cwd, choice, Under::Lineage(lineage), false, None)?;
+        let info = self.start_worker(
+            kind,
+            cwd,
+            choice,
+            Under::Lineage(lineage),
+            false,
+            None,
+            mode,
+        )?;
         self.event(None, old, "replaced", json!({ "by": info.name, "for": caller }));
         self.kill_worker(KillParams {
             caller: caller.to_owned(),
@@ -2095,17 +2233,20 @@ impl Daemon {
                 "approvals must be supervisor or human",
             ));
         }
-        if let Some(policy) = p.policy.as_deref()
-            && policy != "worktree"
-        {
-            return Err(RpcError::invalid_params("policy must be worktree"));
+        match p.policy.as_deref() {
+            None | Some("worktree" | "auto" | "ask") => {}
+            Some("bypass") => {
+                return Err(RpcError::invalid_params(
+                    "policy cannot be bypass: bypass is a mode chosen when the worker is spawned",
+                ));
+            }
+            Some(_) => {
+                return Err(RpcError::invalid_params(
+                    "policy must be worktree, auto or ask",
+                ));
+            }
         }
         let allow = allow_paths(&p.allow_read, &p.allow_write)?;
-        if !allow.is_empty() && p.policy.as_deref() != Some("worktree") {
-            return Err(RpcError::invalid_params(
-                "allow_read and allow_write go with policy worktree",
-            ));
-        }
         let root = {
             let workers = self.workers();
             let w = workers.get(&p.worker).ok_or_else(|| {
@@ -2116,6 +2257,21 @@ impl Daemon {
                 return Err(RpcError::app(
                     "worker_exited",
                     format!("{} has exited", p.worker),
+                ));
+            }
+            // The task's own policy, else the worker's mode, as its approvals will be judged.
+            let worker_mode = w.info.mode();
+            let mode = match p.policy.as_deref().and_then(|s| s.parse().ok()) {
+                Some(permissions) => Mode {
+                    permissions,
+                    ..worker_mode
+                },
+                None => worker_mode,
+            };
+            if !allow.is_empty() && mode.permissions != Permissions::Worktree {
+                return Err(RpcError::invalid_params(
+                    "allow_read and allow_write go with the worktree policy: the worker's, or \
+                     policy worktree on the dispatch",
                 ));
             }
             w.info.root.clone()
@@ -2129,6 +2285,7 @@ impl Daemon {
             prompt: p.prompt.clone(),
             approvals,
             policy: p.policy.clone(),
+            hold: p.hold,
             state: "queued".into(),
             result: None,
             usage: None,
@@ -2553,7 +2710,7 @@ impl Daemon {
                 format!("task {} is being handed over already", old.id),
             ));
         }
-        let (old_kind, old_cwd, choice, lineage) = {
+        let (old_kind, old_cwd, choice, lineage, mode) = {
             let workers = self.workers();
             let w = workers.get(&old.worker).ok_or_else(|| {
                 RpcError::app("unknown_worker", format!("no worker {}", old.worker))
@@ -2563,6 +2720,7 @@ impl Daemon {
                 w.info.cwd.clone(),
                 w.choice.clone(),
                 w.lineage.clone(),
+                w.info.mode(),
             )
         };
         let (worker, supervisor, root) = match p.to.parse::<AgentKind>() {
@@ -2574,7 +2732,8 @@ impl Daemon {
                     ModelChoice::default()
                 };
                 let under = Under::Lineage(lineage);
-                let info = self.start_worker(kind, old_cwd.clone(), choice, under, false, None)?;
+                let info =
+                    self.start_worker(kind, old_cwd.clone(), choice, under, false, None, mode)?;
                 (info.name, info.supervisor, info.root)
             }
             Err(_) => {
@@ -2616,6 +2775,7 @@ impl Daemon {
             prompt: old.prompt.clone(),
             approvals: old.approvals.clone(),
             policy: old.policy.clone(),
+            hold: old.hold,
             state: "queued".into(),
             result: None,
             usage: None,
@@ -2822,7 +2982,15 @@ mod tests {
             model: Some(model.into()),
         };
         let under = Under::Supervisor(supervisor.into());
-        d.start_worker(AgentKind::Claude, cwd.into(), choice, under, worktree, None)
+        d.start_worker(
+            AgentKind::Claude,
+            cwd.into(),
+            choice,
+            under,
+            worktree,
+            None,
+            Mode::default(),
+        )
             .map(|w| w.name)
     }
 
@@ -2842,6 +3010,8 @@ mod tests {
                 cwd: "/w".into(),
                 model: Some(model.into()),
                 effort: None,
+                permissions: Permissions::default(),
+                hold: true,
                 worktree: None,
                 branch: None,
                 supervisor: HUMAN.into(),
@@ -2902,6 +3072,7 @@ mod tests {
             prompt: "p".into(),
             approvals: "supervisor".into(),
             policy: None,
+            hold: None,
             state: "running".into(),
             result: None,
             usage: None,
@@ -3289,6 +3460,8 @@ mod tests {
             cwd: "/w".into(),
             model: None,
             effort: None,
+            permissions: Permissions::default(),
+            hold: true,
             supervisor: supervisor.into(),
             lineage: lineage.iter().map(|s| s.to_string()).collect(),
             session: None,
@@ -3364,5 +3537,70 @@ mod tests {
     fn a_worker_in_a_comos_worktree_is_named_after_the_repo() {
         assert_eq!(super::project_of("/w/e2e/.comos/worktrees/pi.e2e.w1"), "e2e");
         assert_eq!(super::project_of("/w/e2e"), "e2e");
+    }
+
+    fn task_with(policy: Option<&str>, hold: Option<bool>) -> comos_store::Task {
+        let now = OffsetDateTime::now_utc();
+        comos_store::Task {
+            id: Uuid::now_v7(),
+            worker: "w".into(),
+            supervisor: HUMAN.into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            policy: policy.map(str::to_owned),
+            hold,
+            state: "queued".into(),
+            result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
+            allow: Default::default(),
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn effective_mode_takes_the_task_over_the_worker() {
+        use super::{Mode, Permissions, effective_mode};
+        let worker = Mode { permissions: Permissions::Auto, hold: false };
+        assert_eq!(effective_mode(worker, None), worker);
+        let plain = task_with(None, None);
+        assert_eq!(effective_mode(worker, Some(&plain)), worker);
+        let policy = task_with(Some("worktree"), None);
+        let got = effective_mode(worker, Some(&policy));
+        assert_eq!((got.permissions, got.hold), (Permissions::Worktree, false));
+        let hold = task_with(None, Some(true));
+        let got = effective_mode(worker, Some(&hold));
+        assert_eq!((got.permissions, got.hold), (Permissions::Auto, true));
+    }
+
+    #[test]
+    fn auto_allows_all_but_what_is_held() {
+        use super::{Mode, Permissions, Verdict, approval_verdict};
+        let hold = policy::compile_hold(&["\\bgit\\s+push\\b".to_owned()]).expect("rules");
+        let allow_tools = vec!["mcp__x__tool".to_owned()];
+        let decide = |permissions: Permissions, hold_on: bool, tool: &str, detail: &str| {
+            approval_verdict(
+                Mode { permissions, hold: hold_on },
+                std::path::Path::new("/w"),
+                tool,
+                detail,
+                &hold,
+                &allow_tools,
+                policy::Extra::default(),
+            )
+        };
+        let auto = |hold_on: bool, tool: &str, detail: &str| {
+            decide(Permissions::Auto, hold_on, tool, detail)
+        };
+        let push = serde_json::json!({ "command": "git push origin x" }).to_string();
+        let build = serde_json::json!({ "command": "cargo build" }).to_string();
+        assert_eq!(auto(true, "Bash", &build), Verdict::Allow("auto".into()));
+        assert!(matches!(auto(true, "Bash", &push), Verdict::Ask(Some(why)) if why.contains("git")));
+        assert_eq!(auto(false, "Bash", &push), Verdict::Allow("auto".into()));
+        assert_eq!(auto(true, "mcp__x__tool", &push), Verdict::Allow("allowed_tool".into()));
+        assert_eq!(decide(Permissions::Ask, true, "Bash", &build), Verdict::Ask(None));
     }
 }
