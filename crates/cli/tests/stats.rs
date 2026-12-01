@@ -82,7 +82,7 @@ impl Home {
             path.display().to_string()
         };
         let config = format!(
-            "[limits]\nmax_workers = 2\n\n[programs]\ncodex = \"{}\"\nagy = \"/usr/bin/false\"\n\
+            "[tiers]\nallow_default_model = true\n[limits]\nmax_workers = 2\n\n[programs]\ncodex = \"{}\"\nagy = \"/usr/bin/false\"\n\
              pi = \"{}\"\nclaude = \"{}\"\n",
             script("woken.sh", WOKEN),
             script("worker.sh", WORKER),

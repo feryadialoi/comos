@@ -38,7 +38,7 @@ fn cli_dispatch_validates_policy_flag() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
             sleeper.display()
         ),
     )
@@ -97,7 +97,7 @@ fn cli_dispatch_validates_policy_flag() {
         (&["--policy", "worktree", "--allow-read", "rel/dir"][..], "must be an absolute path"),
         (&["--policy", "worktree", "--allow-write", "/"][..], "must be an absolute path"),
         (&["--policy", "worktree", "--allow-read", "/a/../b"][..], "must not climb"),
-        (&["--allow-read", "/shared"][..], "go with policy worktree"),
+        (&["--allow-read", "/shared"][..], "go with the worktree policy"),
     ] {
         let mut all = vec!["dispatch", worker.as_str(), "hi"];
         all.extend_from_slice(args);
@@ -163,7 +163,7 @@ fn a_path_the_supervisor_allowed_is_answered_by_the_policy() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
             script.display()
         ),
     )

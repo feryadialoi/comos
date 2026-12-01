@@ -53,7 +53,7 @@ impl Daemon {
         let cwd = base.join("proj");
         std::fs::create_dir_all(&home).expect("create home");
         std::fs::create_dir_all(&cwd).expect("create cwd");
-        let mut text = format!("[wake]\nenabled = false\n\n{config}\n[programs]\n");
+        let mut text = format!("[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n\n{config}\n[programs]\n");
         for (kind, body) in programs {
             let path = base.join(format!("{kind}.sh"));
             std::fs::write(&path, body).expect("write script");

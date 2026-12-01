@@ -51,10 +51,12 @@ fn check(r: &Value, rounds: u64) {
     // characters before it was tightened.
     let list = &r["tools_list"];
     assert_eq!(list["tools"].as_u64(), Some(18), "{r}");
-    assert!(list["description_chars"].as_u64() < Some(2600), "{r}");
+    // 2600 and 7200 until spawn took permissions, hold and allow_default_model and dispatch
+    // took hold (DESIGN.md section 16.14): 2643 and 7504 with them.
+    assert!(list["description_chars"].as_u64() < Some(2700), "{r}");
     // The bytes grew with the ComOS protocol's parameters (DESIGN.md section 5); the
     // description characters above did not.
-    assert!(list["bytes"].as_u64() < Some(7200), "{r}");
+    assert!(list["bytes"].as_u64() < Some(7600), "{r}");
     // Budgets (DESIGN.md section 16.8). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");
