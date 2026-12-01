@@ -1268,7 +1268,8 @@ Limits:
   glob for the form.
 - Unquoted heredoc bodies (`<<EOF`) do run substitutions in a real shell but are not scanned,
   as before.
-- agy's MCP request shape is not verified against a live run.
+- agy's MCP request was checked live on 2026-12-01: the tool is `MCP Tool <tool>` and the detail
+  carries `ServerName` and `ToolName`, so field names are matched without regard to case.
 
 ### 16.14 Supervising without watching (2026-12-01)
 
@@ -1398,3 +1399,10 @@ codex, Google for agy; for opencode and pi taken from the model prefix; `unknown
 none) and `COMOS_MODEL` (the resolved model, or `default`). `comos remark` prints
 `remark: (<provider> - <model>)` from them, reads no daemon, and exits non-zero with a message on
 stderr when they are not set, that is, outside a worker.
+
+**A model agy does not offer (2026-12-01).** agy answers `session/set_model` with `{}` even for a
+model id it does not have, and keeps running its default (`gemini-4-neon-high`, its costliest). A
+live check showed it with a tier mapped to `gemini-3.8-flash-low`, an id `agy models` no longer
+lists. `session/new` and `session/load` list `models.availableModels`; when the model asked for is
+not among them, the worker reports the model it really runs and a `note` event names the model,
+what agy offers and what runs.
