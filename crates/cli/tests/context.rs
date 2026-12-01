@@ -57,8 +57,12 @@ fn a_heavy_worker_warns_and_fresh_starts_a_new_session_in_its_directory() {
     let note = deep["note"].as_str().expect("a note on deep");
     assert!(note.contains("5x standard") && note.contains("design"), "{deep}");
     sup.tool("comos_kill", json!({ "worker": deep["name"] }));
-    // A kind whose tier names no model in config: the spawn says it runs the CLI's default.
-    let unmapped = sup.tool("comos_spawn", json!({ "kind": "pi", "cwd": work, "tier": "standard" }));
+    // A kind whose tier names no model in config is refused unless the spawn allows the CLI's
+    // default, and then it says so.
+    let unmapped = sup.tool(
+        "comos_spawn",
+        json!({ "kind": "pi", "cwd": work, "tier": "standard", "allow_default_model": true }),
+    );
     let note = unmapped["note"].as_str().expect("a note on an unmapped tier");
     assert!(note.contains("tier standard has no model for pi in [tiers.pi]"), "{unmapped}");
     sup.tool("comos_kill", json!({ "worker": unmapped["name"] }));

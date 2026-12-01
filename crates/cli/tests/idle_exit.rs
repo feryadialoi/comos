@@ -76,7 +76,7 @@ async fn idle_daemon_stays_up_with_connection_and_exits_after_close() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).expect("home");
-    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    std::fs::write(home.join("config.toml"), "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n").expect("config");
 
     let paths = Paths::new(&home);
     let client = Client::new(paths.clone());
@@ -204,7 +204,7 @@ async fn idle_daemon_stays_up_for_live_worker_and_running_wake() {
         home.join("config.toml"),
         format!(
             // warm_s = 0: the script is a headless CLI only, and this is about a one-shot wake.
-            "[wake]\nwarm_s = 0\n[programs]\npi = \"{s}\"\nclaude = \"{s}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nwarm_s = 0\n[programs]\npi = \"{s}\"\nclaude = \"{s}\"\n",
             s = script.display()
         ),
     )

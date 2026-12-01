@@ -299,6 +299,7 @@ impl Daemon {
                     job.kind,
                     std::path::Path::new(&job.cwd),
                     &self.cfg.workers.mcp,
+                    self.cfg.workers.mcp_allow,
                     &Paths::new(&self.home).worker_mcp(&job.endpoint),
                 )
                 .map(|(plan, _missing)| plan)
@@ -312,6 +313,7 @@ impl Daemon {
                     model: model.model.clone(),
                     effort: model.effort.clone(),
                     resume: job.resume.clone(),
+                    bypass: false,
                     mcp: Some(comos_workers::Mcp {
                         exe: self.exe.clone(),
                         env: vec![

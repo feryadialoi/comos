@@ -57,7 +57,7 @@ fn kill_reaches_worker_process_group() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
             script.display()
         ),
     )
@@ -121,7 +121,7 @@ fn crashed_worker_is_not_restored_after_restart() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
             script.display()
         ),
     )

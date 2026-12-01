@@ -96,7 +96,7 @@ impl Daemon {
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "[wake]\nenabled = false\n\n[limits]\n{limits}\n[programs]\npi = \"{}\"\n\
+                "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n\n[limits]\n{limits}\n[programs]\npi = \"{}\"\n\
                  claude = \"{}\"\n",
                 script("worker.sh", WORKER),
                 script("asker.sh", ASKER),

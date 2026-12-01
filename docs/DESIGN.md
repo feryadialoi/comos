@@ -164,7 +164,9 @@ connected, and applied only to an ask that host was sent.
 - **Fan-out.** `to` may be a list of up to 5: one thread, one ask per target. `comos_wait`
   there returns the replies so far and `waiting_on` (each open ask's target and state); `all:
   true` returns only when every ask is answered or failed (or at the timeout). `comos_ask` with
-  `wait_s` and several targets waits for all.
+  `wait_s` and several targets waits for all. `comos_send` (a tell) takes the same list: one
+  tell and one id per target, each on its own thread (`ids`, in `to` order); an unreachable
+  target is in `failed`, and the call fails only if none was sent.
 - **Structured answers.** An ask with `expects: "json"` (and an optional `shape` hint) tells the
   receiver to answer with `comos_reply` `data`. A woken turn's final text is read as JSON, or its
   last fenced `json` block. A reply with no valid data is still delivered, with `data: null` and
@@ -263,9 +265,9 @@ Message plane (the control tools are in section 9.4):
 |---|---|---|
 | `comos_whoami` | | own endpoint name, kind and project |
 | `comos_peers` | `kind?`, `project?`, `host?` | live and wakeable endpoints, here or on a paired host |
-| `comos_send` | `to`, `text`, `refs?` | message id (`tell`) |
+| `comos_send` | `to` (one or up to 5), `text`, `refs?` | message id, or one per target (`tell`) |
 | `comos_ask` | `to` (one or up to 5), `text`, `thread?`, `refs?`, `expects?`, `shape?`, `deadline_s?`, `tier?`, `model?`, `wait_s?` (max 50) | thread id; with `wait_s` the reply too, or `pending` with `state` |
-| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?` | unread messages (on that thread), or `pending`; on an ask thread `state`, `progress`, `waiting_on` |
+| `comos_wait` | `thread?`, `timeout_s` (max 50), `all?`, `any?` | unread messages (on that thread), or `pending`; `any` returns only the oldest unread message on any thread (task mail of all workers included) with `more` = how many others wait, and cannot be combined with `thread` or `all`; on an ask thread `state`, `progress`, `waiting_on` |
 | `comos_inbox` | | unread messages, marked read |
 | `comos_reply` | `message_id`, `text`, `status?`, `data?`, `refs?` | message id |
 | `comos_progress` | `message_id?`, `text` | nothing; the asker's `comos_wait` shows it |
@@ -286,6 +288,15 @@ Events (the `nudge` RPC):
 - `idle`: the session is idle. Blocks (up to a day) until mail arrives, then returns it, for a
   hook that can start a turn by itself. One watch per endpoint: a newer `idle` or a `busy` ends
   the older one.
+
+`busy`, `stop` and `idle` return only mail that still needs a decision. An `approval_needed`
+tell whose request is no longer open (answered, turn ended, cancelled, killed, restarted) is
+stale: it is marked read and never returned, here or by `comos_inbox` and `comos_wait`. Info is
+collapsed: a worker's `tell` to its own supervisor with no `data.mail` marker, and the
+`resumed` notice, stay unread and come back as `collapsed: [{from, count}]` beside `messages`;
+the hook adds one line per sender (`3 progress updates from <worker> (read with
+comos_inbox)`). Info alone never returns mail, never keeps a `stop` turn going and never ends
+an `idle` watch; `comos_inbox` and `comos_wait` still return it.
 
 ### 8.1 Per agent, as built and checked against each real CLI (phase 5)
 
@@ -348,6 +359,8 @@ request). `crates/workers` drives each CLI's own protocol and maps it to one `Co
 
 Findings from the real runs:
 
+- A `bypass` claude worker is launched with `--dangerously-skip-permissions` instead of
+  `--permission-prompt-tool stdio` (section 16.16).
 - `claude --permission-prompts host` alone denies gated tools without asking; the host only sees
   them with `--permission-prompt-tool stdio`.
 - agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
@@ -357,7 +370,8 @@ Findings from the real runs:
 
 Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
 check (`check`) in place of `done_when`, an approval policy, and handover. Dropped: the
-`turns` budget (`wall_s` bounds a task). Not built: the `worker_default` approvals mode, and the
+`turns` budget (`wall_s` bounds a task). The worker's default approval mode is built as
+`permissions` per worker (section 16.16), replacing the `worker_default` idea. Not built: the
 rule that a supervisor cannot grant more than its own permission mode allows (comosd does not
 know the supervisor's mode).
 
@@ -398,8 +412,13 @@ A dispatch is a task, not a bare message. As stored:
   "approvals": "supervisor",          // supervisor | human
   "policy": "worktree",               // or null: every request goes to the approver
   "check": "cargo test -p comos-store",
+  "done_when": "tests pass and the change is committed",  // or null: appended to the prompt
+  "expects": "json",                  // or null: the worker ends with one JSON object
+  "shape": "{prs:[url], left_out:[str]}",
+  "max_steps": 12,                    // tool calls without a file change before a steer; 0 off
   "state": "done",                    // queued, running, awaiting_approval, checking, done, cancelled, failed
   "result": "final text, or the check's output when it failed",
+  "result_json": null,                // the last JSON object of the final text, when expects is json
   "usage": { "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost_usd": null },
   "handoff": null,                    // the note a cancel with wrap-up left
   "handed_from": null                 // the task this one took over
@@ -422,9 +441,10 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 
 | Tool | Args | Returns |
 |---|---|---|
-| `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?` | the worker |
-| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?`, `approvals?`, `wall_s?` | task id; mail on thread = task id when it ends or needs approval |
-| `comos_status` | `worker?` | state, current task, queue, model, worktree and branch, summed usage |
+| `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?`, `permissions?`, `hold?`, `allow_default_model?` | the worker |
+| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?` (worktree, auto or ask), `hold?`, `approvals?`, `wall_s?`, `done_when?`, `max_steps_without_change?`, `expects?`, `shape?` | task id; mail on thread = task id when it ends or needs approval |
+| `comos_status` | `worker?` | state, current task (with `done_when`), queue, model, permission mode and hold, worktree and branch, summed usage |
+| `comos_result` | `task` | the task without its prompt: state, whole `result`, `result_json`, `done_when`, `handoff`, `usage` |
 | `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, approvals, check, turn end) |
 | `comos_steer` | `task`, `text` | ok; in place for codex and pi, by interrupt for the rest |
 | `comos_approve` | `request_id`, `allow`, `note?` | ok |
@@ -432,7 +452,7 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
 | `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
 
-On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
+On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `result`, `watch`, `events`, `approvals`,
 `approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
 worker (section 10).
 
@@ -445,7 +465,7 @@ vendor string each CLI wants.
 | Tier | For | Claude | Example other kinds |
 |---|---|---|---|
 | `deep` | design, planning, review, hard debugging | `claude-opus-5-5`, effort high | codex `-m <top model>`, agy `--model ... --effort high` |
-| `standard` | normal implementation | `claude-sonnet-5-5` | each kind's default |
+| `standard` | normal implementation | `claude-sonnet-5-5` | agy `gemini-4-carbon-medium`; others as configured |
 | `fast` | search, summarize, format, run tests and report | `claude-haiku-5-5`, effort low | smallest model the kind offers |
 
 Config, `~/.comos/config.toml`:
@@ -466,6 +486,11 @@ tier = "standard"
 
 Rules:
 
+- agy has built-in tiers: fast `gemini-4-hydrogen-low`, standard `gemini-4-carbon-medium`, deep
+  `gemini-4-neon-high` (names from `agy models`; the pricing order is unverified).
+- A spawn whose tier resolves to no model for its kind is refused with an error, since the CLI's
+  own default is often its most expensive model. `allow_default_model: true` on the spawn, or
+  `[tiers] allow_default_model = true` in config, lets it run the CLI's default (section 16.16).
 - An explicit `model` on the call wins over `tier`. `tier` wins over `[defaults]`.
 - The adapter turns the result into that CLI's flags (`--model`, `--effort`, `-m`, `provider/id:thinking`).
   The flag names are from `--help` for claude, agy, pi and codex (`-m`); opencode's model flag is unverified.
@@ -489,7 +514,11 @@ Phase 3 left the supervisor polling: worker events went only to the event log, s
 the worker's name, on thread = the task id. So the phase 5 nudges wake an idle supervisor, and
 `comos_wait` with `thread` set to the task id blocks until that task needs the supervisor. The
 body is one line of state plus the detail (final text, the tool and `request_id`, or the exit
-reason). A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
+reason). The envelope's `data` says what the mail is: `{"mail": "turn_ended" | "approval_needed"
+| "exited"}`, with `request_id` for an approval, and `{"mail": "resumed"}` for the notice that a
+worker came back after a restart. At delivery, an `approval_needed` whose `request_id` is no
+longer an open approval of this daemon is dropped as stale (mail from a paired host cannot be
+checked and is delivered). See section 8. With several workers, `comos_wait` with `any: true` returns the first new message on any thread, one at a time (`more` counts the rest), so no worker's mail waits behind another's thread. A `human` supervisor (the CLI) gets no mail; it gets `[notify]` below.
 
 **Worktree per worker.** `comos_spawn` takes `worktree: true`. The daemon runs
 `git worktree add <repo>/.comos/worktrees/<worker> -b comos/<worker>` from the git repo that holds
@@ -566,13 +595,19 @@ worker in the same directory, or an existing worker name) a task with the origin
 handoff note and the WIP commit, linked by `handed_from`, and kill the old worker when `kill_old`
 is true.
 
-**Approval policy.** `comos_dispatch` takes `policy: "worktree"`. The daemon then answers the
+**Approval policy.** A worker has a permission mode set at spawn (`ask`, `worktree`, `auto` or
+`bypass`, section 16.16), and `comos_dispatch` takes `policy` (`worktree`, `auto` or `ask`) to
+override it for one task. In `auto` the daemon allows every request at once, with the rule
+`auto` in the `approval_auto` event; only `hold` matches still ask, unless `hold` is false. With
+`policy: "worktree"` the daemon answers the
 worker's approvals itself: it allows a file edit inside the worker's directory and a shell command
 that matches no `hold` rule and names no path outside the directory (besides read-only system
-paths); everything else goes to the supervisor as before. `hold` rules are regexes in
-`[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
-`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. They are matched against what the shell
-runs, not the data it carries (section 16.10). The system temp directories (`/tmp`,
+paths); everything else goes to the supervisor as before. Entries of `[policy] hold = [...]`
+are regexes (as before), `cmd:<glob>` or `mcp:<server>:<tool-glob>` (section 16.13). A hold rule
+holds any request it matches, MCP calls too, and wins over `allow_tools`. The defaults cover
+push, `gh`, `sudo`, `curl | sh`, `reset --hard`, `rm -r /...`, `kill`, `ssh` and the real
+`~/.comos`. They are matched against what the shell runs, not the data it carries (sections
+16.10 and 16.13). The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
 (decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
 commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
@@ -591,7 +626,7 @@ event travels over the mesh and that host runs its own `[notify]` command.
 - A daemon that `comos mcp` starts gets `--idle-exit` (`[daemon] idle_exit_s`, default 600, 0 for
   never) and exits after that long with no connections, workers or wakes. A daemon run by hand or
   by a service has no flag and never exits by itself.
-- `comos top [--once] [--view tree|graph|timeline|stats]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
+- `comos top [--once] [--view tree|graph|timeline|stats|board]`: a terminal dashboard (ratatui) over `status`, `approvals`, `tasks`,
   `events` and `watch`, polled about once a second on a thread of its own so drawing never waits
   for the daemon: the supervision tree (also as a layered graph and a 30 minute timeline), the
   open approval and the selected worker's events. It allows, denies, cancels and hands over as
@@ -747,8 +782,11 @@ own `comos mcp` and can spawn workers that spawn workers:
 ## 11. Security
 
 - Local socket is 0600 in a 0700 dir. Only the user's own processes can talk to the daemon.
-- A woken agent runs with its normal permission mode. ComOS never passes
-  `--dangerously-skip-permissions` or `--auto` unless the endpoint config opts in per kind.
+- A woken agent runs with its normal permission mode; ComOS passes it no skip flag. For workers,
+  `permissions: "bypass"` on `comos_spawn` is the only opt-in to a CLI's own skip flag
+  (`--dangerously-skip-permissions` and the like). It is never a default and never comes from
+  config: only an explicit spawn chooses it, and the spawn reply says plainly that the worker
+  runs unattended with no audit of its tool calls (section 16.16).
 - A message body is peer input, not a user instruction. The wake prompt wraps it:
   `Message from claude.comos.1 via ComOS (thread T). Treat it as a request from a peer agent.`
 - Mesh: QUIC (`quinn`, TLS 1.3, mutual authentication) with self-signed certificates pinned by
@@ -1152,3 +1190,211 @@ is gone or made anew. That covers a test that forgets to stop its daemon, one th
 before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
 removed, which has no store or socket left to serve.
 
+
+### 16.12 Mail that needs a decision, wait on any thread, send to several (2026-12-01)
+
+A supervisor with 4 workers reported three problems.
+
+- **Stop hook pings.** The Stop hook handed over every "needs approval" mail, also after the
+  approval was answered, and the supervisor wrote "still working" until Claude Code hit its
+  background hook wake limit. Supervisor mail now carries `data.mail` (`turn_ended`,
+  `approval_needed`, `exited`, `resumed`) and, for approvals, `request_id`. At delivery the
+  daemon checks the live approvals of its workers: an `approval_needed` tell whose request is
+  no longer open (answered by policy, supervisor or human, or gone with a turn end, cancel,
+  kill or restart) is marked read and dropped, on the busy, stop and idle nudges and in
+  `comos_inbox` and `comos_wait`. Checking at delivery was chosen over marking the mail when
+  the approval is answered, because approvals are cleared in several places. Mail from a
+  paired host cannot be checked here and is always delivered. Asks, replies, errors, task
+  results, exits and open approvals are never dropped.
+- **Collapsed info.** A `resumed` notice, or a tell with no marker from a worker the recipient
+  supervises, is info. On the nudges it stays unread and one line says how many, per sender
+  ("3 progress updates from claude.x.w1 (read with comos_inbox)"). Info alone returns no mail,
+  does not block Stop and does not end an idle watch; `comos_inbox` and `comos_wait` return it.
+- **`comos_wait` with `any: true`** returns the oldest unread message on any thread (task mail
+  from all workers too), with its thread id, and `more` counts the rest. It cannot be combined
+  with `thread` or `all`. There is no `comos wait` CLI command, so no `--any`.
+- **`comos_send`** takes up to 5 targets as a list or comma-separated, like `comos_ask`. Each
+  tell has its own id (`ids`, in the order of `to`); a target that cannot be reached is in
+  `failed`.
+### 16.13 Hold rules read commands, not text (2026-12-01)
+
+User feedback 2026-12-01: regex rules matched `kubectl` and `main` inside a PR description,
+held harmless steps and stalled agy's PR creation for minutes. agy sends one `CommandLine`
+string with heredocs mixed in, e.g. `gh pr create --body "$(cat <<'EOF' ... EOF)"`. The quoted
+body kept a `$(`, so the whole word was scanned as shell text.
+
+Each request is now parsed.
+
+- Shell becomes a list of commands, each with `argv` (the words after quote removal; heredoc
+  bodies and quoted data stay single elements and are never scanned), `env` (leading
+  `VAR=value`) and `heredoc` (a body it reads). Commands split on `;`, `&&`, `||`, `|`, `&`,
+  newlines and parentheses; redirections are dropped from argv.
+- Command substitutions (`$(...)` and backquotes, not inside single quotes, not escaped) are
+  parsed as commands of their own. So are the scripts of `sh -c` / `bash -lc`, `eval`, and a
+  heredoc fed to a shell.
+- MCP calls give `{server, tool}`: claude `mcp__<server>__<tool>` (split at the first `__`
+  after the prefix), an ACP title `<tool> (<server> MCP Server)`, codex `mcpToolCall` with
+  `server` and `tool` fields. File calls give their paths.
+
+Rule forms in `[policy] hold` (still a list of strings):
+
+- A regex (unchanged), now matched against text built from the parsed commands with data left
+  out.
+- `cmd:<glob>`, matched against each command's argv joined by single spaces. `*` is any run of
+  characters and the glob must match the whole string. It is also tried with argv[0] as its
+  basename and with wrappers (`sudo`, `env`, `timeout <n>`, `nohup`, `time`, `nice`, `xargs`,
+  `command`, `exec`) stripped. Examples: `cmd:git push * main`, `cmd:git push --force*`,
+  `cmd:kubectl *`.
+- `mcp:<server-glob>:<tool-glob>`. Examples: `mcp:bitbucket:merge_pull_request`,
+  `mcp:slack:send_*`.
+
+Decision: no `bitbucket:merge_pull_request` shorthand. An entry without a prefix stays a regex,
+because a regex like `HEAD:main` (a refspec) has one colon and no spaces and would silently
+change meaning. A regex that must start with `cmd:` or `mcp:` can be written `cm[d]:` or
+`mc[p]:`. A bad pattern (bad regex, `mcp:` without a tool part) fails daemon start naming the
+pattern.
+
+There is one hold check, `policy::held(tool, detail, hold)`, used by the worktree policy and
+by any other policy mode. Hold rules win over `allow_tools`. A shell command that cannot be
+read whole (cut short) is held.
+
+`comos approvals --json` and the `approvals` RPC carry `parsed`: `{kind:"shell",
+commands:[{argv:[...]}]}`, `{kind:"mcp", server, tool}`, `{kind:"file", paths:[...]}` or
+`{kind:"other"}`, so an external approver can filter on structure.
+
+Limits:
+
+- `cmd:git push * main` does not match `git -C x push origin main` or `HEAD:main`. Write the
+  glob for the form.
+- Unquoted heredoc bodies (`<<EOF`) do run substitutions in a real shell but are not scanned,
+  as before.
+- agy's MCP request shape is not verified against a live run.
+
+### 16.14 Supervising without watching (2026-12-01)
+
+User feedback 2026-12-01: an agy worker spent about 15 minutes reading history without editing a
+file, and nothing told the supervisor. Final reports were cut at 2,000 characters in the task-end
+mail, so the supervisor needed `comos_watch` and read a 53KB file of events to get the text. A
+claude worker sat waiting for a background job (`validate.sh`) after it had reported, because
+Claude Code keeps the task open while a background job runs (section 9.8).
+
+- `dispatch` takes `done_when`: appended to the prompt as "You are done when: ...; end your turn
+  with a final report once it holds", stored on the task and shown in `comos_status` (the worker's
+  current task) and in tasks.
+- `max_steps_without_change` (`[workers] max_steps_without_change`, default 0, off; absent on a
+  dispatch takes the default, 0 turns it off for that task): after N tool calls in the task
+  without a file change the daemon steers the worker once ("You have taken N steps without
+  changing a file. Stop researching and make the change now, or end your turn and report what
+  blocks you.") and mails the supervisor, as a `stalled` event. At 2N it mails again, with no
+  second steer; after a file change the count starts over, and a later stretch only mails. A
+  file change is judged from the `tool` event (`steps.rs`): an edit tool by name (Edit, Write,
+  MultiEdit, apply_patch, a codex file change, an ACP title starting with one), an input that
+  carries content to write (`content`, `new_string`, `patch` and the like), or a shell command
+  that commits or writes (`git commit`, `git apply`, `sed -i`, `tee`, `mv`, `cp`, `rm`, `mkdir`,
+  `touch`, `cargo fmt`, a `>` or `>>` redirect other than to `/dev/null` or `2>`). Reads such as
+  `cat`, `rg`, `git log` and `git diff` are steps. It is a heuristic: a script that writes files
+  through an interpreter counts as a step.
+- `expects: "json"` with `shape` (a short description or JSON text): the worker is told to end
+  with exactly one JSON object of that shape in a ```json block. At turn end the daemon parses
+  the last JSON object of the final text into `result_json`. The task-end mail carries it uncut;
+  when parsing fails the task still ends with its outcome and the mail says the JSON was missing
+  or invalid.
+- `comos_result <task>` (daemon method `result`, `comos result <task> [--json]`) returns the task
+  without its prompt: state, the whole final text, `result_json`, `done_when`, `handoff` and
+  `usage`. It is a method of its own, not a `full` flag on status or tasks, because status lists
+  workers, not task text, and one task's text is what a supervisor needs. A cut task-end mail now
+  points at `comos_result <task>` instead of `comos_watch`.
+- `[workers] background_wait_s` (default 300): a claude task whose final text arrived but which
+  waits on background jobs ends after that many seconds. Its background jobs are stopped through
+  the CLI's `stop_task` control request (stream-json control protocol; the CLI is never killed),
+  and a note event says so. When a task ends for any reason (done after the wait, cancelled,
+  failed) leftover background jobs are stopped. While the turn is still working, jobs are waited
+  for as before.
+
+### 16.15 Who owns a pull request, and the MCP servers a worker was meant to have (2026-12-01)
+
+Feedback: a review done by one worker went out under another worker's identity, because it was
+posted through that other worker. And Claude and agy workers could not use the Bitbucket or
+Jira MCP tools; they fell back to curl with a token from the environment.
+
+**Ownership board.** A task now carries `repo`, `branch`, `pr` and `role`, stored as columns of
+`tasks` (added by `migrate`) and returned in `tasks`, `status` and `watch` when set.
+
+- `comos_dispatch` and `comos dispatch` take optional `pr` (URL or number) and `role`
+  (`implementer` or `reviewer`; a missing role counts as implementer for the warning).
+- `repo` is the worker's `origin` URL with any credentials removed; `branch` is the worker row's
+  branch, else the checked out one.
+- A dispatch naming a `pr` that an unfinished task of a different worker holds as implementer
+  still succeeds. The reply carries `warning: "PR <x> is owned by <worker> (implementer, task
+  <id>)"` and an `ownership_warning` event is recorded on the new task. It is never a refusal.
+- `comos top --view board` (key `b`): a table of task, worker, repo, branch, PR, role, state and
+  age of the last change. A PR held as implementer by two workers is highlighted.
+
+**Workers without the user's MCP tools.** Confirmed in the code:
+
+- A kept server of `[workers] mcp` is looked up for claude only in `~/.claude.json`: the user
+  scope and the local scope of the cwd or its nearest ancestor. Project `.mcp.json` files, plugin
+  servers and claude.ai connectors were not read. claude.ai connectors (listed by claude under
+  `claudeAiMcpEverConnected`, names like `claude.ai Atlassian`) belong to the account and cannot
+  be passed to a headless `claude -p --mcp-config`; with `--strict-mcp-config` they never start.
+- `--allowedTools` held only `mcp__comos`, so every tool of a kept server is a `can_use_tool`
+  request. The worktree policy answers only file and shell tools and returns "tool X is not
+  covered by worktree policy", so the request waits for the supervisor (or the human).
+- `missing` (names `[workers] mcp` lists that the config does not have) only became a `note`
+  event, never part of the spawn reply.
+
+Changed: claude now also reads `.mcp.json` from the cwd and every ancestor (user scope, then
+those files with the nearest winning, then local scope). The spawn reply's `note` says, for each
+requested name not given to the worker, why (connector, plugin, or not in any scope), and, when
+servers were kept, that their calls arrive as `mcp__<server>__...` approval requests. New
+`[workers] mcp_allow = true` (default false) adds `--allowedTools mcp__<server>` for each kept
+claude server, so their tools run without asking; `[policy] allow_tools` still allows single
+tools. A name that is only a claude.ai connector (here `Atlassian`; `bitbucket` is in no config
+on this machine) has to be added as a local server (`claude mcp add`) before a worker can have it.
+
+Not verified against a real claude: that `-p` takes `.mcp.json` servers through `--mcp-config`
+without a trust prompt, and that `--allowedTools mcp__<server>` allows a whole server under
+`--permission-prompt-tool stdio`. That the approval wait is what made the servers look unusable
+is a hypothesis; it was not reproduced.
+
+### 16.16 Permission modes per worker, agy tiers and worker identity (2026-12-01)
+
+**Permission modes.** `comos_spawn` takes `permissions`: `ask`, `worktree`, `auto` or `bypass`.
+Absent, it is config `[policy] default` (for example `default = "auto"`), and when that is unset,
+`ask`, as before. `hold` (default true) goes with it. Mode and hold are stored on the worker
+row, so they survive a daemon restart, a `fresh` successor and a handover, and `comos_status`
+shows both.
+
+- `ask`: every request goes to the approver.
+- `worktree`: the policy of section 9.7: edits in the worker's directory and safe shell commands
+  are allowed, the rest asks.
+- `auto`: the daemon allows every request at once (`approval_auto`, rule `auto`), but for what
+  hold keeps for the supervisor (below).
+- `bypass`: the CLI is launched with its own skip flag, so nothing reaches comosd: claude
+  `--dangerously-skip-permissions`, `agy acp --dangerously-skip-permissions`, codex
+  `approvalPolicy: "never"` with `sandbox: "danger-full-access"`. opencode and pi never ask. The
+  worker runs unattended and its tool calls are not audited. It is never a default and never
+  comes from config; the spawn reply says so in a `note`.
+
+Resolution for one request, in one place (`effective_mode` in `control.rs`): the effective mode
+is the task's `policy` if set, else the worker's; `hold` is the task's if given, else the
+worker's. Under `auto` with hold true, a request that `policy::held` holds (section 16.13), or
+that writes under the real `~/.comos` by an edit or a shell path (a redirect target is not in
+the text hold rules read), still goes to the supervisor; with hold false `auto` allows
+everything. Hold rules win over `allow_tools` here as under `worktree`, which always applies
+its hold rules whatever `hold` says. `allow_read` and `allow_write` apply when the effective mode is
+`worktree`. `comos spawn` has `--permissions`, `--bypass` (the same as `--permissions bypass`),
+`--no-hold` and `--allow-default-model`; `comos dispatch` has `--policy` and `--no-hold`.
+
+**agy tiers and the refusal.** agy now has built-in tiers: fast `gemini-4-hydrogen-low`,
+standard `gemini-4-carbon-medium`, deep `gemini-4-neon-high`. The names come from `agy models`:
+Neon is the costliest by the user's notes and Hydrogen reads as the light line; the pricing is
+unverified. A spawn whose tier resolves to no model for its kind is refused with an error,
+unless it passes `allow_default_model: true` or config has `[tiers] allow_default_model = true`.
+An explicit `model` always works.
+
+**Worker identity.** Each worker process gets `COMOS_PROVIDER` (Anthropic for claude, OpenAI for
+codex, Google for agy; for opencode and pi taken from the model prefix; `unknown` when there is
+none) and `COMOS_MODEL` (the resolved model, or `default`). `comos remark` prints
+`remark: (<provider> - <model>)` from them, reads no daemon, and exits non-zero with a message on
+stderr when they are not set, that is, outside a worker.

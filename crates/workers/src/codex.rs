@@ -10,7 +10,9 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
+use crate::{
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -23,6 +25,7 @@ enum Pending {
 pub struct Codex {
     cwd: String,
     model: Option<String>,
+    bypass: bool,
     resume: Option<String>,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
@@ -49,6 +52,7 @@ impl Codex {
         Codex {
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
+            bypass: spec.bypass,
             resume: spec.resume.clone(),
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
@@ -236,13 +240,25 @@ impl Protocol for Codex {
                             "approvalPolicy": "untrusted",
                             "sandbox": "workspace-write",
                         });
+                        if self.bypass {
+                            p["approvalPolicy"] = json!("never");
+                            p["sandbox"] = json!("danger-full-access");
+                        }
                         if let Some(m) = &self.model {
                             p["model"] = json!(m);
                         }
                         if let Some(thread) = &self.resume {
                             self.request(
                                 "thread/resume",
-                                json!({"threadId": thread}),
+                                if self.bypass {
+                                    json!({
+                                        "threadId": thread,
+                                        "approvalPolicy": "never",
+                                        "sandbox": "danger-full-access",
+                                    })
+                                } else {
+                                    json!({"threadId": thread})
+                                },
                                 Pending::ThreadStart,
                                 out,
                             );
@@ -366,7 +382,9 @@ impl Protocol for Codex {
                     && let Some(t) = str_at(&msg, "/params/item/text")
                 {
                     if !t.trim().is_empty() {
-                        out.event(Event::Said { text: t.trim().to_owned() });
+                        out.event(Event::Said {
+                            text: t.trim().to_owned(),
+                        });
                     }
                     self.turn.text = t.to_owned();
                 }
@@ -401,6 +419,7 @@ impl Protocol for Codex {
         }
         match cmd {
             Command::Prompt(t) => self.start_turn(t, out),
+            Command::StopBackground => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.interrupt(out);
@@ -448,6 +467,24 @@ mod tests {
             Step::Line(json!({ "id": 1, "result": { "userAgent": "x" } })),
             Step::Line(json!({ "id": 2, "result": { "thread": { "id": "T1" } } })),
         ]
+    }
+
+    #[test]
+    fn bypass_starts_and_resumes_a_thread_without_approvals_or_sandbox() {
+        let s = crate::Spec {
+            bypass: true,
+            ..spec(AgentKind::Codex)
+        };
+        let (writes, _) = run(&mut Codex::new(&s), ready());
+        assert_eq!(writes[2]["params"]["approvalPolicy"], json!("never"));
+        assert_eq!(writes[2]["params"]["sandbox"], json!("danger-full-access"));
+        let s = crate::Spec {
+            resume: Some("T0".into()),
+            ..s
+        };
+        let (writes, _) = run(&mut Codex::new(&s), ready());
+        assert_eq!(writes[2]["method"], json!("thread/resume"));
+        assert_eq!(writes[2]["params"]["approvalPolicy"], json!("never"));
     }
 
     #[test]
@@ -517,13 +554,17 @@ mod tests {
             events
                 .into_iter()
                 .find_map(|e| match e {
-                    Event::ApprovalNeeded { tool, detail, full, .. } => Some((tool, detail, full)),
+                    Event::ApprovalNeeded {
+                        tool, detail, full, ..
+                    } => Some((tool, detail, full)),
                     _ => None,
                 })
                 .expect("an approval")
         };
-        let (tool, detail, full) =
-            approval(vec![Step::Line(started.clone()), Step::Line(request.clone())]);
+        let (tool, detail, full) = approval(vec![
+            Step::Line(started.clone()),
+            Step::Line(request.clone()),
+        ]);
         assert_eq!(tool, "fileChange");
         assert_eq!(
             detail,
@@ -531,9 +572,18 @@ mod tests {
         );
         // The whole request has the diffs as well.
         let full: Value = serde_json::from_str(&full).expect("json");
-        assert_eq!(full["changes"][0]["path"], json!("/tmp/comos-w1/cx/cxproj/a.txt"));
-        assert_eq!(full["changes"][0]["diff"], json!("@@ -1 +1 @@\n-hello\n+goodbye\n"));
-        assert_eq!(full["changes"][1]["path"], json!("/tmp/comos-w1/cx/outside/b.txt"));
+        assert_eq!(
+            full["changes"][0]["path"],
+            json!("/tmp/comos-w1/cx/cxproj/a.txt")
+        );
+        assert_eq!(
+            full["changes"][0]["diff"],
+            json!("@@ -1 +1 @@\n-hello\n+goodbye\n")
+        );
+        assert_eq!(
+            full["changes"][1]["path"],
+            json!("/tmp/comos-w1/cx/outside/b.txt")
+        );
 
         // A move names where the file goes, and a reason or grant root that is given stays.
         let moved = json!({ "method": "item/started", "params": { "item": { "type": "fileChange", "id": "i1",
@@ -548,7 +598,10 @@ mod tests {
 
         // Without the item, the request is shown as before: its reason.
         let (_, detail, full) = approval(vec![Step::Line(asks)]);
-        assert_eq!((detail.as_str(), full.as_str()), ("outside the workspace", "outside the workspace"));
+        assert_eq!(
+            (detail.as_str(), full.as_str()),
+            ("outside the workspace", "outside the workspace")
+        );
     }
 
     #[test]

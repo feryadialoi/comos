@@ -122,8 +122,8 @@ In any agent session, ask in plain words ("ask codex to review this diff") or us
 | Tool | Does |
 |---|---|
 | `comos_ask` | ask one agent or up to 5 at once; returns a thread, or with `wait_s` the reply in the same call |
-| `comos_wait` | wait for replies on a thread (with where each open ask is), or for any new mail |
-| `comos_send` | tell, with no reply expected |
+| `comos_wait` | wait for replies on a thread (with where each open ask is), or for any new mail (`any`: the oldest one, from any thread, with `more` counting the rest) |
+| `comos_send` | tell, with no reply expected; `to` may be up to 5 targets |
 | `comos_reply` | answer an ask, or say no with status `declined` or `busy` |
 | `comos_progress` | while answering a long ask, one line on how far you are |
 | `comos_inbox` | read mail now |
@@ -255,9 +255,16 @@ your CLI's own MCP config names them:
 mcp = ["memoryos"]
 ```
 
-This is complete for claude (plugin servers and claude.ai connectors are left out too), and for
+This is complete for claude (plugin servers and claude.ai connectors are left out too, and
+cannot be named: they live on the account, not in a file a headless worker can be given), and for
 codex and opencode as far as the servers are in their config files. pi can only hide the other
-servers' tools, and agy starts all of yours.
+servers' tools, and agy starts all of yours. For claude the servers are found in `.claude.json`
+(user scope, and the project's local scope) and in `.mcp.json` of the worker's directory and
+those above it. A name that is not found is reported in the `note` of the spawn reply, with why.
+
+A kept server's tool calls arrive as approval requests named `mcp__<server>__<tool>`. Allow them
+by name with `[policy] allow_tools`, or set `mcp_allow = true` under `[workers]` to let claude
+call every tool of the kept servers without asking (default false).
 
 A supervisor controls every worker below it, not only the ones it spawned itself: if your worker's
 worker spawned another, you can watch, steer, approve and kill that one too. A worker cannot
@@ -269,6 +276,7 @@ From the terminal, as the human supervisor:
 comos spawn --kind pi --tier fast --worktree --base origin/dev   # -> pi.myproject.w1
 comos dispatch pi.myproject.w1 "add tests for parse()" --check "cargo test" --policy worktree
 comos dispatch pi.myproject.w1 "fix the lint" --fresh    # a new session in its directory
+comos dispatch pi.myproject.w1 "review it" --pr 12 --role reviewer   # warns if another worker implements PR 12
 comos run -- cargo test                                  # pass or fail and the failing lines
 comos events --follow                                    # every worker, live
 comos top                                                # the live dashboard
@@ -333,6 +341,7 @@ g graph · w tree · t timeline · s stats · f focus  ←↑↓→ · enter det
 |---|---|
 | `w`, `g`, `t` | the tree; the same hierarchy as a graph of cards (solid arrows supervise, dotted ones hand over); the last 30 minutes of each worker |
 | `s` | the stats of the last hour, a card for each part of `comos stats` |
+| `b` | the board: a table of the tasks (task, worker, repo, branch, PR, role, state, last change), unfinished first and newest change first; a task whose PR another worker also implements is amber with a mark |
 | arrows | move; in the tree `←` and `→` also collapse and expand, in the graph the space bar does. A collapsed branch sums up its workers, waiting approvals and tokens |
 | `enter` | open or close the selected worker's detail card. When that worker is asking, or the screen cuts or hides the request, show the whole request wrapped over the screen (`enter` or `esc` back); `a` works there once all of the command or path fits |
 | `f`, `esc` | in the tree or graph, focus the supervisor of the selection; show everything again |
@@ -390,7 +399,7 @@ worker or project.
 It acts as `human`, like the other commands. Token totals count input, output and cached tokens,
 and a worker resumed after a daemon restart keeps its total, as in `comos status`. `comos top --once` prints one frame
 without color (at the terminal's width, else `COLUMNS`, else 100) and fails when no daemon
-answers, or when `--focus` names nothing. `--view tree|graph|timeline|stats` picks the view it
+answers, or when `--focus` names nothing. `--view tree|graph|timeline|stats|board` picks the view it
 opens in.
 
 ### comos stats

@@ -131,7 +131,22 @@ enum Cmd {
         /// With --worktree: where its branch starts, such as origin/dev (fetched first).
         #[arg(long, requires = "worktree")]
         base: Option<String>,
+        /// bypass, auto, worktree or ask (default: config [policy] default, else ask). bypass
+        /// runs the CLI with its own skip flag: unattended, no audit.
+        #[arg(long, value_parser = ["bypass", "auto", "worktree", "ask"])]
+        permissions: Option<String>,
+        /// Shorthand for --permissions bypass.
+        #[arg(long, conflicts_with = "permissions")]
+        bypass: bool,
+        /// With auto or worktree: do not ask the supervisor for [policy] hold matches either.
+        #[arg(long)]
+        no_hold: bool,
+        /// Run with the CLI's default model when the tier maps to none (else refused).
+        #[arg(long)]
+        allow_default_model: bool,
     },
+    /// Print this worker's provider and model, from COMOS_PROVIDER and COMOS_MODEL.
+    Remark,
     /// Give a worker (<worker>@<host> on a paired host) a task.
     Dispatch {
         worker: String,
@@ -139,9 +154,12 @@ enum Cmd {
         /// supervisor (default) or human.
         #[arg(long)]
         approvals: Option<String>,
-        /// Automatic approval policy (worktree).
+        /// Automatic approval policy for this task: worktree, auto or ask.
         #[arg(long)]
         policy: Option<String>,
+        /// With auto or worktree: do not ask the supervisor for [policy] hold matches either.
+        #[arg(long)]
+        no_hold: bool,
         #[arg(long)]
         wall_s: Option<u64>,
         /// Shell command to verify the task after a successful turn.
@@ -156,6 +174,24 @@ enum Cmd {
         /// Start the task in a new session: a new worker in this one's directory takes over.
         #[arg(long)]
         fresh: bool,
+        /// Finish condition: the worker ends its turn with a report once it holds.
+        #[arg(long = "done-when", value_name = "TEXT")]
+        done_when: Option<String>,
+        /// Steer the worker and mail the supervisor after N tool calls without a file change.
+        #[arg(long = "max-steps-without-change", value_name = "N")]
+        max_steps_without_change: Option<u64>,
+        /// The worker ends with one JSON object (see --shape): json.
+        #[arg(long, value_name = "FORMAT", value_parser = ["json"])]
+        expects: Option<String>,
+        /// With --expects json: the shape of the object, a description or JSON text.
+        #[arg(long, requires = "expects")]
+        shape: Option<String>,
+        /// The pull request the task is about (URL or number).
+        #[arg(long)]
+        pr: Option<String>,
+        /// implementer or reviewer, on that pull request.
+        #[arg(long)]
+        role: Option<String>,
     },
     /// Workers and their state.
     Status {
@@ -170,6 +206,16 @@ enum Cmd {
         /// On this paired host.
         #[arg(long)]
         host: Option<String>,
+    },
+    /// A task's whole final report, its JSON result and finish condition.
+    Result {
+        task: String,
+        /// The paired host the task runs on.
+        #[arg(long)]
+        host: Option<String>,
+        /// Print the task as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Open permission requests of all workers.
     Approvals {
@@ -198,7 +244,7 @@ enum Cmd {
         /// project.
         #[arg(long)]
         focus: Option<String>,
-        /// The view to open in: tree, graph, timeline or stats.
+        /// The view to open in: tree, graph, timeline, stats or board.
         #[arg(long, value_enum)]
         view: Option<top::state::View>,
     },
@@ -300,6 +346,16 @@ fn main() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Cmd::Remark => match remark(
+            std::env::var("COMOS_PROVIDER").ok().as_deref(),
+            std::env::var("COMOS_MODEL").ok().as_deref(),
+        ) {
+            Ok(line) => {
+                println!("{line}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => fail(e),
+        },
         Cmd::Parse { address } => match address.parse::<Address>() {
             Ok(a) => {
                 println!("{a:?}");
@@ -310,7 +366,11 @@ fn main() -> ExitCode {
         // Reads the local time offset and then builds its own runtime.
         Cmd::Top { once, focus, view } => top::run(once, focus, view),
         // Needs no daemon.
-        Cmd::Run { command, keep, tail } => run::run(command, keep, tail),
+        Cmd::Run {
+            command,
+            keep,
+            tail,
+        } => run::run(command, keep, tail),
         // Uses its own temp home, never $COMOS_HOME.
         Cmd::Bench { rounds, wake, json } => match tokio::runtime::Runtime::new() {
             Ok(rt) => rt.block_on(bench::run(rounds, wake, json)),
@@ -341,6 +401,17 @@ fn caller() -> String {
         .ok()
         .filter(|w| !w.is_empty())
         .unwrap_or_else(|| "human".into())
+}
+
+/// `remark: (<provider> - <model>)`, or an error outside a worker, where comosd sets neither.
+fn remark(provider: Option<&str>, model: Option<&str>) -> Result<String, &'static str> {
+    match (
+        provider.filter(|v| !v.is_empty()),
+        model.filter(|v| !v.is_empty()),
+    ) {
+        (Some(p), Some(m)) => Ok(format!("remark: ({p} - {m})")),
+        _ => Err("COMOS_PROVIDER and COMOS_MODEL are not set: not running inside a comos worker"),
+    }
 }
 
 fn fail(e: impl std::fmt::Display) -> ExitCode {
@@ -462,7 +533,13 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             model,
             worktree,
             base,
+            permissions,
+            bypass,
+            no_hold,
+            allow_default_model,
         } => {
+            let permissions = if bypass { Some("bypass".to_string()) } else { permissions };
+            let hold = no_hold.then_some(false);
             // This machine's current directory means nothing on another host.
             let cwd = cwd.or_else(|| {
                 std::env::current_dir()
@@ -470,7 +547,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
                     .filter(|_| host.is_none())
                     .map(|c| c.display().to_string())
             });
-            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base });
+            let p = json!({ "as": caller(), "kind": kind, "cwd": cwd, "host": host, "tier": tier, "model": model, "worktree": worktree, "base": base, "permissions": permissions, "hold": hold, "allow_default_model": allow_default_model.then_some(true) });
             print(Client::new(paths).call("spawn", p).await)
         }
         Cmd::Dispatch {
@@ -478,13 +555,21 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             prompt,
             approvals,
             policy,
+            no_hold,
             wall_s,
             check,
             allow_read,
             allow_write,
             fresh,
+            done_when,
+            max_steps_without_change,
+            expects,
+            shape,
+            pr,
+            role,
         } => {
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh });
+            let hold = no_hold.then_some(false);
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape, "pr": pr, "role": role });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(
@@ -503,6 +588,18 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             json,
         } => events::run(Client::new(paths), follow, worker, json).await,
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Result { task, host, json } => {
+            let r = Client::new(paths)
+                .call("result", json!({ "task": task, "host": host }))
+                .await;
+            match r {
+                Ok(v) if !json => {
+                    print_result(&v);
+                    ExitCode::SUCCESS
+                }
+                r => print(r),
+            }
+        }
         Cmd::Watch { task, host } => watch(Client::new(paths), task, host).await,
         Cmd::Approvals { json: as_json } => {
             let r = Client::new(paths).call("approvals", json!({})).await;
@@ -573,6 +670,7 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             .await
         }
         Cmd::Kinds
+        | Cmd::Remark
         | Cmd::Parse { .. }
         | Cmd::Top { .. }
         | Cmd::Bench { .. }
@@ -652,6 +750,22 @@ async fn watch(client: Client, task: String, host: Option<String>) -> ExitCode {
     }
 }
 
+/// A task's state, its whole final text, then `result_json` pretty when the task has one.
+fn print_result(v: &Value) {
+    println!("state: {}", v["state"].as_str().unwrap_or(""));
+    if let Some(d) = v["done_when"].as_str().filter(|d| !d.is_empty()) {
+        println!("done when: {d}");
+    }
+    println!("{}", v["result"].as_str().unwrap_or(""));
+    if !v["result_json"].is_null() {
+        let j = &v["result_json"];
+        println!(
+            "\nresult_json:\n{}",
+            serde_json::to_string_pretty(j).unwrap_or_else(|_| j.to_string())
+        );
+    }
+}
+
 async fn start_daemon(paths: &Paths) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     comos_daemon::ensure_running(paths, &exe)
@@ -669,5 +783,25 @@ fn print(r: Result<Value, comos_daemon::client::ClientError>) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => fail(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::remark;
+
+    #[test]
+    fn remark_formats_provider_and_model() {
+        assert_eq!(
+            remark(Some("Anthropic"), Some("claude-opus-4-8")).expect("remark"),
+            "remark: (Anthropic - claude-opus-4-8)"
+        );
+    }
+
+    #[test]
+    fn remark_errors_outside_a_worker() {
+        assert!(remark(None, None).is_err());
+        assert!(remark(Some("Anthropic"), None).is_err());
+        assert!(remark(Some(""), Some("default")).is_err());
     }
 }

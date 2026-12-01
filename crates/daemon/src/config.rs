@@ -22,6 +22,10 @@
 //! [programs]            # absolute paths, when the daemon's PATH lacks a CLI
 //! codex = "/opt/homebrew/bin/codex"
 //!
+//! [tiers]
+//! allow_default_model = false  # true: a tier with no model runs the CLI's own default model
+//!                              # (often its costliest) instead of refusing the spawn
+//!
 //! [tiers.pi]
 //! fast = { model = "opencode-go/claude-haiku-5-5" }
 //!
@@ -45,8 +49,12 @@
 //! [workers]             # DESIGN.md section 9.9
 //! # Workers start none of the MCP servers in the CLI's own config but these (and comos).
 //! mcp = ["memoryos"]
+//! mcp_allow = false     # true: claude may call every tool of those servers without asking
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
+//! # Permission mode of a spawn that names none: "ask" (the default), "worktree" or "auto".
+//! # "bypass" is only ever an explicit choice of a spawn, so it is refused here.
+//! default = "ask"
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
 //! # supervisor instead of allowing automatically.
 //! hold = ["\\bgit\\s+push\\b"]
@@ -57,7 +65,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use comos_proto::{AgentKind, Limits, ModelChoice, Tier};
+use comos_proto::{AgentKind, Limits, ModelChoice, Permissions, Tier};
 use serde::Deserialize;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -121,7 +129,12 @@ pub struct NotifyConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
-    /// Regexes matched against shell commands; any match holds the request for the supervisor.
+    /// The permission mode of a spawn that names none; unset means `ask`. Never `bypass`.
+    #[serde(deserialize_with = "default_mode")]
+    pub default: Option<Permissions>,
+    /// Hold rules. An entry is a regex matched against what the shell runs, or `cmd:<glob>`
+    /// over each command's argv, or `mcp:<server>:<tool-glob>`. Any match holds the request
+    /// for the supervisor.
     pub hold: Vec<String>,
     /// Tool names the policy allows without asking, matched exactly.
     pub allow_tools: Vec<String>,
@@ -130,9 +143,20 @@ pub struct PolicyConfig {
 impl Default for PolicyConfig {
     fn default() -> Self {
         PolicyConfig {
+            default: None,
             hold: default_hold_rules(),
             allow_tools: Vec::new(),
         }
+    }
+}
+
+/// `[policy] default` as a mode that may be a default: bypass is a spawn's own choice.
+fn default_mode<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Permissions>, D::Error> {
+    match Option::<Permissions>::deserialize(d)? {
+        Some(Permissions::Bypass) => Err(serde::de::Error::custom(
+            "[policy] default cannot be \"bypass\": bypass is chosen by a spawn, one worker at a time",
+        )),
+        mode => Ok(mode),
     }
 }
 
@@ -206,22 +230,47 @@ impl Default for MetricsConfig {
 pub struct WorkersConfig {
     /// Names of servers in the CLI's own MCP config that workers keep.
     pub mcp: Vec<String>,
+    /// Allow every tool of the servers in `mcp` without asking the supervisor (claude only,
+    /// `--allowedTools mcp__<server>`). Default false: each call arrives as an approval
+    /// request named `mcp__<server>__<tool>`, unless `[policy] allow_tools` lists it.
+    pub mcp_allow: bool,
     /// A turn that failed on the API or the network for a moment is tried again after each of
     /// these pauses in turn; `[]` fails the task at once.
     pub retry_delays_s: Vec<u64>,
     /// A worker whose context is past this many tokens gets a warning with each dispatch:
     /// every turn pays to read all of it. `0` never warns.
     pub context_warn_tokens: u64,
+    /// Steer a worker once it has taken this many tool calls in a task without changing a
+    /// file, and mail its supervisor; mail again at twice as many. `0` is off. A dispatch's
+    /// `max_steps_without_change` overrides it.
+    pub max_steps_without_change: u32,
+    /// A task whose final text has arrived but whose worker still waits on background jobs
+    /// ends after this many seconds, and the jobs are stopped.
+    pub background_wait_s: u64,
 }
 
 impl Default for WorkersConfig {
     fn default() -> Self {
         WorkersConfig {
             mcp: Vec::new(),
+            mcp_allow: false,
             retry_delays_s: vec![30, 60, 120],
             context_warn_tokens: 150_000,
+            max_steps_without_change: 0,
+            background_wait_s: 300,
         }
     }
+}
+
+/// `[tiers]`: which model each tier is, per kind, and what a tier with none does.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Tiers {
+    /// Let a spawn whose tier has no model run the CLI's own default model, as the spawn's
+    /// own `allow_default_model` does. Off: such a spawn is refused.
+    #[serde(default)]
+    pub allow_default_model: bool,
+    #[serde(flatten)]
+    pub kinds: HashMap<AgentKind, HashMap<Tier, TierModel>>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -236,13 +285,13 @@ pub struct Config {
     pub wake: WakeConfig,
     pub limits: Limits,
     pub programs: HashMap<AgentKind, String>,
-    /// kind -> tier -> model. Merged over the built-in Claude tiers.
-    pub tiers: HashMap<AgentKind, HashMap<Tier, TierModel>>,
+    /// kind -> tier -> model. Merged over the built-in tiers.
+    pub tiers: Tiers,
     pub defaults: Defaults,
 }
 
-/// The only tier mapping ComOS ships: Claude model ids are stable and known.
-/// Other kinds use their CLI's default model unless config.toml maps the tier.
+/// The tier mappings ComOS ships: Claude and agy model ids are known.
+/// Other kinds have none unless config.toml maps the tier.
 fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
     let m = |model: &str, effort: Option<&str>| TierModel {
         model: Some(model.to_owned()),
@@ -252,6 +301,9 @@ fn builtin(kind: AgentKind, tier: Tier) -> TierModel {
         (AgentKind::Claude, Tier::Deep) => m("claude-opus-5-5", Some("high")),
         (AgentKind::Claude, Tier::Standard) => m("claude-sonnet-5-5", None),
         (AgentKind::Claude, Tier::Fast) => m("claude-haiku-5-5", Some("low")),
+        (AgentKind::Agy, Tier::Fast) => m("gemini-4-hydrogen-low", None),
+        (AgentKind::Agy, Tier::Standard) => m("gemini-4-carbon-medium", None),
+        (AgentKind::Agy, Tier::Deep) => m("gemini-4-neon-high", None),
         _ => TierModel::default(),
     }
 }
@@ -271,6 +323,7 @@ impl Config {
         let tier = choice.tier.unwrap_or(self.defaults.tier);
         let mapped = self
             .tiers
+            .kinds
             .get(&kind)
             .and_then(|t| t.get(&tier))
             .cloned()
@@ -337,6 +390,49 @@ mod tests {
     }
 
     #[test]
+    fn tiers_allow_default_model_and_agy_builtins() {
+        assert!(!Config::default().tiers.allow_default_model);
+        let cfg: Config = toml::from_str(
+            "[tiers]\nallow_default_model = true\n[tiers.pi]\nfast = { model = \"m\" }\n",
+        )
+        .expect("parse");
+        assert!(cfg.tiers.allow_default_model);
+        let fast = ModelChoice {
+            tier: Some(Tier::Fast),
+            model: None,
+        };
+        assert_eq!(
+            cfg.model_for(AgentKind::Pi, &fast).model.as_deref(),
+            Some("m")
+        );
+        let agy = |tier| ModelChoice {
+            tier: Some(tier),
+            model: None,
+        };
+        let got = |tier| {
+            Config::default()
+                .model_for(AgentKind::Agy, &agy(tier))
+                .model
+        };
+        assert_eq!(got(Tier::Fast).as_deref(), Some("gemini-4-hydrogen-low"));
+        assert_eq!(
+            got(Tier::Standard).as_deref(),
+            Some("gemini-4-carbon-medium")
+        );
+        assert_eq!(got(Tier::Deep).as_deref(), Some("gemini-4-neon-high"));
+        assert!(toml::from_str::<Config>("[tiers]\nallow_default_model = 1\n").is_err());
+    }
+
+    #[test]
+    fn policy_default_mode_is_never_bypass() {
+        assert_eq!(Config::default().policy.default, None);
+        let auto: Config = toml::from_str("[policy]\ndefault = \"auto\"\n").expect("parse");
+        assert_eq!(auto.policy.default, Some(Permissions::Auto));
+        assert!(toml::from_str::<Config>("[policy]\ndefault = \"bypass\"\n").is_err());
+        assert!(toml::from_str::<Config>("[policy]\ndefault = \"nope\"\n").is_err());
+    }
+
+    #[test]
     fn defaults_without_a_file() {
         let cfg = Config::load(Path::new("/nonexistent/comos/config.toml")).expect("defaults");
         assert!(cfg.wake.enabled);
@@ -350,7 +446,11 @@ mod tests {
     fn supervision_limits_defaults_and_override() {
         let def = Config::default().limits;
         assert_eq!(
-            (def.max_depth, def.max_workers_per_supervisor, def.max_workers),
+            (
+                def.max_depth,
+                def.max_workers_per_supervisor,
+                def.max_workers
+            ),
             (3, 6, 10)
         );
         assert_eq!(def.subtree_token_budget, None);
@@ -395,6 +495,15 @@ mod tests {
     }
 
     #[test]
+    fn workers_mcp_allow_defaults_off() {
+        assert!(!Config::default().workers.mcp_allow);
+        let cfg: Config =
+            toml::from_str("[workers]\nmcp = [\"jira\"]\nmcp_allow = true\n").expect("parse");
+        assert!(cfg.workers.mcp_allow);
+        assert_eq!(cfg.workers.mcp, ["jira"]);
+    }
+
+    #[test]
     fn mesh_config() {
         let cfg: Config = toml::from_str("[mesh]\nlisten = \"0.0.0.0:7443\"\n").expect("parse");
         assert_eq!(cfg.mesh.listen.map(|a| a.port()), Some(7443));
@@ -412,14 +521,16 @@ mod tests {
     fn policy_config_defaults_and_override() {
         let def = Config::default();
         assert!(!def.policy.hold.is_empty());
-        let custom: Config =
-            toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
+        let custom: Config = toml::from_str("[policy]\nhold = [\"custom-rule\"]\n").expect("parse");
         assert_eq!(custom.policy.hold, vec!["custom-rule"]);
         assert!(def.policy.allow_tools.is_empty() && custom.policy.allow_tools.is_empty());
         let tools: Config =
             toml::from_str("[policy]\nallow_tools = [\"mcp__memoryos__commit_facts\"]\n")
                 .expect("parse");
-        assert_eq!(tools.policy.allow_tools, vec!["mcp__memoryos__commit_facts"]);
+        assert_eq!(
+            tools.policy.allow_tools,
+            vec!["mcp__memoryos__commit_facts"]
+        );
         assert!(!tools.policy.hold.is_empty(), "the default hold rules stay");
         assert!(toml::from_str::<Config>("[policy]\nunknown = []\n").is_err());
     }

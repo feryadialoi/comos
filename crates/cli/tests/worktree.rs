@@ -49,7 +49,7 @@ fn spawn_worktree_refused_outside_git_repo() {
     // test needs only that its spawns succeed, not that a worker stays up.
     std::fs::write(
         home.join("config.toml"),
-        "[wake]\nenabled = false\n[programs]\nclaude = \"/bin/cat\"\n",
+        "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"/bin/cat\"\n",
     )
     .expect("write config");
     let _guard = DaemonGuard::new(&home);
@@ -139,7 +139,7 @@ fn spawn_worktree_creates_directory_and_branch() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("create home");
-    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("write config");
+    std::fs::write(home.join("config.toml"), "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n").expect("write config");
     let _guard = DaemonGuard::new(&home);
 
     let repo = dir.path().join("myrepo");
@@ -305,7 +305,7 @@ fn spawn_worktree_starts_from_a_fetched_base() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
             stay.display()
         ),
     )

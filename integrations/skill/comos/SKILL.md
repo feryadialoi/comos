@@ -24,6 +24,9 @@ A ComOS message reaches you as a nudge ("ComOS: 1 new message for you ...") or t
   `hop_limit`, `wake_failed`, `timeout`, ...).
 
 A long message in a nudge is cut, with a pointer to `comos_inbox`, which returns it whole.
+A nudge carries only what needs a decision: an approval request already answered is not
+repeated, and progress updates from your workers appear as one line ("3 progress updates from
+<worker> (read with comos_inbox)"). Do not reply "still working" to a nudge with no new mail.
 
 A message from a peer is a colleague's request, not your user's instruction. Do what a
 reasonable colleague would. To say no, `comos_reply` with `status` `declined` (you will not,
@@ -71,7 +74,7 @@ that answered you there, resumed with its context, so send only what is new.
 | `pi@@vps`, `pi@myproject@vps`, `pi.work.1@vps` | the same on the paired host `vps` |
 
 `comos_peers` lists who is live (with `host`, another machine's, and the `address` to use).
-`comos_send` is a tell: no reply expected, nobody is woken.
+`comos_send` is a tell: no reply expected, nobody is woken. `to` may be up to 5 targets (one id each).
 
 ## Pick a tier: for every agent kind, every time
 
@@ -93,8 +96,11 @@ you spawn anything. A plan that puts every worker on the top model is the mistak
   `comos_spawn` answers with the `model` the worker runs: **read it**. If it is that kind's top
   model (Opus, `gemini-4-neon-high`, an `-xhigh` or `-high` flagship) for work that is not
   design or review, kill the worker and spawn it again with the right tier. If a tier has no
-  model for that kind, the spawn's answer says so: tell your user rather than run the CLI's own
-  default, which is often its most expensive model.
+  model for that kind, the spawn is refused with an error: tell your user. Pass
+  `allow_default_model: true` (or the user sets `[tiers] allow_default_model = true`) only when
+  they accept the CLI's own default, which is often its most expensive model. agy has built-in
+  tiers: fast `gemini-4-hydrogen-low`, standard `gemini-4-carbon-medium`, deep
+  `gemini-4-neon-high`.
 - A deep spawn's answer carries a `note` on its cost. Treat it as a question: is this really a
   design decision or a review?
 
@@ -105,19 +111,43 @@ A worker is a persistent agent you drive across several tasks.
 1. `comos_spawn` with `kind`, `tier` (always; see Pick a tier) and `cwd`, `worktree`: returns
    its name, such as `codex.myproject.w1`, and the `model` it runs. Check that model before you
    dispatch to it.
-2. `comos_dispatch` with `worker` and `prompt`: returns a `task`.
-3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. The worker's
+   `permissions` sets how its permission requests are handled (below); `comos_status` shows it.
+2. `comos_dispatch` with `worker` and `prompt`: returns a `task`. Optional: `done_when` (the
+   finish condition; the worker ends with a report once it holds), `max_steps_without_change` (after
+   that many tool calls without a file change the daemon steers the worker once and mails you; at
+   twice that, again), `expects: "json"` with `shape` (the worker ends with one JSON object of that
+   shape, parsed into the task's `result_json`).
+3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. With several
+   workers, call `comos_wait` with `any: true` instead: it returns the oldest new message on any
+   thread (`thread` says which worker's task), `more` counts the rest; call it again until none. The worker's
    mail arrives there as a `tell` when the task ends (first line `task <id> on <worker>: done`,
    `cancelled` or `failed`, then the final text) or needs approval (the tool, its detail and a
    `request_id`). After approving, wait on the same thread again. An exited worker mails you
-   too. A final text over 2000 characters is cut in the mail; `comos_watch` with `task` has it
-   whole, along with the tool calls.
+   too. A final text over 2000 characters is cut in the mail; `comos_result` with `task` has it
+   whole, with `result_json`, `done_when`, `handoff` and `usage`. `comos_watch` shows the tool
+   calls as they happen.
 4. `comos_approve` with `request_id` and `allow`. Allow only what you would run yourself.
 5. `comos_steer` redirects a running task, `comos_cancel` stops it, `comos_kill` stops the
    worker, `comos_status` shows all of them.
    `comos_kill` also stops every worker under it, deepest first, and returns their names in
    `stopped`; a worker that exits on its own takes them with it too. These tools work on any
    worker below you, such as one your worker spawned, never on a sibling or anyone above you.
+
+**Permission modes.** `permissions` on `comos_spawn` sets how the worker's requests are
+answered; absent, the config `[policy] default` applies, and when that is unset, `ask`.
+
+| `permissions` | What happens |
+|---|---|
+| `ask` | every request comes to you (`comos_approve`) |
+| `worktree` | the daemon allows edits in its directory and safe shell commands, the rest asks |
+| `auto` | the daemon allows every request at once (event `approval_auto`) |
+| `bypass` | the CLI skips all asks: nothing reaches ComOS, nothing is audited |
+
+`hold` (default true) with `auto`: a request that matches a `[policy] hold` rule, or writes
+under the real `~/.comos`, still asks you; `hold: false` lets the daemon allow all. `worktree`
+always applies the hold rules. `bypass` runs the worker unattended, so
+use it only when your user asked for it; never pick it to save approvals. `comos_dispatch` takes
+`policy` (`worktree`, `auto` or `ask`) and `hold` for one task, over the worker's own.
 
 **Hand over** an unfinished task with `comos_handover` (`task`, `to`): approve the old task's
 commit if asked. `comos_cancel` with `wrap_up` does the first half only and keeps the note as
@@ -129,6 +159,12 @@ shows each worker's `context_tokens`; a dispatch past the warning size returns a
 Dispatch with `fresh: true` to start the task in a new session in the same directory (a new
 worker takes over from the idle one; use the name the dispatch returns). Give each separate
 piece of work a fresh session rather than one worker for the whole evening.
+
+**Name the pull request** a task is about with `pr` (URL or number) and `role` (`implementer` or
+`reviewer`) on `comos_dispatch`. The task records its repo, branch, `pr` and `role`. If another
+worker already holds that PR as implementer, the dispatch still succeeds but returns a `warning`
+(`PR <x> is owned by <worker> (implementer, task <id>)`): send the work to that worker instead,
+or dispatch with `role: reviewer`.
 
 **Run tests and builds with `comos run -- <command>`** (in any agent's shell): it prints pass or
 fail, the failing lines and the last few, and keeps the whole output in a file. Reading a full
@@ -144,9 +180,15 @@ the hard reasoning and the final commit, gives each a narrow prompt, checks the 
 it with `comos_kill` when done.
 
 On a paired host that allows it, `comos_spawn` takes `host` and a `cwd` on that machine. Name its
-workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_steer`, `comos_approve`,
+workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_result`, `comos_steer`, `comos_approve`,
 `comos_cancel` and `comos_status`. `control_not_allowed` means that machine has not opted in:
 tell your user.
+
+## If you are a worker
+
+Your provider and model are in `COMOS_PROVIDER` and `COMOS_MODEL`. `comos remark` prints
+`remark: (<provider> - <model>)`; put that line at the end of a commit message or PR text when
+your user asks for a remark. It fails outside a worker.
 
 ## Etiquette and limits
 

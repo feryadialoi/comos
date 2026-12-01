@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use comos_proto::{AgentKind, AskState, Envelope, MessageKind};
+use comos_proto::{AgentKind, AskState, Envelope, MessageKind, Permissions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -43,6 +43,17 @@ pub struct Endpoint {
     pub last_seen: OffsetDateTime,
 }
 
+/// What [`Store::take_unread_with`] does with one unread message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Return it and mark it read.
+    Take,
+    /// Mark it read without returning it.
+    Drop,
+    /// Keep it unread.
+    Leave,
+}
+
 /// An envelope plus where the daemon routed it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredMessage {
@@ -70,6 +81,9 @@ pub struct Task {
     /// Optional automatic approval policy, such as `worktree`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// The dispatch's `hold`, None when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<bool>,
     /// queued, running, awaiting_approval, done, cancelled, failed
     pub state: String,
     pub result: Option<String>,
@@ -84,10 +98,45 @@ pub struct Task {
     /// Paths outside the worker's directory its supervisor allowed under the worktree policy.
     #[serde(default, skip_serializing_if = "AllowPaths::is_empty")]
     pub allow: AllowPaths,
+    /// The finish condition the dispatch gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_when: Option<String>,
+    /// "json" when the task's final text ends with a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expects: Option<String>,
+    /// The shape asked for, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    /// Steps without a file change before the worker is steered; None = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    /// The JSON object parsed from the final text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_json: Option<serde_json::Value>,
+    /// Which repo, branch and pull request the task is about, and whose it is (DESIGN.md 16.15).
+    #[serde(flatten)]
+    pub owner: Owner,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+/// What a task is about: the repo and branch its worker is in, the pull request it names, and
+/// whether the worker implements it or reviews it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// The worker's git remote, as `origin` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// A pull request URL or number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    /// `implementer` or `reviewer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Paths a task's worker may use outside its own directory, by what it may do there.
@@ -123,8 +172,18 @@ pub struct Worker {
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub exited: bool,
+    /// How its permission requests are answered. Ask in a row older than the column.
+    #[serde(default)]
+    pub permissions: Permissions,
+    /// Whether `[policy] hold` rules apply to it under auto. True in a row older than the column.
+    #[serde(default = "default_hold")]
+    pub hold: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
+}
+
+fn default_hold() -> bool {
+    true
 }
 
 impl Task {
@@ -174,6 +233,7 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         prompt: row.get("prompt")?,
         approvals: row.get("approvals")?,
         policy: row.get("policy")?,
+        hold: row.get::<_, Option<i64>>("hold")?.map(|v| v != 0),
         state: row.get("state")?,
         result: row.get("result")?,
         usage: row
@@ -196,6 +256,19 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>("allow")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
+        done_when: row.get("done_when")?,
+        expects: row.get("expects")?,
+        shape: row.get("shape")?,
+        max_steps: row.get("max_steps")?,
+        result_json: row
+            .get::<_, Option<String>>("result_json")?
+            .and_then(|s| serde_json::from_str(&s).ok()),
+        owner: Owner {
+            repo: row.get("repo")?,
+            branch: row.get("branch")?,
+            pr: row.get("pr")?,
+            role: row.get("role")?,
+        },
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -297,7 +370,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
  model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
- worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0, lineage TEXT
+ worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0, lineage TEXT,
+ permissions TEXT, hold INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -344,7 +418,10 @@ fn migrate(conn: &Connection) -> Result<()> {
             |r| r.get(0),
         )?;
         if !present {
-            conn.execute(&format!("ALTER TABLE {table} ADD COLUMN \"{column}\" {ty}"), [])?;
+            conn.execute(
+                &format!("ALTER TABLE {table} ADD COLUMN \"{column}\" {ty}"),
+                [],
+            )?;
         }
         Ok(())
     };
@@ -363,6 +440,16 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("messages", "state", "TEXT")?;
     add("messages", "progress", "TEXT")?;
     add("tasks", "allow", "TEXT")?;
+    add("workers", "permissions", "TEXT")?;
+    add("workers", "hold", "INTEGER NOT NULL DEFAULT 1")?;
+    add("tasks", "hold", "INTEGER")?;
+    for column in ["done_when", "expects", "shape", "result_json"] {
+        add("tasks", column, "TEXT")?;
+    }
+    add("tasks", "max_steps", "INTEGER")?;
+    for column in ["repo", "branch", "pr", "role"] {
+        add("tasks", column, "TEXT")?;
+    }
     Ok(())
 }
 
@@ -437,7 +524,7 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string()])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64])?;
         Ok(())
     }
     pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
@@ -502,6 +589,11 @@ impl Store {
                     worktree: r.get("worktree")?,
                     branch: r.get("branch")?,
                     exited: r.get::<_, i64>("exited")? != 0,
+                    permissions: r
+                        .get::<_, Option<String>>("permissions")?
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_default(),
+                    hold: r.get::<_, i64>("hold")? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -623,8 +715,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow, done_when, expects, shape, max_steps, result_json, repo, branch, pr, role, hold)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -641,8 +733,27 @@ impl Store {
                 t.handoff,
                 t.handed_from.map(|id| id.to_string()),
                 (!t.allow.is_empty())
-                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default())
+                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default()),
+                t.done_when,
+                t.expects,
+                t.shape,
+                t.max_steps,
+                t.result_json.as_ref().map(serde_json::Value::to_string),
+                t.owner.repo,
+                t.owner.branch,
+                t.owner.pr,
+                t.owner.role,
+                t.hold.map(|h| h as i64)
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Record the JSON object parsed from a task's final text.
+    pub fn set_task_result_json(&self, id: Uuid, value: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET result_json = ?2 WHERE id = ?1",
+            params![id.to_string(), value.to_string()],
         )?;
         Ok(())
     }
@@ -761,6 +872,18 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![limit], task_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// The unfinished tasks that name the pull request `pr`, oldest first.
+    pub fn open_tasks_for_pr(&self, pr: &str) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM tasks WHERE pr = ?1 AND state NOT IN ('done', 'cancelled', 'failed')
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![pr], task_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -922,7 +1045,9 @@ impl Store {
             &serde_json::json!({ "read": unix_ms(now) }),
         )?;
         self.conn.execute(
-            &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1 AND read_at IS NULL"),
+            &format!(
+                "UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1 AND read_at IS NULL"
+            ),
             params![id.to_string(), ts(now)?],
         )?;
         Ok(())
@@ -1235,6 +1360,20 @@ impl Store {
         thread: Option<Uuid>,
         now: OffsetDateTime,
     ) -> Result<Vec<StoredMessage>> {
+        self.take_unread_with(to, thread, now, |_| Verdict::Take)
+    }
+
+    /// Like [`Store::take_unread`], but `decide` sees each unread message first, in one
+    /// transaction: [`Verdict::Take`] returns it and marks it read, [`Verdict::Drop`] marks it
+    /// read without returning it, [`Verdict::Leave`] keeps it unread. `decide` must be pure and
+    /// quick: it runs while the store is locked.
+    pub fn take_unread_with(
+        &mut self,
+        to: &str,
+        thread: Option<Uuid>,
+        now: OffsetDateTime,
+        mut decide: impl FnMut(&StoredMessage) -> Verdict,
+    ) -> Result<Vec<StoredMessage>> {
         let thread = thread.map(|t| t.to_string());
         let tx = self.conn.transaction()?;
         let ids = {
@@ -1248,7 +1387,12 @@ impl Store {
         };
         let mut out = Vec::with_capacity(ids.len());
         let read = serde_json::json!({ "read": unix_ms(now) }).to_string();
+        let select = format!("SELECT {COLUMNS} FROM messages WHERE id = ?1");
         for id in ids {
+            let verdict = decide(&decode(tx.query_row(&select, params![id], message_row)?)?);
+            if verdict == Verdict::Leave {
+                continue;
+            }
             // The first read is the one measured (json_patch keeps what data already has).
             tx.execute(
                 "UPDATE metrics SET data = json_patch(?2, data) WHERE kind = 'message' AND id = ?1",
@@ -1258,14 +1402,58 @@ impl Store {
                 &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1"),
                 params![id, ts(now)?],
             )?;
-            out.push(tx.query_row(
-                &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
-                params![id],
-                message_row,
-            )?);
+            if verdict == Verdict::Take {
+                out.push(tx.query_row(&select, params![id], message_row)?);
+            }
         }
         tx.commit()?;
         out.into_iter().map(decode).collect()
+    }
+
+    /// The oldest unread message for `to` on any thread, marked read; the rest stay unread.
+    pub fn take_first_unread(
+        &mut self,
+        to: &str,
+        now: OffsetDateTime,
+    ) -> Result<Option<StoredMessage>> {
+        let tx = self.conn.transaction()?;
+        let id: Option<String> = tx
+            .query_row(
+                "SELECT id FROM messages WHERE to_endpoint = ?1 AND read_at IS NULL
+                 ORDER BY seq LIMIT 1",
+                params![to],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = id else {
+            return Ok(None);
+        };
+        let read = serde_json::json!({ "read": unix_ms(now) }).to_string();
+        tx.execute(
+            "UPDATE metrics SET data = json_patch(?2, data) WHERE kind = 'message' AND id = ?1",
+            params![id, read],
+        )?;
+        tx.execute(
+            &format!("UPDATE messages SET read_at = ?2, {READ_STATE} WHERE id = ?1"),
+            params![id, ts(now)?],
+        )?;
+        let row = tx.query_row(
+            &format!("SELECT {COLUMNS} FROM messages WHERE id = ?1"),
+            params![id],
+            message_row,
+        )?;
+        tx.commit()?;
+        decode(row).map(Some)
+    }
+
+    /// How many messages for `to` are unread.
+    pub fn count_unread(&self, to: &str) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE to_endpoint = ?1 AND read_at IS NULL",
+            params![to],
+            |r| r.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     /// All messages on a thread, or the most recent `limit` messages overall, oldest first.
@@ -1301,7 +1489,8 @@ fn lowest_free(kind: AgentKind, project: &str, taken: &[String]) -> Result<Strin
 const COLUMNS: &str = "envelope, to_endpoint, read_at, state, progress";
 
 /// The SET clause that moves an ask still before `read` to `read` (DESIGN.md section 5.1).
-const READ_STATE: &str = "state = CASE WHEN state IN ('queued', 'delivered') THEN 'read' ELSE state END";
+const READ_STATE: &str =
+    "state = CASE WHEN state IN ('queued', 'delivered') THEN 'read' ELSE state END";
 
 struct MessageRow {
     envelope: String,
@@ -1355,6 +1544,8 @@ mod tests {
             worktree: None,
             branch: None,
             exited: false,
+            permissions: Permissions::Ask,
+            hold: true,
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -1383,6 +1574,83 @@ mod tests {
         assert!(!s.workers().expect("workers")[0].exited);
         s.delete_worker(&worker.name).expect("delete worker");
         assert!(s.workers().expect("workers").is_empty());
+    }
+
+    #[test]
+    fn migrates_task_table_without_result_columns() {
+        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        {
+            let conn = Connection::open(&path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    worker TEXT NOT NULL,
+                    supervisor TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    approvals TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    result TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy tasks table");
+            conn.execute(
+                "INSERT INTO tasks (id,worker,supervisor,prompt,approvals,state,created_at,updated_at)
+                 VALUES (?1,'w','s','p','supervisor','done',?2,?2)",
+                params![Uuid::now_v7().to_string(), ts(now()).expect("ts")],
+            )
+            .expect("insert legacy task");
+        }
+        let store = Store::open(&path).expect("open and migrate");
+        let tasks = store.tasks(10).expect("read migrated tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].done_when, None);
+        assert_eq!(tasks[0].expects, None);
+        assert_eq!(tasks[0].shape, None);
+        assert_eq!(tasks[0].max_steps, None);
+        assert_eq!(tasks[0].result_json, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn task_result_fields_round_trip() {
+        let s = Store::open_in_memory().expect("open");
+        let t = Task {
+            id: Uuid::now_v7(),
+            worker: "w".into(),
+            supervisor: "s".into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            policy: None,
+            state: "running".into(),
+            result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
+            allow: Default::default(),
+            done_when: Some("tests pass".into()),
+            expects: Some("json".into()),
+            shape: Some("{\"ok\": bool}".into()),
+            max_steps: Some(12),
+            result_json: None,
+            owner: Default::default(),
+            hold: Some(true),
+            created_at: now(),
+            updated_at: now(),
+        };
+        s.insert_task(&t).expect("insert");
+        let got = s.task(t.id).expect("get").expect("exists");
+        assert_eq!(got.done_when.as_deref(), Some("tests pass"));
+        assert_eq!(got.expects.as_deref(), Some("json"));
+        assert_eq!(got.shape.as_deref(), Some("{\"ok\": bool}"));
+        assert_eq!(got.max_steps, Some(12));
+        assert_eq!(got.result_json, None);
+        let v = serde_json::json!({"ok": true, "n": [1, 2]});
+        s.set_task_result_json(t.id, &v).expect("set");
+        let got = s.task(t.id).expect("get").expect("exists");
+        assert_eq!(got.result_json, Some(v));
     }
 
     #[test]
@@ -1429,6 +1697,8 @@ mod tests {
         assert_eq!(existing[0].worktree, None);
         assert_eq!(existing[0].branch, None);
         assert!(!existing[0].exited);
+        assert_eq!(existing[0].permissions, Permissions::Ask);
+        assert!(existing[0].hold);
 
         let wt_worker = Worker {
             name: "claude.project.w2".into(),
@@ -1443,6 +1713,8 @@ mod tests {
             worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
             branch: Some("comos/claude.project.w2".into()),
             exited: false,
+            permissions: Permissions::Auto,
+            hold: false,
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");
@@ -1460,6 +1732,8 @@ mod tests {
         );
         assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
         assert!(all[1].exited);
+        assert_eq!(all[1].permissions, Permissions::Auto);
+        assert!(!all[1].hold);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -1643,7 +1917,11 @@ mod tests {
         s.insert(&answered.reply(ep("y.p.1"), "a"), "x.p.1")
             .expect("reply");
         assert_eq!(
-            s.open_asks().expect("open").iter().map(|m| m.envelope.id).collect::<Vec<_>>(),
+            s.open_asks()
+                .expect("open")
+                .iter()
+                .map(|m| m.envelope.id)
+                .collect::<Vec<_>>(),
             [ask.id]
         );
         assert!(s.withdraw(ask.id, now()).expect("withdraw"));
@@ -1735,6 +2013,7 @@ mod tests {
             prompt: "p".into(),
             approvals: "supervisor".into(),
             policy: Some("worktree".into()),
+            hold: Some(false),
             state: "queued".into(),
             result: None,
             usage: None,
@@ -1742,6 +2021,12 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            done_when: None,
+            expects: None,
+            shape: None,
+            max_steps: None,
+            result_json: None,
+            owner: Default::default(),
             created_at: now(),
             updated_at: now(),
         };
@@ -1764,6 +2049,7 @@ mod tests {
             ),
             ("done", Some("ok"), Some("worktree"))
         );
+        assert_eq!(got.hold, Some(false));
 
         let a = s
             .add_event(
@@ -1784,16 +2070,30 @@ mod tests {
             now(),
         )
         .expect("ev");
-        s.add_event(None, "pi.x.w1", "ready", &serde_json::json!({}), None, now())
-            .expect("ev");
+        s.add_event(
+            None,
+            "pi.x.w1",
+            "ready",
+            &serde_json::json!({}),
+            None,
+            now(),
+        )
+        .expect("ev");
         let all = s.events(t.id, 0, 10).expect("events");
         assert_eq!(all.len(), 2);
         let after = s.events(t.id, a, 10).expect("events");
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].kind, "turn_ended");
 
-        s.add_event(None, "pi.x.w2", "ready", &serde_json::json!({}), None, now())
-            .expect("ev");
+        s.add_event(
+            None,
+            "pi.x.w2",
+            "ready",
+            &serde_json::json!({}),
+            None,
+            now(),
+        )
+        .expect("ev");
         let kinds = ["tool".to_owned(), "ready".to_owned()];
         let seqs = |since, worker, limit| -> Vec<i64> {
             let found = s.all_events(since, worker, &kinds, limit).expect("events");
@@ -1955,12 +2255,17 @@ mod tests {
         let ask = Envelope::new(ep("a.p.1"), ep("b.p.1"), MessageKind::Ask, "q");
         s.insert(&ask, "b.p.1").expect("insert");
         let of = |s: &Store, id: Uuid| -> Metric {
-            let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+            let all = s
+                .metrics_since(OffsetDateTime::UNIX_EPOCH)
+                .expect("metrics");
             let found = all.into_iter().find(|m| m.id == id.to_string());
             found.expect("measured")
         };
         let m = of(&s, ask.id);
-        assert_eq!((m.kind.as_str(), m.at), ("message", unix_ms(ask.created_at)));
+        assert_eq!(
+            (m.kind.as_str(), m.at),
+            ("message", unix_ms(ask.created_at))
+        );
         assert_eq!(m.data["kind"], "ask");
         assert!(m.data["delivered"].is_i64());
         assert!(m.data.get("read").is_none() && m.data.get("replied").is_none());
@@ -1969,7 +2274,8 @@ mod tests {
         s.take_unread("b.p.1", None, read_at).expect("take");
         assert_eq!(of(&s, ask.id).data["read"], unix_ms(read_at));
         // The first time stays: a second read or reply changes nothing.
-        s.mark_read(ask.id, read_at + time::Duration::seconds(5)).expect("read again");
+        s.mark_read(ask.id, read_at + time::Duration::seconds(5))
+            .expect("read again");
         assert_eq!(of(&s, ask.id).data["read"], unix_ms(read_at));
 
         let reply = ask.reply(ep("b.p.1"), "a");
@@ -1981,7 +2287,10 @@ mod tests {
         error.kind = MessageKind::Error;
         s.insert(&error, "a.p.1").expect("error");
         let m = of(&s, ask.id);
-        assert_eq!((m.data["replied"].as_i64(), &m.data["error"]), (Some(replied), &false.into()));
+        assert_eq!(
+            (m.data["replied"].as_i64(), &m.data["error"]),
+            (Some(replied), &false.into())
+        );
         assert_eq!(of(&s, reply.id).data["kind"], "reply");
 
         // A message kept only for the log of one sent to a paired host is marked so.
@@ -1990,16 +2299,36 @@ mod tests {
         assert_eq!(of(&s, far.id).data["remote"], true);
 
         // Measures begin once and take what is added.
-        s.metric_start("task", "t1", ask.created_at, &serde_json::json!({ "worker": "w" }))
-            .expect("start");
-        s.metric_start("task", "t1", read_at, &serde_json::json!({ "worker": "other" }))
-            .expect("start again");
-        s.metric_add("task", "t1", &serde_json::json!({ "started": 5, "worker": "x" }))
-            .expect("add");
-        s.metric_add("task", "none", &serde_json::json!({ "started": 5 })).expect("add to none");
-        let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+        s.metric_start(
+            "task",
+            "t1",
+            ask.created_at,
+            &serde_json::json!({ "worker": "w" }),
+        )
+        .expect("start");
+        s.metric_start(
+            "task",
+            "t1",
+            read_at,
+            &serde_json::json!({ "worker": "other" }),
+        )
+        .expect("start again");
+        s.metric_add(
+            "task",
+            "t1",
+            &serde_json::json!({ "started": 5, "worker": "x" }),
+        )
+        .expect("add");
+        s.metric_add("task", "none", &serde_json::json!({ "started": 5 }))
+            .expect("add to none");
+        let all = s
+            .metrics_since(OffsetDateTime::UNIX_EPOCH)
+            .expect("metrics");
         let task = all.iter().find(|m| m.kind == "task").expect("task");
-        assert_eq!(task.data, serde_json::json!({ "worker": "w", "started": 5 }));
+        assert_eq!(
+            task.data,
+            serde_json::json!({ "worker": "w", "started": 5 })
+        );
     }
 
     #[test]
@@ -2013,23 +2342,73 @@ mod tests {
         let (ms_before, ms_after) = (unix_ms(before), unix_ms(after));
         let rows = [
             // Began before the window and ended in it: in.
-            ("task", "ended_in", before, serde_json::json!({ "ended": ms_after })),
-            ("wake", "woke_in", before, serde_json::json!({ "ended": ms_after })),
-            ("message", "replied_in", before, serde_json::json!({ "kind": "ask", "replied": ms_after })),
-            ("approval", "answered_in", before, serde_json::json!({ "answered": ms_after })),
+            (
+                "task",
+                "ended_in",
+                before,
+                serde_json::json!({ "ended": ms_after }),
+            ),
+            (
+                "wake",
+                "woke_in",
+                before,
+                serde_json::json!({ "ended": ms_after }),
+            ),
+            (
+                "message",
+                "replied_in",
+                before,
+                serde_json::json!({ "kind": "ask", "replied": ms_after }),
+            ),
+            (
+                "approval",
+                "answered_in",
+                before,
+                serde_json::json!({ "answered": ms_after }),
+            ),
             // Ended at the window's first moment: in. Ended before it: out.
-            ("task", "ended_at_from", before, serde_json::json!({ "ended": unix_ms(from) })),
-            ("task", "ended_before", before, serde_json::json!({ "ended": ms_before })),
+            (
+                "task",
+                "ended_at_from",
+                before,
+                serde_json::json!({ "ended": unix_ms(from) }),
+            ),
+            (
+                "task",
+                "ended_before",
+                before,
+                serde_json::json!({ "ended": ms_before }),
+            ),
             // Open: by its start.
-            ("task", "open_before", before, serde_json::json!({ "started": ms_before })),
+            (
+                "task",
+                "open_before",
+                before,
+                serde_json::json!({ "started": ms_before }),
+            ),
             ("task", "open_in", after, serde_json::json!({})),
             ("approval", "asked_before", before, serde_json::json!({})),
             // These never end: by their start.
-            ("message", "tell_before", before, serde_json::json!({ "kind": "tell" })),
-            ("message", "tell_in", after, serde_json::json!({ "kind": "tell" })),
+            (
+                "message",
+                "tell_before",
+                before,
+                serde_json::json!({ "kind": "tell" }),
+            ),
+            (
+                "message",
+                "tell_in",
+                after,
+                serde_json::json!({ "kind": "tell" }),
+            ),
             ("refusal", "refused_in", after, serde_json::json!({})),
             // A message's end is its reply, not an `ended` field.
-            ("message", "ask_open", before, serde_json::json!({ "kind": "ask", "ended": ms_after })),
+            (
+                "message",
+                "ask_open",
+                before,
+                serde_json::json!({ "kind": "ask", "ended": ms_after }),
+            ),
         ];
         for (kind, id, at, data) in &rows {
             s.metric_start(kind, id, *at, data).expect("measure");
@@ -2074,9 +2453,11 @@ mod tests {
         for n in 0..5 {
             let at = day - time::Duration::days(10 - n);
             let id = format!("old{n}");
-            s.metric_start("task", &id, at, &serde_json::json!({})).expect("old");
+            s.metric_start("task", &id, at, &serde_json::json!({}))
+                .expect("old");
         }
-        s.metric_start("task", "new", day, &serde_json::json!({})).expect("new");
+        s.metric_start("task", "new", day, &serde_json::json!({}))
+            .expect("new");
         let task = Uuid::now_v7();
         let old = day - time::Duration::days(50);
         s.add_event(Some(task), "w", "note", &serde_json::json!({}), None, old)
@@ -2085,7 +2466,9 @@ mod tests {
         // Two at a time, the oldest first; what began at `before` stays.
         assert_eq!(s.prune_metrics(day, 2).expect("prune"), 2);
         let left = |s: &Store| -> Vec<String> {
-            let all = s.metrics_since(OffsetDateTime::UNIX_EPOCH).expect("metrics");
+            let all = s
+                .metrics_since(OffsetDateTime::UNIX_EPOCH)
+                .expect("metrics");
             all.into_iter().map(|m| m.id).collect()
         };
         assert_eq!(left(&s), ["old2", "old3", "old4", "new"]);
@@ -2186,6 +2569,7 @@ mod tests {
             prompt: "p".into(),
             approvals: "supervisor".into(),
             policy: None,
+            hold: None,
             state: "running".into(),
             result: None,
             usage: None,
@@ -2193,6 +2577,12 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            done_when: None,
+            expects: None,
+            shape: None,
+            max_steps: None,
+            result_json: None,
+            owner: Default::default(),
             created_at: now(),
             updated_at: now(),
         };
@@ -2289,6 +2679,41 @@ mod tests {
         let s = Store { conn };
         let got = s.task(id).expect("q").expect("kept");
         assert_eq!(got.policy, None);
+    }
+
+    #[test]
+    fn old_tasks_table_gains_the_owner_columns() {
+        let conn = Connection::open_in_memory().expect("open");
+        let id = Uuid::now_v7();
+        conn.execute_batch(&format!(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, worker TEXT NOT NULL, supervisor TEXT NOT NULL,
+                prompt TEXT NOT NULL, approvals TEXT NOT NULL, state TEXT NOT NULL,
+                result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks VALUES ('{id}', 'w', 's', 'p', 'supervisor', 'done', NULL,
+                '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');"
+        ))
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let mut t = s.task(id).expect("q").expect("kept");
+        assert_eq!(t.owner, Owner::default());
+        t.id = Uuid::now_v7();
+        t.state = "running".into();
+        t.owner = Owner {
+            repo: Some("https://github.com/a/b.git".into()),
+            branch: Some("feat".into()),
+            pr: Some("12".into()),
+            role: Some("implementer".into()),
+        };
+        s.insert_task(&t).expect("insert");
+        let got = s.task(t.id).expect("q").expect("task");
+        assert_eq!(got.owner, t.owner);
+        let open = s.open_tasks_for_pr("12").expect("q");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, t.id);
     }
 
     #[test]

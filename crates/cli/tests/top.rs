@@ -39,7 +39,7 @@ say '{"type":"agent_settled","aborted":false}'
 while read -r line; do :; done
 "#;
 
-const KEYS: &str = "g graph · w tree · t timeline · s stats · k asks · f focus  ←↑↓→ · enter · c cancel · h handover · q";
+const KEYS: &str = "g/w/t/s/k/b view · f focus · ←↑↓→ · enter · c cancel · h handover · q";
 
 fn top(home: &Path, columns: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_comos"));
@@ -116,7 +116,7 @@ fn once_draws_the_workers_and_what_waits() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n\n[programs]\nclaude = \"{}\"\npi = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n\n[programs]\nclaude = \"{}\"\npi = \"{}\"\n",
             script("lead.sh", LEAD),
             script("helper.sh", HELPER),
         ),
@@ -366,7 +366,7 @@ fn hook_model_shows_in_peers_and_top_once() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n\n[programs]\npi = \"{}\"\n",
             helper_path.display()
         ),
     )
@@ -526,7 +526,7 @@ fn asks_between_live_agents_show_without_any_worker() {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("h");
     std::fs::create_dir_all(&home).expect("home");
-    std::fs::write(home.join("config.toml"), "[wake]\nenabled = false\n").expect("config");
+    std::fs::write(home.join("config.toml"), "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n").expect("config");
     let _guard = common::DaemonGuard::new(&home);
     let mut asker = Mcp::start(&home, "pi", "p", dir.path());
     let mut answerer = Mcp::start(&home, "claude", "p", dir.path());

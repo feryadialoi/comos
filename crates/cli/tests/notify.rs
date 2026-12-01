@@ -29,7 +29,7 @@ fn home_with_notify(dir: &Path, config: &str) -> (PathBuf, PathBuf) {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[notify]\ncommand = [\"/bin/sh\", \"{}\", \"{}\"]\n{config}",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[notify]\ncommand = [\"/bin/sh\", \"{}\", \"{}\"]\n{config}",
             script.display(),
             events.display(),
         ),

@@ -43,7 +43,7 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
             silent.display()
         ),
     )
@@ -79,7 +79,13 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
         dispatched(&first),
         json!({ "by": "human", "prompt": prompt })
     );
-    let mut fields: Vec<&String> = first["task"].as_object().expect("task").keys().collect();
+    // repo and branch come from the git checkout the worker is in, and may be absent.
+    let mut fields: Vec<&String> = first["task"]
+        .as_object()
+        .expect("task")
+        .keys()
+        .filter(|k| !["repo", "branch", "pr", "role"].contains(&k.as_str()))
+        .collect();
     fields.sort();
     assert_eq!(
         fields,
