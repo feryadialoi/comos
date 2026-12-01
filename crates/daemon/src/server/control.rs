@@ -46,6 +46,11 @@ pub(super) struct WorkerSlot {
     stopping: bool,
     /// Turns of the current task tried again after a transient failure.
     retries: u32,
+    /// Tool calls of the current task since its last file change (DESIGN.md 16.12).
+    steps: steps::StepGuard,
+    /// Counts the waits of the current task on background jobs, so a bound set for an
+    /// earlier wait does not end a later one.
+    background_waits: u64,
 }
 
 /// The worker slots by name, which this derefs to, and the names reserved beside them. One
@@ -221,6 +226,9 @@ pub(super) struct WorkerInfo {
     /// starting, idle, busy, checking, awaiting_approval, exited
     state: &'static str,
     current_task: Option<Uuid>,
+    /// The current task's finish condition, as its dispatch gave it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    done_when: Option<String>,
     queued: usize,
     session: Option<String>,
     /// Summed over the turns of this worker; null until its CLI reports any.
@@ -321,6 +329,15 @@ pub(super) struct DispatchParams {
     /// worker's directory takes over from it, which must be idle.
     #[serde(default)]
     fresh: bool,
+    /// The finish condition, told to the worker with the prompt (DESIGN.md 16.12).
+    done_when: Option<String>,
+    /// Steer the worker after this many tool calls without a file change; `0` is off. The
+    /// `[workers]` default without it.
+    max_steps_without_change: Option<u32>,
+    /// `json`: the final text ends with one JSON object, stored as the task's `result_json`.
+    expects: Option<String>,
+    /// The shape of that object: text, or a JSON value taken as its text.
+    shape: Option<Value>,
 }
 
 /// A list of paths, or one string of them separated by commas.
@@ -380,6 +397,11 @@ pub(super) struct StatusParams {
 #[derive(Deserialize)]
 pub(super) struct TasksParams {
     limit: Option<u32>,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ResultParams {
+    task: Uuid,
 }
 
 #[derive(Deserialize)]
@@ -505,6 +527,8 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
     };
     // Where the whole text is: the task's events and result, or the worker's events.
     let whole = match task {
+        // A final text is read whole with comos_result (DESIGN.md 16.12).
+        Some(id) if kind == "turn_ended" => format!("comos_result {id}"),
         Some(id) => format!("comos_watch {id}"),
         None => format!("comos events --worker {worker}"),
     };
@@ -523,12 +547,20 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
                 }
                 None => String::new(),
             };
-            fit(
+            // The JSON a task was asked to end with is data, never cut.
+            let json = match data.get("result_json") {
+                Some(v) if !v.is_null() => format!("\n{}", result::json_mail_line(Some(v))),
+                _ if data["expects"] == "json" => format!("\n{}", result::json_mail_line(None)),
+                _ => String::new(),
+            };
+            let body = fit(
                 format!("{subject}: {}\n", field("outcome")),
                 field("text"),
                 limit,
-            )
+            );
+            format!("{body}{json}")
         }
+        "stalled" => format!("{subject}: {}", field("note")),
         "approval_needed" => {
             let id = field("request_id");
             let sup = field("supervisor");
@@ -1500,6 +1532,7 @@ impl Daemon {
             session: row.session.clone(),
             usage: None,
             context_tokens: None,
+            done_when: None,
             started_at: row.started_at,
         };
         let mut workers = self.workers();
@@ -1523,6 +1556,8 @@ impl Daemon {
                 wrapping: None,
                 stopping: false,
                 retries: 0,
+                steps: steps::StepGuard::default(),
+                background_waits: 0,
             },
         );
         // A worker above may have been killed, or exited, while this one was launched.
@@ -1586,12 +1621,26 @@ impl Daemon {
                 self.start_next(name);
             }
             Event::Tool { name: tool, detail } => {
+                let alert = match self.workers().get_mut(name) {
+                    Some(w) if current.is_some() && w.check.is_none() => {
+                        w.steps.on_tool(&tool, &detail)
+                    }
+                    _ => None,
+                };
                 self.event(
                     current,
                     name,
                     "tool",
                     json!({ "name": tool, "detail": detail }),
                 );
+                if let (Some(task), Some(alert)) = (current, alert) {
+                    self.stalled(name, task, alert);
+                }
+            }
+            Event::BackgroundWait { jobs } => {
+                if let Some(task) = current {
+                    self.bound_background_wait(name, task, jobs);
+                }
             }
             Event::Said { text } => {
                 let text: String = text.chars().take(SAID_MAX).collect();
@@ -1949,6 +1998,7 @@ impl Daemon {
         match self.workers().get_mut(name) {
             Some(w) if w.info.current_task == Some(task) => {
                 w.info.current_task = None;
+                w.info.done_when = None;
                 w.info.state = "idle";
                 w.approvals.clear();
                 w.check = None;
@@ -1960,6 +2010,18 @@ impl Daemon {
             .store()
             .set_task_state(task, state, Some(&text), OffsetDateTime::now_utc());
         let mut data = json!({ "outcome": state, "text": text, "usage": usage });
+        // A task asked to end with a JSON object: it is stored and mailed whole, or the mail
+        // says it was missing or invalid; the outcome stays as it is.
+        let expects = self.store().task(task).ok().flatten().and_then(|t| t.expects);
+        if expects.as_deref() == Some("json") {
+            data["expects"] = json!("json");
+            if let Some(value) = result::last_json_object(&text) {
+                if let Err(e) = self.store().set_task_result_json(task, &value) {
+                    eprintln!("comosd: could not store the result_json of {task}: {e}");
+                }
+                data["result_json"] = value;
+            }
+        }
         // Out of usage: the supervisor dispatches it again once the limit resets.
         if state == "failed"
             && let Failure::UsageLimit { resets } = classify_failure(&text)
@@ -2069,10 +2131,24 @@ impl Daemon {
             w.current_wall = w.walls.remove(&task);
             (task, w.current_wall, w.commands.clone())
         };
-        let prompt = match self.store().task(task) {
-            Ok(Some(t)) => t.prompt,
+        let row = match self.store().task(task) {
+            Ok(Some(t)) => t,
             _ => return,
         };
+        // The worker reads the finish condition and the answer format with the prompt.
+        let prompt = result::task_prompt(
+            &row.prompt,
+            row.done_when.as_deref(),
+            row.expects.as_deref() == Some("json"),
+            row.shape.as_deref(),
+        );
+        if let Some(w) = self.workers().get_mut(name)
+            && w.info.current_task == Some(task)
+        {
+            w.info.done_when = row.done_when.clone();
+            w.steps = steps::StepGuard::new(row.max_steps.unwrap_or(0));
+            w.background_waits = 0;
+        }
         let _ = self
             .store()
             .set_task_state(task, "running", None, OffsetDateTime::now_utc());
@@ -2101,6 +2177,77 @@ impl Daemon {
         }
     }
 
+    /// The worker of `task` has taken a run of tool calls without changing a file
+    /// (DESIGN.md 16.12): steer it once, and tell the supervisor with a `stalled` event.
+    fn stalled(self: &Arc<Self>, name: &str, task: Uuid, alert: steps::StepAlert) {
+        let (n, steered, note) = match alert {
+            steps::StepAlert::Steer(n) => {
+                if let Some(w) = self.workers().get(name) {
+                    let _ = w.commands.send(Command::Steer(steps::steer_text(n)));
+                }
+                (n, true, steps::steered_mail_text(n))
+            }
+            steps::StepAlert::Mail(n) => {
+                let note = match self.workers().get(name) {
+                    Some(w) => w.steps.mail_note(n),
+                    None => steps::mail_text(n),
+                };
+                (n, false, note)
+            }
+        };
+        self.event(
+            Some(task),
+            name,
+            "stalled",
+            json!({ "steps": n, "steered": steered, "note": note }),
+        );
+    }
+
+    /// The worker's final text has arrived and it waits on background jobs: after
+    /// `[workers] background_wait_s` with the task still waiting, end it and stop the jobs.
+    fn bound_background_wait(self: &Arc<Self>, name: &str, task: Uuid, jobs: Vec<String>) {
+        let secs = self.cfg.workers.background_wait_s;
+        let wait = match self.workers().get_mut(name) {
+            Some(w) if w.info.current_task == Some(task) => {
+                w.background_waits += 1;
+                w.background_waits
+            }
+            _ => return,
+        };
+        let d = self.clone();
+        let worker = name.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(secs)).await;
+            let commands = match d.workers().get(&worker) {
+                Some(w)
+                    if w.info.current_task == Some(task)
+                        && w.background_waits == wait
+                        && w.check.is_none() =>
+                {
+                    w.commands.clone()
+                }
+                _ => return,
+            };
+            let text = format!(
+                "waited {secs}s for background jobs after the final report, ending the task \
+                 and stopping them: {}",
+                jobs.join("; ")
+            );
+            d.event(Some(task), &worker, "note", json!({ "text": text }));
+            let _ = commands.send(Command::StopBackground);
+        });
+    }
+
+    /// One task as stored, without its prompt: the whole final text and `result_json`, so a
+    /// supervisor never needs the event log to read a report.
+    pub(super) fn task_result(&self, p: ResultParams) -> RpcResult {
+        let mut task = to_value(self.task_row(p.task)?)?;
+        if let Some(fields) = task.as_object_mut() {
+            fields.remove("prompt");
+        }
+        Ok(task)
+    }
+
     pub(super) fn dispatch_task(self: &Arc<Self>, mut p: DispatchParams) -> RpcResult {
         self.actor(&p.caller)?;
         // A new session for this task: the context the worker carries is not read again.
@@ -2122,6 +2269,20 @@ impl Daemon {
         {
             return Err(RpcError::invalid_params("policy must be worktree"));
         }
+        if p.expects.as_deref().is_some_and(|e| e != "json") {
+            return Err(RpcError::invalid_params("expects must be json"));
+        }
+        if p.shape.is_some() && p.expects.is_none() {
+            return Err(RpcError::invalid_params("shape goes with expects json"));
+        }
+        let shape = match p.shape.take() {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s),
+            Some(other) => Some(other.to_string()),
+        };
+        let max_steps = p
+            .max_steps_without_change
+            .unwrap_or(self.cfg.workers.max_steps_without_change);
         let allow = allow_paths(&p.allow_read, &p.allow_write)?;
         if !allow.is_empty() && p.policy.as_deref() != Some("worktree") {
             return Err(RpcError::invalid_params(
@@ -2158,6 +2319,11 @@ impl Daemon {
             handoff: None,
             handed_from: None,
             allow,
+            done_when: p.done_when.clone().filter(|d| !d.trim().is_empty()),
+            expects: p.expects.clone(),
+            shape,
+            max_steps: (max_steps > 0).then_some(max_steps),
+            result_json: None,
             created_at: now,
             updated_at: now,
         };
@@ -2492,6 +2658,7 @@ impl Daemon {
             match d.workers().get_mut(&worker) {
                 Some(w) if w.info.current_task == Some(task_id) => {
                     w.info.current_task = None;
+                    w.info.done_when = None;
                     w.approvals.clear();
                 }
                 _ => return,
@@ -2647,6 +2814,12 @@ impl Daemon {
             handoff: None,
             handed_from: Some(old.id),
             allow: old.allow.clone(),
+            // The successor is held to the same finish condition and answer format.
+            done_when: old.done_when.clone(),
+            expects: old.expects.clone(),
+            shape: old.shape.clone(),
+            max_steps: old.max_steps,
+            result_json: None,
             created_at: now,
             updated_at: now,
         };
@@ -2876,6 +3049,7 @@ mod tests {
                 session: None,
                 usage: None,
                 context_tokens: None,
+            done_when: None,
                 started_at: OffsetDateTime::now_utc(),
             },
             commands: mpsc::unbounded_channel().0,
@@ -2891,6 +3065,8 @@ mod tests {
             wrapping: None,
             stopping: false,
             retries: 0,
+            steps: steps::StepGuard::default(),
+            background_waits: 0,
         }
     }
 
@@ -2932,6 +3108,11 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            done_when: None,
+            expects: None,
+            shape: None,
+            max_steps: None,
+            result_json: None,
             created_at: at(ended),
             updated_at: at(ended),
         };
@@ -3346,7 +3527,7 @@ mod tests {
         let head = format!("task {id} on claude.p.w1: done\n");
         assert!(mail.starts_with(&head), "{mail}");
         let kept = mail.matches('x').count();
-        let note = format!("\n(cut, {} more characters: comos_watch {id})", 6000 - kept);
+        let note = format!("\n(cut, {} more characters: comos_result {id})", 6000 - kept);
         assert!(mail.ends_with(&note), "{mail}");
         assert_eq!(mail.chars().count(), head.chars().count() + kept + note.chars().count());
 

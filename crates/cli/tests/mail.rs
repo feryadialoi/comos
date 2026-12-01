@@ -180,20 +180,16 @@ done
     let kept = body.matches('x').count();
     assert!(
         text.ends_with(&format!(
-            "x\n(cut, {} more characters: comos_watch {id})",
+            "x\n(cut, {} more characters: comos_result {id})",
             6000 - kept
         )),
         "{text}"
     );
 
-    // The pointer holds: comos_watch has the whole final text.
-    let watched = sup.tool("comos_watch", json!({ "task": task, "since": 0 }));
-    let ended = watched["events"]
-        .as_array()
-        .and_then(|e| e.iter().find(|e| e["kind"] == "turn_ended"))
-        .expect("turn_ended event");
-    assert_eq!(ended["data"]["text"], json!("x".repeat(6000)));
-    assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
+    // The pointer holds: comos_result has the whole final text.
+    let got = sup.tool("comos_result", json!({ "task": task }));
+    assert_eq!(got["result"], json!("x".repeat(6000)));
+    assert_eq!(got["state"], json!("done"), "{got}");
     sup.tool("comos_kill", json!({ "worker": worker }));
 }
 

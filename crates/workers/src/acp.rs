@@ -463,6 +463,7 @@ impl Protocol for Acp {
         }
         match cmd {
             Command::Prompt(t) => self.prompt(t, out),
+            Command::StopBackground => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.cancel(out);

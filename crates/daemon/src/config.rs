@@ -214,6 +214,13 @@ pub struct WorkersConfig {
     /// A worker whose context is past this many tokens gets a warning with each dispatch:
     /// every turn pays to read all of it. `0` never warns.
     pub context_warn_tokens: u64,
+    /// Steer a worker once it has taken this many tool calls in a task without changing a
+    /// file, and mail its supervisor; mail again at twice as many. `0` is off. A dispatch's
+    /// `max_steps_without_change` overrides it.
+    pub max_steps_without_change: u32,
+    /// A task whose final text has arrived but whose worker still waits on background jobs
+    /// ends after this many seconds, and the jobs are stopped.
+    pub background_wait_s: u64,
 }
 
 impl Default for WorkersConfig {
@@ -222,6 +229,8 @@ impl Default for WorkersConfig {
             mcp: Vec::new(),
             retry_delays_s: vec![30, 60, 120],
             context_warn_tokens: 150_000,
+            max_steps_without_change: 0,
+            background_wait_s: 300,
         }
     }
 }

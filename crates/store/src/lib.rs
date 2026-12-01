@@ -95,6 +95,21 @@ pub struct Task {
     /// Paths outside the worker's directory its supervisor allowed under the worktree policy.
     #[serde(default, skip_serializing_if = "AllowPaths::is_empty")]
     pub allow: AllowPaths,
+    /// The finish condition the dispatch gave.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done_when: Option<String>,
+    /// "json" when the task's final text ends with a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expects: Option<String>,
+    /// The shape asked for, as text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    /// Steps without a file change before the worker is steered; None = off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_steps: Option<u32>,
+    /// The JSON object parsed from the final text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_json: Option<serde_json::Value>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
@@ -207,6 +222,13 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>("allow")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
+        done_when: row.get("done_when")?,
+        expects: row.get("expects")?,
+        shape: row.get("shape")?,
+        max_steps: row.get("max_steps")?,
+        result_json: row
+            .get::<_, Option<String>>("result_json")?
+            .and_then(|s| serde_json::from_str(&s).ok()),
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -377,6 +399,10 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("messages", "state", "TEXT")?;
     add("messages", "progress", "TEXT")?;
     add("tasks", "allow", "TEXT")?;
+    for column in ["done_when", "expects", "shape", "result_json"] {
+        add("tasks", column, "TEXT")?;
+    }
+    add("tasks", "max_steps", "INTEGER")?;
     Ok(())
 }
 
@@ -637,8 +663,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow, done_when, expects, shape, max_steps, result_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -655,8 +681,22 @@ impl Store {
                 t.handoff,
                 t.handed_from.map(|id| id.to_string()),
                 (!t.allow.is_empty())
-                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default())
+                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default()),
+                t.done_when,
+                t.expects,
+                t.shape,
+                t.max_steps,
+                t.result_json.as_ref().map(serde_json::Value::to_string)
             ],
+        )?;
+        Ok(())
+    }
+
+    /// Record the JSON object parsed from a task's final text.
+    pub fn set_task_result_json(&self, id: Uuid, value: &serde_json::Value) -> Result<()> {
+        self.conn.execute(
+            "UPDATE tasks SET result_json = ?2 WHERE id = ?1",
+            params![id.to_string(), value.to_string()],
         )?;
         Ok(())
     }
@@ -1466,6 +1506,81 @@ mod tests {
     }
 
     #[test]
+    fn migrates_task_table_without_result_columns() {
+        let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
+        {
+            let conn = Connection::open(&path).expect("open raw sqlite");
+            conn.execute_batch(
+                "CREATE TABLE tasks (
+                    id TEXT PRIMARY KEY,
+                    worker TEXT NOT NULL,
+                    supervisor TEXT NOT NULL,
+                    prompt TEXT NOT NULL,
+                    approvals TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    result TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );",
+            )
+            .expect("create legacy tasks table");
+            conn.execute(
+                "INSERT INTO tasks (id,worker,supervisor,prompt,approvals,state,created_at,updated_at)
+                 VALUES (?1,'w','s','p','supervisor','done',?2,?2)",
+                params![Uuid::now_v7().to_string(), ts(now()).expect("ts")],
+            )
+            .expect("insert legacy task");
+        }
+        let store = Store::open(&path).expect("open and migrate");
+        let tasks = store.tasks(10).expect("read migrated tasks");
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].done_when, None);
+        assert_eq!(tasks[0].expects, None);
+        assert_eq!(tasks[0].shape, None);
+        assert_eq!(tasks[0].max_steps, None);
+        assert_eq!(tasks[0].result_json, None);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn task_result_fields_round_trip() {
+        let s = Store::open_in_memory().expect("open");
+        let t = Task {
+            id: Uuid::now_v7(),
+            worker: "w".into(),
+            supervisor: "s".into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            policy: None,
+            state: "running".into(),
+            result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
+            allow: Default::default(),
+            done_when: Some("tests pass".into()),
+            expects: Some("json".into()),
+            shape: Some("{\"ok\": bool}".into()),
+            max_steps: Some(12),
+            result_json: None,
+            created_at: now(),
+            updated_at: now(),
+        };
+        s.insert_task(&t).expect("insert");
+        let got = s.task(t.id).expect("get").expect("exists");
+        assert_eq!(got.done_when.as_deref(), Some("tests pass"));
+        assert_eq!(got.expects.as_deref(), Some("json"));
+        assert_eq!(got.shape.as_deref(), Some("{\"ok\": bool}"));
+        assert_eq!(got.max_steps, Some(12));
+        assert_eq!(got.result_json, None);
+        let v = serde_json::json!({"ok": true, "n": [1, 2]});
+        s.set_task_result_json(t.id, &v).expect("set");
+        let got = s.task(t.id).expect("get").expect("exists");
+        assert_eq!(got.result_json, Some(v));
+    }
+
+    #[test]
     fn migrates_worker_table_without_worktree_columns() {
         let path = std::env::temp_dir().join(format!("comos-store-migrate-{}.db", Uuid::now_v7()));
         {
@@ -1826,6 +1941,11 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            done_when: None,
+            expects: None,
+            shape: None,
+            max_steps: None,
+            result_json: None,
             created_at: now(),
             updated_at: now(),
         };
@@ -2374,6 +2494,11 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            done_when: None,
+            expects: None,
+            shape: None,
+            max_steps: None,
+            result_json: None,
             created_at: now(),
             updated_at: now(),
         };
