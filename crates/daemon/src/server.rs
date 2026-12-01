@@ -28,7 +28,7 @@ mod stats;
 mod warm;
 mod user_mcp;
 
-pub use policy::{Subject, subject};
+pub use policy::{Parsed, Subject, parse, subject};
 
 use crate::config::Config;
 use crate::paths::Paths;
@@ -73,8 +73,8 @@ struct Daemon {
     expired: exchange::Expired,
     /// What each woken turn is doing, by the ask it answers.
     answering: exchange::Answering,
-    /// Compiled `[policy] hold` regexes (DESIGN.md section 9.7).
-    policy_hold: Vec<regex::Regex>,
+    /// Compiled `[policy] hold` rules: regexes, `cmd:` and `mcp:` globs (DESIGN.md section 9.7).
+    policy_hold: policy::Hold,
     /// Open client connections on the unix socket.
     connections: AtomicUsize,
     /// Incremented whenever new activity starts so short bursts still reset the idle timer.
