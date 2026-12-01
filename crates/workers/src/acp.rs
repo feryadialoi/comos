@@ -34,6 +34,8 @@ pub struct Acp {
     model: Option<String>,
     /// The model the agent says it runs.
     running: Option<String>,
+    /// The model ids the session offers (agy's `models.availableModels`), when it lists them.
+    offered: Option<Vec<String>>,
     resume: Option<String>,
     can_load: bool,
     mcp: Option<crate::Mcp>,
@@ -64,6 +66,7 @@ impl Acp {
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
             running: None,
+            offered: None,
             resume: spec.resume.clone(),
             can_load: false,
             mcp: spec.mcp.clone(),
@@ -261,6 +264,7 @@ impl Acp {
                 }
                 self.session = str_at(msg, "/result/sessionId").map(str::to_owned);
                 self.running = session_model(msg);
+                self.offered = offered_models(msg);
                 let sid = self.session.clone().unwrap_or_default();
                 match self.model.clone() {
                     Some(m) if self.kind == AgentKind::Opencode => self.request(
@@ -287,6 +291,7 @@ impl Acp {
                 }
                 self.session = self.resume.clone();
                 self.running = session_model(msg);
+                self.offered = offered_models(msg);
                 let sid = self.session.clone().unwrap_or_default();
                 if let Some(m) = self.model.clone() {
                     if self.kind == AgentKind::Opencode {
@@ -313,8 +318,22 @@ impl Acp {
                     Some(e) => out.event(Event::Note {
                         text: format!("model not set, using the default: {e}"),
                     }),
-                    // An empty answer (agy) means the model asked for now runs.
-                    None => self.running = session_model(msg).or_else(|| self.model.clone()),
+                    // agy answers `{}` even for a model it does not have and keeps running its
+                    // default, so an empty answer means the model asked for runs only when the
+                    // session offered it.
+                    None => match (&self.model, &self.offered) {
+                        (Some(m), Some(offered)) if !offered.contains(m) => {
+                            out.event(Event::Note {
+                                text: format!(
+                                    "model {m} is not offered by {} (it offers {}); it runs {}",
+                                    self.kind.as_str(),
+                                    offered.join(", "),
+                                    self.running.as_deref().unwrap_or("its default")
+                                ),
+                            })
+                        }
+                        _ => self.running = session_model(msg).or_else(|| self.model.clone()),
+                    },
                 }
                 self.become_ready(out);
             }
@@ -344,6 +363,18 @@ impl Acp {
 /// The input of a tool call or of an update to one, shortened for display.
 fn tool_input(u: &Value) -> Option<String> {
     u.get("rawInput").or_else(|| u.get("args")).map(compact)
+}
+
+/// The model ids a response that describes the session offers, when it lists them.
+fn offered_models(response: &Value) -> Option<Vec<String>> {
+    let list = response
+        .pointer("/result/models/availableModels")?
+        .as_array()?;
+    Some(
+        list.iter()
+            .filter_map(|m| str_at(m, "/modelId").map(str::to_owned))
+            .collect(),
+    )
 }
 
 /// The current model in a response that describes the session.
@@ -591,9 +622,40 @@ mod tests {
             Some("gemini-4-neon-high")
         );
         let set = json!({ "jsonrpc": "2.0", "result": {}, "id": 3 });
+        // An offered model, answered `{}`: it runs.
+        assert_eq!(
+            ready_model(
+                AgentKind::Agy,
+                Some("gemini-4-neon-xhigh"),
+                vec![new.clone(), set.clone()]
+            )
+            .as_deref(),
+            Some("gemini-4-neon-xhigh")
+        );
+        // A model the session does not offer is answered `{}` as well, but agy keeps its
+        // default (seen live on 2026-12-01 with gemini-3.8-flash-low): that is what runs.
         assert_eq!(
             ready_model(AgentKind::Agy, Some("gemini-3.8-flash-low"), vec![new, set]).as_deref(),
-            Some("gemini-3.8-flash-low")
+            Some("gemini-4-neon-high")
+        );
+    }
+
+    #[test]
+    fn a_model_agy_does_not_offer_is_reported_in_a_note() {
+        let new = captured(include_str!("../tests/fixtures/agy-model.jsonl")).remove(0);
+        let mut s = spec(AgentKind::Agy);
+        s.model = Some("gemini-3.8-flash-low".into());
+        let steps = vec![
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 1, "result": { "protocolVersion": 1 } })),
+            Step::Line(new),
+            Step::Line(json!({ "jsonrpc": "2.0", "result": {}, "id": 3 })),
+        ];
+        let events = run(&mut Acp::new(&s), steps).1;
+        assert!(
+            events.iter().any(|e| matches!(e, Event::Note { text }
+                if text.contains("gemini-3.8-flash-low is not offered")
+                    && text.contains("runs gemini-4-neon-high"))),
+            "{events:?}"
         );
     }
 

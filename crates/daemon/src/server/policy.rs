@@ -714,9 +714,12 @@ fn mcp_call(tool: &str, detail: &str) -> Option<(String, String)> {
         let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(detail.trim()) else {
             return None;
         };
+        // codex sends `server` and `tool`; agy `ServerName` and `ToolName`.
         let field = |keys: [&str; 2]| {
-            keys.iter()
-                .find_map(|k| fields.get(*k).and_then(Value::as_str))
+            fields
+                .iter()
+                .find(|(k, _)| keys.iter().any(|want| k.eq_ignore_ascii_case(want)))
+                .and_then(|(_, v)| v.as_str())
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned)
         };
@@ -1812,7 +1815,8 @@ mod tests {
             .to_string();
         let why = comos_in_test("Edit", &edit).expect("held");
         assert!(why.starts_with("path targets ~/.comos:"), "{why}");
-        let redirect = json!({ "command": "echo x > /Users/tester/.comos/config.toml" }).to_string();
+        let redirect =
+            json!({ "command": "echo x > /Users/tester/.comos/config.toml" }).to_string();
         assert!(comos_in_test("Bash", &redirect).is_some());
         let build = json!({ "command": "cargo build" }).to_string();
         assert_eq!(comos_in_test("Bash", &build), None);
@@ -2545,6 +2549,14 @@ mod tests {
         assert!(held_tool("mcpToolCall", &codex).is_some());
         let read = json!({ "server": "slack", "tool": "read_channel" }).to_string();
         assert_eq!(held_tool("mcpToolCall", &read), None);
+        // agy, as a live run sent it on 2026-12-01: capitalised field names.
+        let agy = json!({ "Arguments": { "text": "hi" }, "ServerName": "slack", "ToolName": "send_message" })
+            .to_string();
+        assert!(held_tool("MCP Tool send_message", &agy).is_some());
+        assert!(matches!(
+            parse("MCP Tool send_message", &agy),
+            Parsed::Mcp { ref server, ref tool } if server == "slack" && tool == "send_message"
+        ));
         // A hold rule wins over allow_tools.
         let allow = vec!["mcp__slack__send_message".to_owned()];
         let d = decide(
