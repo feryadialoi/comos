@@ -36,6 +36,7 @@ use crate::{
 
 pub struct Claude {
     model: Option<String>,
+    bypass: bool,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
     user_mcp: Option<std::path::PathBuf>,
@@ -67,6 +68,7 @@ impl Claude {
     pub fn new(spec: &Spec) -> Self {
         Claude {
             model: spec.model.clone(),
+            bypass: spec.bypass,
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
             user_mcp: spec.user_mcp.config.clone(),
@@ -202,14 +204,17 @@ impl Protocol for Claude {
             "stream-json",
             "--verbose",
             "--replay-user-messages",
-            "--permission-prompt-tool",
-            "stdio",
             // None of the user's, plugins' or claude.ai's servers: only those given here.
             "--strict-mcp-config",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if self.bypass {
+            a.push("--dangerously-skip-permissions".into());
+        } else {
+            a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+        }
         if let Some(m) = &self.model {
             a.extend(["--model".into(), m.clone()]);
         }
@@ -498,6 +503,22 @@ mod tests {
                 .any(|w| w == ["--permission-prompt-tool", "stdio"]),
             "{a:?}"
         );
+        assert!(a.windows(2).any(|w| w == ["--model", "m1"]));
+        assert!(!a.iter().any(|x| x == "--dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn bypass_skips_permissions_instead_of_the_stdio_tool() {
+        let s = Spec {
+            bypass: true,
+            ..spec(AgentKind::Claude)
+        };
+        let a = Claude::new(&s).args();
+        assert!(
+            a.iter().any(|x| x == "--dangerously-skip-permissions"),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x == "--permission-prompt-tool"), "{a:?}");
         assert!(a.windows(2).any(|w| w == ["--model", "m1"]));
     }
 

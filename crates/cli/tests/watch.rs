@@ -43,7 +43,7 @@ fn watch_sends_the_prompt_only_from_cursor_zero() {
     std::fs::write(
         home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[programs]\nclaude = \"{}\"\n",
             silent.display()
         ),
     )

@@ -62,7 +62,7 @@ fn paired_daemons_ask_reply_bounce_and_queue_across_hosts() {
     for (h, extra) in [(&a_home, ""), (&b_home, LISTEN)] {
         std::fs::create_dir_all(h).expect("home");
         // Live delivery only: never wake a real agent from this test.
-        std::fs::write(h.join("config.toml"), format!("[wake]\nenabled = false\n{extra}"))
+        std::fs::write(h.join("config.toml"), format!("[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n{extra}"))
             .expect("config");
     }
     let _a_guard = DaemonGuard::new(&a_home);
@@ -183,7 +183,7 @@ fn pairing_with_a_new_address_does_not_wait_for_the_dial_to_the_old_one() {
         std::fs::create_dir_all(h).expect("home");
         std::fs::write(
             h.join("config.toml"),
-            format!("[wake]\nenabled = false\n{extra}"),
+            format!("[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n{extra}"),
         )
         .expect("config");
     }
@@ -231,7 +231,7 @@ fn paired(dir: &Path, b_config: &str) -> (PathBuf, PathBuf, String) {
         std::fs::create_dir_all(h).expect("home");
         std::fs::write(
             h.join("config.toml"),
-            format!("[wake]\nenabled = false\n{extra}"),
+            format!("[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n{extra}"),
         )
         .expect("config");
     }
@@ -270,7 +270,7 @@ fn a_worker_without_an_endpoint_reaches_a_paired_host_as_itself() {
     // `a` reads its config when it starts, so it starts again to have the script too.
     std::fs::write(
         a_home.join("config.toml"),
-        format!("[wake]\nenabled = false\n{programs}"),
+        format!("[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n{programs}"),
     )
     .expect("config");
     stop_daemon(&a_home);
@@ -628,7 +628,7 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
     std::fs::write(
         a_home.join("config.toml"),
         format!(
-            "[wake]\nenabled = false\n[notify]\ncommand = [\"/bin/sh\", \"{}\", \"{}\"]\n",
+            "[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n[notify]\ncommand = [\"/bin/sh\", \"{}\", \"{}\"]\n",
             script.display(),
             events.display(),
         ),
@@ -636,7 +636,7 @@ fn remote_human_supervisor_gets_notified_over_mesh() {
     .expect("a config");
     std::fs::write(
         b_home.join("config.toml"),
-        format!("[wake]\nenabled = false\n{LISTEN}[programs]\nclaude = \"/usr/bin/false\"\n"),
+        format!("[tiers]\nallow_default_model = true\n[wake]\nenabled = false\n{LISTEN}[programs]\nclaude = \"/usr/bin/false\"\n"),
     )
     .expect("b config");
 

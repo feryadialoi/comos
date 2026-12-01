@@ -459,6 +459,34 @@ fn decide_shell(cwd: &Path, detail: &str, home: Option<&Path>, extra: Extra) -> 
     Decision::Allow(rule.into())
 }
 
+/// Why a call under `auto` with hold on goes to the supervisor although no hold rule matched:
+/// it writes a file under the real `~/.comos`, by an edit tool or a shell path (a redirect
+/// target is no longer in the text hold rules read). `None` when it does not.
+pub fn touches_real_comos(tool: &str, detail: &str) -> Option<String> {
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from);
+    touches_real_comos_with(tool, detail, home.as_deref())
+}
+
+fn touches_real_comos_with(tool: &str, detail: &str, home: Option<&Path>) -> Option<String> {
+    let paths = if is_file_call(tool, detail) {
+        if is_read(tool, detail) {
+            return None;
+        }
+        extract_edit_paths(detail)
+    } else if is_shell_call(tool, detail) {
+        let cmd = extract_command(detail).unwrap_or_else(|_| detail.to_owned());
+        extract_shell_absolute_paths(&cmd)
+    } else {
+        return None;
+    };
+    paths
+        .into_iter()
+        .find(|raw| is_under_real_comos(raw, home))
+        .map(|raw| format!("path targets ~/.comos: {raw}"))
+}
+
 fn extract_edit_paths(detail: &str) -> Vec<String> {
     let trimmed = detail.trim();
     if trimmed.is_empty() {
@@ -1770,6 +1798,24 @@ mod tests {
     fn eval_bash(cmd: &str) -> Decision {
         let detail = json!({ "command": cmd }).to_string();
         eval("Bash", &detail)
+    }
+
+    fn comos_in_test(tool: &str, detail: &str) -> Option<String> {
+        touches_real_comos_with(tool, detail, Some(test_home()))
+    }
+
+    #[test]
+    fn auto_holds_writes_into_the_real_comos_home() {
+        let inside = json!({ "file_path": "src/lib.rs", "new_string": "x" }).to_string();
+        assert_eq!(comos_in_test("Edit", &inside), None);
+        let edit = json!({ "file_path": "/Users/tester/.comos/config.toml", "new_string": "x" })
+            .to_string();
+        let why = comos_in_test("Edit", &edit).expect("held");
+        assert!(why.starts_with("path targets ~/.comos:"), "{why}");
+        let redirect = json!({ "command": "echo x > /Users/tester/.comos/config.toml" }).to_string();
+        assert!(comos_in_test("Bash", &redirect).is_some());
+        let build = json!({ "command": "cargo build" }).to_string();
+        assert_eq!(comos_in_test("Bash", &build), None);
     }
 
     fn assert_allow(d: Decision) {

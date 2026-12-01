@@ -70,6 +70,55 @@ pub enum Tier {
     Fast,
 }
 
+/// How a worker's permission requests are answered (DESIGN.md section 9.7), set at spawn.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Permissions {
+    /// The CLI's own skip-permissions flag: nothing reaches comosd, unattended and unaudited.
+    Bypass,
+    /// comosd allows every request at once, except those a `[policy] hold` rule matches when
+    /// hold is on.
+    Auto,
+    /// The worktree policy.
+    Worktree,
+    /// Every request goes to the approver.
+    #[default]
+    Ask,
+}
+
+impl Permissions {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Permissions::Bypass => "bypass",
+            Permissions::Auto => "auto",
+            Permissions::Worktree => "worktree",
+            Permissions::Ask => "ask",
+        }
+    }
+}
+
+impl fmt::Display for Permissions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Permissions {
+    type Err = ProtoError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        [
+            Permissions::Bypass,
+            Permissions::Auto,
+            Permissions::Worktree,
+            Permissions::Ask,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == s)
+        .ok_or_else(|| ProtoError::UnknownPermissions(s.to_owned()))
+    }
+}
+
 /// Model choice carried by a call: an explicit model wins over the tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelChoice {
@@ -555,6 +604,8 @@ impl Limits {
 pub enum ProtoError {
     #[error("unknown agent kind: {0}")]
     UnknownKind(String),
+    #[error("unknown permissions mode: {0}")]
+    UnknownPermissions(String),
     #[error("bad address: {0:?}")]
     BadAddress(String),
     #[error("hop limit: {hops} > {max}")]
@@ -568,6 +619,23 @@ pub enum ProtoError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permissions_round_trip_and_default_to_ask() {
+        assert_eq!(Permissions::default(), Permissions::Ask);
+        for p in [
+            Permissions::Bypass,
+            Permissions::Auto,
+            Permissions::Worktree,
+            Permissions::Ask,
+        ] {
+            assert_eq!(p.to_string().parse::<Permissions>(), Ok(p));
+        }
+        assert_eq!(
+            "nope".parse::<Permissions>(),
+            Err(ProtoError::UnknownPermissions("nope".into()))
+        );
+    }
 
     fn addr(s: &str) -> Address {
         s.parse().expect("valid address")
@@ -723,7 +791,10 @@ mod tests {
             remote: true,
             ..path.clone()
         };
-        assert_eq!(remote.label(), "/r/a.rs:10-80 (remote: not on this machine)");
+        assert_eq!(
+            remote.label(),
+            "/r/a.rs:10-80 (remote: not on this machine)"
+        );
         for bad in [
             Ref::default(),
             Ref {
@@ -765,7 +836,15 @@ mod tests {
     fn new_fields_round_trip_and_unset_ones_stay_out() {
         let ask = Envelope::new(addr("pi.w.1"), addr("claude"), MessageKind::Ask, "q");
         let json = serde_json::to_string(&ask).expect("serialize");
-        for absent in ["expects", "deadline_s", "status", "data", "note", "code", "refs"] {
+        for absent in [
+            "expects",
+            "deadline_s",
+            "status",
+            "data",
+            "note",
+            "code",
+            "refs",
+        ] {
             assert!(!json.contains(absent), "{absent} in {json}");
         }
         let mut rep = ask.reply(addr("claude.w.1"), "no");

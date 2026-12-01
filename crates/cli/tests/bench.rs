@@ -52,11 +52,13 @@ fn check(r: &Value, rounds: u64) {
     let list = &r["tools_list"];
     assert_eq!(list["tools"].as_u64(), Some(19), "{r}");
     // comos_result and the dispatch's done_when, max_steps_without_change, expects and
-    // shape (DESIGN.md 16.14) took 2712 description characters and 7714 bytes.
-    assert!(list["description_chars"].as_u64() < Some(2750), "{r}");
+    // shape (DESIGN.md 16.14) took 2712 description characters and 7714 bytes; spawn's
+    // permissions, hold and allow_default_model and dispatch's hold (DESIGN.md 16.16) took
+    // them to 2931 and 8206.
+    assert!(list["description_chars"].as_u64() < Some(3000), "{r}");
     // The bytes grew with the ComOS protocol's parameters (DESIGN.md section 5); the
     // description characters above did not.
-    assert!(list["bytes"].as_u64() < Some(7800), "{r}");
+    assert!(list["bytes"].as_u64() < Some(8300), "{r}");
     // Budgets (DESIGN.md section 16.8). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");

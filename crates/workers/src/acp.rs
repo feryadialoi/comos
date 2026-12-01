@@ -14,7 +14,9 @@ use std::collections::{HashMap, VecDeque};
 use comos_proto::AgentKind;
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
+use crate::{
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pending {
@@ -27,6 +29,7 @@ enum Pending {
 
 pub struct Acp {
     kind: AgentKind,
+    bypass: bool,
     cwd: String,
     model: Option<String>,
     /// The model the agent says it runs.
@@ -57,6 +60,7 @@ impl Acp {
     pub fn new(spec: &Spec) -> Self {
         Acp {
             kind: spec.kind,
+            bypass: spec.bypass,
             cwd: spec.cwd.display().to_string(),
             model: spec.model.clone(),
             running: None,
@@ -101,7 +105,9 @@ impl Acp {
         let text = std::mem::take(&mut self.said);
         let text = text.trim();
         if !text.is_empty() {
-            out.event(Event::Said { text: text.to_owned() });
+            out.event(Event::Said {
+                text: text.to_owned(),
+            });
         }
     }
 
@@ -353,7 +359,12 @@ fn session_model(response: &Value) -> Option<String> {
 
 impl Protocol for Acp {
     fn args(&self) -> Vec<String> {
-        vec!["acp".into()]
+        let mut a = vec!["acp".to_owned()];
+        // agy only: opencode has no such flag.
+        if self.bypass && self.kind == AgentKind::Agy {
+            a.push("--dangerously-skip-permissions".into());
+        }
+        a
     }
 
     fn env(&self) -> Vec<(String, String)> {
@@ -505,6 +516,23 @@ impl Protocol for Acp {
 mod tests {
     use super::*;
     use crate::tests::{Step, captured, run, spec, usage, usages};
+
+    #[test]
+    fn bypass_flag_is_for_agy_only() {
+        let bypass = |kind| {
+            let s = crate::Spec {
+                bypass: true,
+                ..spec(kind)
+            };
+            Acp::new(&s).args()
+        };
+        assert_eq!(
+            bypass(AgentKind::Agy),
+            ["acp", "--dangerously-skip-permissions"]
+        );
+        assert_eq!(bypass(AgentKind::Opencode), ["acp"]);
+        assert_eq!(Acp::new(&spec(AgentKind::Agy)).args(), ["acp"]);
+    }
 
     fn handshake(kind: AgentKind) -> Vec<Step> {
         vec![
@@ -679,8 +707,10 @@ mod tests {
                 "params": { "sessionId": "S1", "update": update } }))
         };
         let pending = |id: &str| {
-            update(json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "shell",
-                "status": "pending", "rawInput": { "cwd": "/w" } }))
+            update(
+                json!({ "sessionUpdate": "tool_call", "toolCallId": id, "title": "shell",
+                "status": "pending", "rawInput": { "cwd": "/w" } }),
+            )
         };
         let mut p = Acp::new(&spec(AgentKind::Opencode));
         let mut steps = handshake(AgentKind::Opencode);
