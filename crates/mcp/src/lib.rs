@@ -612,11 +612,11 @@ fn tools() -> Value {
             json!({
                 "worker": text("<worker>, or <worker>@<host>."),
                 "prompt": s(),
-                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its permission requests (default supervisor: you)." },
+                "approvals": { "type": "string", "enum": ["supervisor", "human"], "description": "Who answers its requests (default: you)." },
                 "policy": { "type": "string", "enum": ["worktree", "auto", "ask"], "description": "Over the worker's mode." },
                 "hold": { "type": "boolean" },
                 "wall_s": { "type": "integer", "description": "Cancel it after this many seconds." },
-                "check": text("Shell run in its dir after a done turn; failing fails the task."),
+                "check": text("Shell run after a done turn; failing fails the task."),
                 "allow_read": text("worktree: dirs it may read (a,b)."),
                 "allow_write": text("worktree: and write."),
                 "fresh": flag("New session in its dir."),
@@ -693,7 +693,7 @@ fn tools() -> Value {
         ),
         tool(
             "comos_stats",
-            "Speed and cost: asks, wakes, tasks, approvals (p50/p95 ms), tokens and cost by model and supervisor, refusals.",
+            "Speed and cost: p50/p95 ms of asks, wakes, tasks, approvals; tokens and cost by model.",
             json!({ "since": text("1h, 24h (default), 7d.") }),
             &[],
         ),
