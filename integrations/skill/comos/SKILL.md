@@ -105,13 +105,18 @@ A worker is a persistent agent you drive across several tasks.
 1. `comos_spawn` with `kind`, `tier` (always; see Pick a tier) and `cwd`, `worktree`: returns
    its name, such as `codex.myproject.w1`, and the `model` it runs. Check that model before you
    dispatch to it.
-2. `comos_dispatch` with `worker` and `prompt`: returns a `task`.
+2. `comos_dispatch` with `worker` and `prompt`: returns a `task`. Optional: `done_when` (the
+   finish condition; the worker ends with a report once it holds), `max_steps_without_change` (after
+   that many tool calls without a file change the daemon steers the worker once and mails you; at
+   twice that, again), `expects: "json"` with `shape` (the worker ends with one JSON object of that
+   shape, parsed into the task's `result_json`).
 3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. The worker's
    mail arrives there as a `tell` when the task ends (first line `task <id> on <worker>: done`,
    `cancelled` or `failed`, then the final text) or needs approval (the tool, its detail and a
    `request_id`). After approving, wait on the same thread again. An exited worker mails you
-   too. A final text over 2000 characters is cut in the mail; `comos_watch` with `task` has it
-   whole, along with the tool calls.
+   too. A final text over 2000 characters is cut in the mail; `comos_result` with `task` has it
+   whole, with `result_json`, `done_when`, `handoff` and `usage`. `comos_watch` shows the tool
+   calls as they happen.
 4. `comos_approve` with `request_id` and `allow`. Allow only what you would run yourself.
 5. `comos_steer` redirects a running task, `comos_cancel` stops it, `comos_kill` stops the
    worker, `comos_status` shows all of them.
@@ -144,7 +149,7 @@ the hard reasoning and the final commit, gives each a narrow prompt, checks the 
 it with `comos_kill` when done.
 
 On a paired host that allows it, `comos_spawn` takes `host` and a `cwd` on that machine. Name its
-workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_steer`, `comos_approve`,
+workers `<worker>@<host>`, and pass `host` to `comos_watch`, `comos_result`, `comos_steer`, `comos_approve`,
 `comos_cancel` and `comos_status`. `control_not_allowed` means that machine has not opted in:
 tell your user.
 

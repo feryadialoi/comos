@@ -398,8 +398,13 @@ A dispatch is a task, not a bare message. As stored:
   "approvals": "supervisor",          // supervisor | human
   "policy": "worktree",               // or null: every request goes to the approver
   "check": "cargo test -p comos-store",
+  "done_when": "tests pass and the change is committed",  // or null: appended to the prompt
+  "expects": "json",                  // or null: the worker ends with one JSON object
+  "shape": "{prs:[url], left_out:[str]}",
+  "max_steps": 12,                    // tool calls without a file change before a steer; 0 off
   "state": "done",                    // queued, running, awaiting_approval, checking, done, cancelled, failed
   "result": "final text, or the check's output when it failed",
+  "result_json": null,                // the last JSON object of the final text, when expects is json
   "usage": { "input_tokens": 0, "output_tokens": 0, "cached_tokens": 0, "cost_usd": null },
   "handoff": null,                    // the note a cancel with wrap-up left
   "handed_from": null                 // the task this one took over
@@ -423,8 +428,9 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | Tool | Args | Returns |
 |---|---|---|
 | `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?` | the worker |
-| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?`, `approvals?`, `wall_s?` | task id; mail on thread = task id when it ends or needs approval |
-| `comos_status` | `worker?` | state, current task, queue, model, worktree and branch, summed usage |
+| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?`, `approvals?`, `wall_s?`, `done_when?`, `max_steps_without_change?`, `expects?`, `shape?` | task id; mail on thread = task id when it ends or needs approval |
+| `comos_status` | `worker?` | state, current task (with `done_when`), queue, model, worktree and branch, summed usage |
+| `comos_result` | `task` | the task without its prompt: state, whole `result`, `result_json`, `done_when`, `handoff`, `usage` |
 | `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, approvals, check, turn end) |
 | `comos_steer` | `task`, `text` | ok; in place for codex and pi, by interrupt for the rest |
 | `comos_approve` | `request_id`, `allow`, `note?` | ok |
@@ -432,7 +438,7 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 | `comos_handover` | `task`, `to`, `kill_old?` | the new worker and task |
 | `comos_kill` | `worker` | ok, and `stopped`: the worker and those under it, deepest first |
 
-On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `watch`, `events`, `approvals`,
+On the CLI: `comos spawn`, `dispatch`, `status`, `tasks`, `result`, `watch`, `events`, `approvals`,
 `approve`, `cancel`, `handover`, `kill`, acting as `human`, or in a worker's shell as that
 worker (section 10).
 
@@ -1152,3 +1158,43 @@ is gone or made anew. That covers a test that forgets to stop its daemon, one th
 before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
 removed, which has no store or socket left to serve.
 
+### 16.12 Supervising without watching (2026-12-01)
+
+User feedback 2026-12-01: an agy worker spent about 15 minutes reading history without editing a
+file, and nothing told the supervisor. Final reports were cut at 2,000 characters in the task-end
+mail, so the supervisor needed `comos_watch` and read a 53KB file of events to get the text. A
+claude worker sat waiting for a background job (`validate.sh`) after it had reported, because
+Claude Code keeps the task open while a background job runs (section 9.8).
+
+- `dispatch` takes `done_when`: appended to the prompt as "You are done when: ...; end your turn
+  with a final report once it holds", stored on the task and shown in `comos_status` (the worker's
+  current task) and in tasks.
+- `max_steps_without_change` (`[workers] max_steps_without_change`, default 0, off; absent on a
+  dispatch takes the default, 0 turns it off for that task): after N tool calls in the task
+  without a file change the daemon steers the worker once ("You have taken N steps without
+  changing a file. Stop researching and make the change now, or end your turn and report what
+  blocks you.") and mails the supervisor, as a `stalled` event. At 2N it mails again, with no
+  second steer; after a file change the count starts over, and a later stretch only mails. A
+  file change is judged from the `tool` event (`steps.rs`): an edit tool by name (Edit, Write,
+  MultiEdit, apply_patch, a codex file change, an ACP title starting with one), an input that
+  carries content to write (`content`, `new_string`, `patch` and the like), or a shell command
+  that commits or writes (`git commit`, `git apply`, `sed -i`, `tee`, `mv`, `cp`, `rm`, `mkdir`,
+  `touch`, `cargo fmt`, a `>` or `>>` redirect other than to `/dev/null` or `2>`). Reads such as
+  `cat`, `rg`, `git log` and `git diff` are steps. It is a heuristic: a script that writes files
+  through an interpreter counts as a step.
+- `expects: "json"` with `shape` (a short description or JSON text): the worker is told to end
+  with exactly one JSON object of that shape in a ```json block. At turn end the daemon parses
+  the last JSON object of the final text into `result_json`. The task-end mail carries it uncut;
+  when parsing fails the task still ends with its outcome and the mail says the JSON was missing
+  or invalid.
+- `comos_result <task>` (daemon method `result`, `comos result <task> [--json]`) returns the task
+  without its prompt: state, the whole final text, `result_json`, `done_when`, `handoff` and
+  `usage`. It is a method of its own, not a `full` flag on status or tasks, because status lists
+  workers, not task text, and one task's text is what a supervisor needs. A cut task-end mail now
+  points at `comos_result <task>` instead of `comos_watch`.
+- `[workers] background_wait_s` (default 300): a claude task whose final text arrived but which
+  waits on background jobs ends after that many seconds. Its background jobs are stopped through
+  the CLI's `stop_task` control request (stream-json control protocol; the CLI is never killed),
+  and a note event says so. When a task ends for any reason (done after the wait, cancelled,
+  failed) leftover background jobs are stopped. While the turn is still working, jobs are waited
+  for as before.
