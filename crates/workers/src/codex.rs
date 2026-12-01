@@ -419,6 +419,7 @@ impl Protocol for Codex {
         }
         match cmd {
             Command::Prompt(t) => self.start_turn(t, out),
+            Command::StopBackground => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.interrupt(out);

@@ -600,12 +600,43 @@ fn a_fan_out_reports_a_target_it_cannot_ask_and_keeps_the_rest() {
         json!({ "to": "pi, pi, pi, pi, pi, pi", "text": "q" }),
     );
     assert!(why.contains("at most 5 targets"), "{why}");
+}
+
+#[test]
+fn a_tell_fans_out_with_one_id_each_and_keeps_the_rest_when_one_fails() {
+    let mut s = Setup::new("");
+    let mut b = s.endpoint("codex");
+    let mut c = s.endpoint("opencode");
+    let sent = s.asker.tool(
+        "comos_send",
+        json!({ "to": "codex.w.1, opencode.w.1", "text": "fyi" }),
+    );
+    assert_eq!(sent["to"], json!(["codex.w.1", "opencode.w.1"]), "{sent}");
+    let ids = sent["ids"].as_array().expect("ids");
+    assert_eq!(ids.len(), 2, "{sent}");
+    assert_ne!(ids[0], ids[1], "{sent}");
+    let got_b = b.tool("comos_inbox", json!({}))["messages"][0].clone();
+    let got_c = c.tool("comos_inbox", json!({}))["messages"][0].clone();
+    assert_eq!(got_b["id"], ids[0], "{got_b}");
+    assert_eq!(got_c["id"], ids[1], "{got_c}");
+    assert_eq!(got_b["text"], json!("fyi"));
+
+    // A list works too, and an unknown target is reported while the other is delivered.
+    let sent = s.asker.tool(
+        "comos_send",
+        json!({ "to": ["nobody.w.9", "codex.w.1"], "text": "again" }),
+    );
+    assert_eq!(sent["to"], json!(["codex.w.1"]), "{sent}");
+    assert_eq!(sent["ids"].as_array().map(Vec::len), Some(1), "{sent}");
+    assert_eq!(sent["failed"][0]["to"], json!("nobody.w.9"), "{sent}");
+    assert_eq!(b.tool("comos_inbox", json!({}))["messages"][0]["text"], json!("again"));
+
     let why = refused(
         &mut s.asker,
         "comos_send",
-        json!({ "to": "codex.w.1, pi", "text": "q" }),
+        json!({ "to": "pi, pi, pi, pi, pi, pi", "text": "q" }),
     );
-    assert!(why.contains("only an ask"), "{why}");
+    assert!(why.contains("at most 5 targets"), "{why}");
 }
 
 #[test]

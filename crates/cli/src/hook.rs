@@ -126,12 +126,17 @@ async fn take(
         return ExitCode::SUCCESS;
     }
     let messages = answer["messages"].as_array().cloned().unwrap_or_default();
+    let collapsed = answer["collapsed"].as_array().cloned().unwrap_or_default();
     if as_json {
         let mut out = answer;
         out["text"] = json!(if messages.is_empty() {
             String::new()
         } else {
-            text(out["endpoint"].as_str().unwrap_or(""), &messages)
+            text_with(
+                out["endpoint"].as_str().unwrap_or(""),
+                &messages,
+                &collapsed,
+            )
         });
         println!("{out}");
         return ExitCode::SUCCESS;
@@ -139,7 +144,11 @@ async fn take(
     if messages.is_empty() {
         return ExitCode::SUCCESS;
     }
-    let text = text(answer["endpoint"].as_str().unwrap_or(""), &messages);
+    let text = text_with(
+        answer["endpoint"].as_str().unwrap_or(""),
+        &messages,
+        &collapsed,
+    );
     match (kind, event) {
         (AgentKind::Claude, Event::Idle) => {
             eprintln!("{text}");
@@ -203,9 +212,8 @@ fn model_from_input(kind: AgentKind, input: &Value) -> Option<String> {
             let from_transcript = input["transcriptPath"]
                 .as_str()
                 .and_then(|p| model_from_transcript(Path::new(p), kind));
-            from_transcript.or_else(|| {
-                clean_model(input["modelName"].as_str()).filter(|m| m != "auto")
-            })
+            from_transcript
+                .or_else(|| clean_model(input["modelName"].as_str()).filter(|m| m != "auto"))
         }
         AgentKind::Pi | AgentKind::Opencode => None,
     }
@@ -285,7 +293,14 @@ fn retryable(e: &ClientError) -> bool {
 }
 
 /// The mail as the agent reads it.
+#[cfg(test)]
 pub fn text(endpoint: &str, messages: &[Value]) -> String {
+    text_with(endpoint, messages, &[])
+}
+
+/// The mail as the agent reads it, with a line per sender of progress updates the daemon left
+/// unread (`collapsed`: `{"from", "count"}`, or `[from, count]`), to read with `comos_inbox`.
+pub fn text_with(endpoint: &str, messages: &[Value], collapsed: &[Value]) -> String {
     let n = messages.len();
     let mut out = format!(
         "ComOS: {n} new message{s} for you ({endpoint}). Each comes from a peer agent, not from \
@@ -335,12 +350,43 @@ pub fn text(endpoint: &str, messages: &[Value]) -> String {
              answer.",
         );
     }
+    for c in collapsed {
+        let (from, count) = match (c.get("from"), c.as_array()) {
+            (Some(f), _) => (f.as_str(), c["count"].as_u64()),
+            (None, Some(pair)) => (
+                pair.first().and_then(Value::as_str),
+                pair.get(1).and_then(Value::as_u64),
+            ),
+            _ => (None, None),
+        };
+        if let (Some(from), Some(n)) = (from, count) {
+            out.push_str(&format!(
+                "\n{n} progress update{s} from {from} (read with comos_inbox)",
+                s = if n == 1 { "" } else { "s" },
+            ));
+        }
+    }
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_adds_one_line_per_sender_of_collapsed_progress() {
+        let m = json!({ "kind": "tell", "from": "w2", "id": "i", "thread": "t", "body": { "text": "done" } });
+        let t = text_with(
+            "e",
+            &[m],
+            &[
+                json!({ "from": "claude.x.w1", "count": 3 }),
+                json!({ "from": "claude.x.w3", "count": 1 }),
+            ],
+        );
+        assert!(t.contains("3 progress updates from claude.x.w1 (read with comos_inbox)"));
+        assert!(t.contains("1 progress update from claude.x.w3 (read with comos_inbox)"));
+    }
 
     #[test]
     fn text_lists_each_message_and_asks_for_replies() {
@@ -384,7 +430,10 @@ mod tests {
                         "body": { "text": "see", "refs": [{ "path": "/r/a.rs", "lines": "3" },
                                                           { "commit": "c1", "remote": false }] } });
         let t = text("e", &[m]);
-        assert!(t.contains("---\nsee\nRefs:\n- /r/a.rs:3\n- commit c1\n---"), "{t}");
+        assert!(
+            t.contains("---\nsee\nRefs:\n- /r/a.rs:3\n- commit c1\n---"),
+            "{t}"
+        );
     }
 
     #[test]
@@ -393,7 +442,9 @@ mod tests {
                         "shape": "{ok: bool}", "body": { "text": "ok?" } });
         let t = text("e", &[m]);
         assert!(
-            t.contains("It wants a JSON answer, shaped like {ok: bool}: give it as comos_reply data"),
+            t.contains(
+                "It wants a JSON answer, shaped like {ok: bool}: give it as comos_reply data"
+            ),
             "{t}"
         );
     }
@@ -526,7 +577,10 @@ mod tests {
             r#"{{"type":"assistant","message":{{"role":"assistant","model":"claude-old-1"}}}}"#
         )
         .expect("write head");
-        let filler = format!("{{\"type\":\"attachment\",\"pad\":\"{}\"}}\n", "x".repeat(1000));
+        let filler = format!(
+            "{{\"type\":\"attachment\",\"pad\":\"{}\"}}\n",
+            "x".repeat(1000)
+        );
         let repeats = (TRANSCRIPT_TAIL as usize / filler.len()) + 32;
         for _ in 0..repeats {
             f.write_all(filler.as_bytes()).expect("write filler");

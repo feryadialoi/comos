@@ -174,6 +174,18 @@ enum Cmd {
         /// Start the task in a new session: a new worker in this one's directory takes over.
         #[arg(long)]
         fresh: bool,
+        /// Finish condition: the worker ends its turn with a report once it holds.
+        #[arg(long = "done-when", value_name = "TEXT")]
+        done_when: Option<String>,
+        /// Steer the worker and mail the supervisor after N tool calls without a file change.
+        #[arg(long = "max-steps-without-change", value_name = "N")]
+        max_steps_without_change: Option<u64>,
+        /// The worker ends with one JSON object (see --shape): json.
+        #[arg(long, value_name = "FORMAT", value_parser = ["json"])]
+        expects: Option<String>,
+        /// With --expects json: the shape of the object, a description or JSON text.
+        #[arg(long, requires = "expects")]
+        shape: Option<String>,
     },
     /// Workers and their state.
     Status {
@@ -188,6 +200,16 @@ enum Cmd {
         /// On this paired host.
         #[arg(long)]
         host: Option<String>,
+    },
+    /// A task's whole final report, its JSON result and finish condition.
+    Result {
+        task: String,
+        /// The paired host the task runs on.
+        #[arg(long)]
+        host: Option<String>,
+        /// Print the task as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Open permission requests of all workers.
     Approvals {
@@ -533,9 +555,13 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             allow_read,
             allow_write,
             fresh,
+            done_when,
+            max_steps_without_change,
+            expects,
+            shape,
         } => {
             let hold = no_hold.then_some(false);
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "hold": hold, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(
@@ -554,6 +580,18 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             json,
         } => events::run(Client::new(paths), follow, worker, json).await,
         Cmd::Stats { since, json } => stats::run(Client::new(paths), since, json).await,
+        Cmd::Result { task, host, json } => {
+            let r = Client::new(paths)
+                .call("result", json!({ "task": task, "host": host }))
+                .await;
+            match r {
+                Ok(v) if !json => {
+                    print_result(&v);
+                    ExitCode::SUCCESS
+                }
+                r => print(r),
+            }
+        }
         Cmd::Watch { task, host } => watch(Client::new(paths), task, host).await,
         Cmd::Approvals { json: as_json } => {
             let r = Client::new(paths).call("approvals", json!({})).await;
@@ -701,6 +739,22 @@ async fn watch(client: Client, task: String, host: Option<String>) -> ExitCode {
             println!("task {state}");
             return ExitCode::SUCCESS;
         }
+    }
+}
+
+/// A task's state, its whole final text, then `result_json` pretty when the task has one.
+fn print_result(v: &Value) {
+    println!("state: {}", v["state"].as_str().unwrap_or(""));
+    if let Some(d) = v["done_when"].as_str().filter(|d| !d.is_empty()) {
+        println!("done when: {d}");
+    }
+    println!("{}", v["result"].as_str().unwrap_or(""));
+    if !v["result_json"].is_null() {
+        let j = &v["result_json"];
+        println!(
+            "\nresult_json:\n{}",
+            serde_json::to_string_pretty(j).unwrap_or_else(|_| j.to_string())
+        );
     }
 }
 

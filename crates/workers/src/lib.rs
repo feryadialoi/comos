@@ -78,6 +78,9 @@ pub enum Command {
     Steer(String),
     /// Abort the running turn; the session stays usable.
     Cancel,
+    /// End a turn that waits on background jobs as done, with the text it has, and stop those
+    /// jobs. Nothing for a CLI that does not wait on background jobs.
+    StopBackground,
     /// Answer a permission request from [`Event::ApprovalNeeded`].
     Answer {
         request: String,
@@ -162,6 +165,9 @@ pub enum Event {
     },
     /// Something worth showing that is not a state change (protocol error, steer, model not set).
     Note { text: String },
+    /// A turn's final text has arrived but it stays open for background jobs (their
+    /// descriptions). Emitted once per wait; the daemon bounds that wait.
+    BackgroundWait { jobs: Vec<String> },
     /// The process ended.
     Exited { code: Option<i32>, stderr: String },
 }

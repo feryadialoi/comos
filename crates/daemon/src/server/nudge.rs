@@ -17,7 +17,10 @@
 //! - `active`: a model call is starting (agy's PreInvocation). Marks the session busy and
 //!   takes no mail, as it fires on every call within a turn.
 //!
-//! Every event that returns mail marks it read: the hook puts it in front of the agent.
+//! Every event that returns mail marks it read: the hook puts it in front of the agent. Only
+//! mail that still needs a decision is returned (DESIGN.md 8): an approval request already
+//! answered is dropped, and progress from a supervised worker stays unread and comes back as
+//! a count in `collapsed`, for `comos_inbox`.
 //!
 //! Pane nudges: an agent whose hooks cannot start a turn by themselves (agy runs its hooks
 //! synchronously) would leave an ask unread while idle. When its `comos mcp` registered from a
@@ -31,6 +34,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::lineage;
+use comos_store::{StoredMessage, Verdict};
 
 /// Longest body of a nudged message or a supervisor mail, in characters (DESIGN.md 16.8).
 pub(super) const BODY_MAX: usize = 2000;
@@ -222,6 +226,21 @@ impl NudgeState {
         out
     }
 
+    /// The first message a nudge cut for `name` (any thread), and how many stay kept.
+    pub(super) fn take_first_kept(
+        &self,
+        name: &str,
+    ) -> Option<(comos_store::StoredMessage, usize)> {
+        let mut kept = lock(&self.kept);
+        let list = kept.get_mut(name)?;
+        let first = list.remove(0);
+        let left = list.len();
+        if left == 0 {
+            kept.remove(name);
+        }
+        Some((first, left))
+    }
+
     fn endpoint_for(&self, pids: &[u32]) -> Option<String> {
         let map = lock(&self.lineage);
         let mut eps: Vec<_> = map.iter().collect();
@@ -263,11 +282,13 @@ impl Daemon {
             None
         };
         let Some(mut cancelled) = cancelled else {
-            let msgs = self.take_mail(&name)?;
+            let (msgs, collapsed) = self.take_mail(&name)?;
             // A stop that hands over mail keeps the turn going.
             self.nudges
                 .turn(&name, p.event == NudgeEvent::Busy || !msgs.is_empty());
-            return Ok(json!({ "endpoint": name, "messages": msgs }));
+            return Ok(
+                json!({ "endpoint": name, "messages": msgs, "collapsed": collapsed_json(&collapsed) }),
+            );
         };
 
         let timeout = p.timeout_s.unwrap_or(MAX_IDLE_S).min(MAX_IDLE_S);
@@ -283,13 +304,15 @@ impl Daemon {
             ) {
                 return Ok(json!({ "endpoint": name, "messages": [], "superseded": true }));
             }
-            let msgs = self.take_mail(&name)?;
+            let (msgs, collapsed) = self.take_mail(&name)?;
             if !msgs.is_empty() {
                 let mut armed = lock(&self.nudges.armed);
                 if armed.get(&name).is_some_and(|(t, _)| *t == token) {
                     armed.remove(&name);
                 }
-                return Ok(json!({ "endpoint": name, "messages": msgs }));
+                return Ok(
+                    json!({ "endpoint": name, "messages": msgs, "collapsed": collapsed_json(&collapsed) }),
+                );
             }
             tokio::select! {
                 _ = &mut notified => {}
@@ -307,16 +330,14 @@ impl Daemon {
         }
     }
 
-    /// The unread mail for a hook to put in front of the agent. A body over [`BODY_MAX`]
-    /// characters is cut there, and the whole message kept for `comos_inbox`.
+    /// The unread mail that needs a decision, for a hook to put in front of the agent, and the
+    /// info mail left unread as `(sender, count)`. A body over [`BODY_MAX`] characters is cut
+    /// there, and the whole message kept for `comos_inbox`.
     fn take_mail(
         self: &Arc<Self>,
         name: &str,
-    ) -> Result<Vec<comos_store::StoredMessage>, RpcError> {
-        let mut msgs = self
-            .store()
-            .take_unread(name, None, OffsetDateTime::now_utc())
-            .map_err(store_err)?;
+    ) -> Result<(Vec<StoredMessage>, Collapsed), RpcError> {
+        let (mut msgs, collapsed) = self.take_filtered(name, None, true)?;
         self.took(&msgs);
         for m in &mut msgs {
             let cut = capped(&m.envelope.body.text, BODY_MAX, "comos_inbox");
@@ -328,7 +349,116 @@ impl Daemon {
                 m.envelope.body.text = cut;
             }
         }
-        Ok(msgs)
+        Ok((msgs, collapsed))
+    }
+
+    /// Mark `name`'s stale unread mail read, leaving everything else unread.
+    pub(super) fn drop_stale(self: &Arc<Self>, name: &str) -> Result<(), RpcError> {
+        let snap = self.mail_snapshot();
+        self.store()
+            .take_unread_with(name, None, OffsetDateTime::now_utc(), |m| {
+                if classify(m, name, &snap, false) == Verdict::Drop {
+                    Verdict::Drop
+                } else {
+                    Verdict::Leave
+                }
+            })
+            .map_err(store_err)?;
+        Ok(())
+    }
+
+    /// Unread mail for `name` that still needs a decision, marked read. A stale approval
+    /// request is dropped (marked read, not returned). The caller reports `took`. With `collapse`, info mail is left
+    /// unread and counted per sender in the second part; without it, info is returned.
+    pub(super) fn take_filtered(
+        self: &Arc<Self>,
+        name: &str,
+        thread: Option<Uuid>,
+        collapse: bool,
+    ) -> Result<(Vec<StoredMessage>, Collapsed), RpcError> {
+        // Read the workers before the store is locked: the decision runs under the store lock.
+        let snap = self.mail_snapshot();
+        let mut collapsed: Collapsed = Vec::new();
+        let msgs = self
+            .store()
+            .take_unread_with(name, thread, OffsetDateTime::now_utc(), |m| {
+                let v = classify(m, name, &snap, collapse);
+                if v == Verdict::Leave
+                    && let Address::Endpoint { name: from, .. } = &m.envelope.from
+                {
+                    match collapsed.iter_mut().find(|(f, _)| f == from) {
+                        Some((_, n)) => *n += 1,
+                        None => collapsed.push((from.clone(), 1)),
+                    }
+                }
+                v
+            })
+            .map_err(store_err)?;
+        Ok((msgs, collapsed))
+    }
+}
+
+/// Info mail left unread by a nudge: sender and how many.
+pub(super) type Collapsed = Vec<(String, usize)>;
+
+fn collapsed_json(c: &Collapsed) -> Value {
+    Value::Array(
+        c.iter()
+            .map(|(from, count)| json!({ "from": from, "count": count }))
+            .collect(),
+    )
+}
+
+/// What the daemon knows of its workers when mail is judged.
+#[derive(Default)]
+pub(super) struct MailSnapshot {
+    /// Public ids of every open approval request.
+    pub open: HashSet<String>,
+    /// Worker name -> its supervisor.
+    pub supervisors: HashMap<String, String>,
+}
+
+/// What delivery does with `m`, unread for `to` (DESIGN.md 8, 9.6). Pure.
+/// - An `approval_needed` tell from a local endpoint whose request is no longer open is stale:
+///   drop it.
+/// - With `collapse`, info is left: a `resumed` notice, or a tell with no mail marker from a
+///   worker `to` supervises.
+/// - Everything else is delivered.
+pub(super) fn classify(
+    m: &StoredMessage,
+    to: &str,
+    snap: &MailSnapshot,
+    collapse: bool,
+) -> Verdict {
+    let env = &m.envelope;
+    let mail = env
+        .data
+        .as_ref()
+        .and_then(|d| d.get("mail"))
+        .and_then(|v| v.as_str());
+    let Address::Endpoint { name: from, host } = &env.from else {
+        return Verdict::Take;
+    };
+    if host.is_none()
+        && mail == Some("approval_needed")
+        && let Some(id) = env
+            .data
+            .as_ref()
+            .and_then(|d| d.get("request_id"))
+            .and_then(|v| v.as_str())
+        && !snap.open.contains(id)
+    {
+        return Verdict::Drop;
+    }
+    let info = env.kind == MessageKind::Tell
+        && (mail == Some("resumed")
+            || (mail.is_none()
+                && host.is_none()
+                && snap.supervisors.get(from).is_some_and(|s| s == to)));
+    if collapse && info {
+        Verdict::Leave
+    } else {
+        Verdict::Take
     }
 }
 
@@ -384,6 +514,80 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mail(
+        from: &str,
+        host: Option<&str>,
+        kind: MessageKind,
+        data: Option<Value>,
+    ) -> StoredMessage {
+        let ep = |name: &str, host: Option<&str>| Address::Endpoint {
+            name: name.to_owned(),
+            host: host.map(str::to_owned),
+        };
+        let mut env = Envelope::new(ep(from, host), ep("sup", None), kind, "x".to_owned());
+        env.data = data;
+        StoredMessage {
+            envelope: env,
+            to_endpoint: "sup".into(),
+            read: false,
+            state: None,
+            progress: None,
+        }
+    }
+
+    fn snap(open: &[&str]) -> MailSnapshot {
+        MailSnapshot {
+            open: open.iter().map(|s| s.to_string()).collect(),
+            supervisors: HashMap::from([("w1".to_owned(), "sup".to_owned())]),
+        }
+    }
+
+    #[test]
+    fn an_approval_request_is_stale_once_it_is_no_longer_open() {
+        let m = mail(
+            "w1",
+            None,
+            MessageKind::Tell,
+            Some(json!({ "mail": "approval_needed", "request_id": "r1" })),
+        );
+        assert_eq!(classify(&m, "sup", &snap(&["r1"]), true), Verdict::Take);
+        assert_eq!(classify(&m, "sup", &snap(&[]), true), Verdict::Drop);
+        assert_eq!(classify(&m, "sup", &snap(&[]), false), Verdict::Drop);
+        // From a paired host it cannot be checked here.
+        let remote = mail(
+            "w1",
+            Some("vps"),
+            MessageKind::Tell,
+            Some(json!({ "mail": "approval_needed", "request_id": "r1" })),
+        );
+        assert_eq!(classify(&remote, "sup", &snap(&[]), true), Verdict::Take);
+    }
+
+    #[test]
+    fn progress_from_a_supervised_worker_and_resumed_notices_are_info() {
+        let tell = mail("w1", None, MessageKind::Tell, None);
+        assert_eq!(classify(&tell, "sup", &snap(&[]), true), Verdict::Leave);
+        assert_eq!(classify(&tell, "sup", &snap(&[]), false), Verdict::Take);
+        // Not its supervisor, or not a worker: a peer's tell is a decision for the reader.
+        assert_eq!(classify(&tell, "other", &snap(&[]), true), Verdict::Take);
+        let peer = mail("claude.p.1", None, MessageKind::Tell, None);
+        assert_eq!(classify(&peer, "sup", &snap(&[]), true), Verdict::Take);
+        let resumed = mail(
+            "w1",
+            None,
+            MessageKind::Tell,
+            Some(json!({ "mail": "resumed" })),
+        );
+        assert_eq!(classify(&resumed, "sup", &snap(&[]), true), Verdict::Leave);
+        // Supervisor mail that marks its kind, and an ask, are actionable.
+        for kind in ["turn_ended", "exited"] {
+            let m = mail("w1", None, MessageKind::Tell, Some(json!({ "mail": kind })));
+            assert_eq!(classify(&m, "sup", &snap(&[]), true), Verdict::Take);
+        }
+        let ask = mail("w1", None, MessageKind::Ask, None);
+        assert_eq!(classify(&ask, "sup", &snap(&[]), true), Verdict::Take);
+    }
 
     #[test]
     fn a_tmux_pane_gets_the_text_literally_then_enter_on_its_own_server() {

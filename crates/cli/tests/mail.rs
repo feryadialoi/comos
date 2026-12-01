@@ -180,19 +180,87 @@ done
     let kept = body.matches('x').count();
     assert!(
         text.ends_with(&format!(
-            "x\n(cut, {} more characters: comos_watch {id})",
+            "x\n(cut, {} more characters: comos_result {id})",
             6000 - kept
         )),
         "{text}"
     );
 
-    // The pointer holds: comos_watch has the whole final text.
-    let watched = sup.tool("comos_watch", json!({ "task": task, "since": 0 }));
-    let ended = watched["events"]
-        .as_array()
-        .and_then(|e| e.iter().find(|e| e["kind"] == "turn_ended"))
-        .expect("turn_ended event");
-    assert_eq!(ended["data"]["text"], json!("x".repeat(6000)));
-    assert_eq!(watched["task"]["state"], json!("done"), "{watched}");
+    // The pointer holds: comos_result has the whole final text.
+    let got = sup.tool("comos_result", json!({ "task": task }));
+    assert_eq!(got["result"], json!("x".repeat(6000)));
+    assert_eq!(got["state"], json!("done"), "{got}");
     sup.tool("comos_kill", json!({ "worker": worker }));
+}
+
+/// `comos_wait` with `any` returns one message at a time, oldest first, whatever its thread,
+/// and says how many more wait; thread or all with it is an error.
+#[test]
+fn wait_any_returns_the_oldest_message_on_any_thread() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (home, mut sup) = supervisor(dir.path(), "[wake]\nenabled = false\n");
+    let _guard = DaemonGuard::new(&home);
+    let mut worker = Mcp::start(&home, "pi", "w", dir.path());
+    sup.tool("comos_whoami", json!({}));
+    let to = "claude.demo.1";
+
+    // Nothing yet: times out pending.
+    let none = sup.tool("comos_wait", json!({ "any": true, "timeout_s": 0 }));
+    assert_eq!(none["pending"], json!(true), "{none}");
+    assert!(none.get("more").is_none(), "{none}");
+
+    for text in ["first", "second", "third"] {
+        worker.tool("comos_send", json!({ "to": to, "text": text }));
+    }
+
+    let one = sup.tool("comos_wait", json!({ "any": true, "timeout_s": 5 }));
+    assert_eq!(
+        one["messages"].as_array().expect("messages").len(),
+        1,
+        "{one}"
+    );
+    assert_eq!(one["messages"][0]["text"], json!("first"), "{one}");
+    assert!(one["messages"][0]["thread"].is_string(), "{one}");
+    assert_eq!(one["more"], json!(2), "{one}");
+
+    let two = sup.tool("comos_wait", json!({ "any": true, "timeout_s": 5 }));
+    assert_eq!(two["messages"][0]["text"], json!("second"), "{two}");
+    assert_ne!(
+        two["messages"][0]["thread"], one["messages"][0]["thread"],
+        "{two}"
+    );
+    assert_eq!(two["more"], json!(1), "{two}");
+
+    let three = sup.tool("comos_wait", json!({ "any": true, "timeout_s": 5 }));
+    assert_ne!(
+        three["messages"][0]["thread"], two["messages"][0]["thread"],
+        "{three}"
+    );
+    assert!(three.get("more").is_none(), "{three}");
+
+    // A wait on a thread takes only that thread's mail, with no `more`; mail on other threads
+    // stays unread for the inbox.
+    worker.tool("comos_send", json!({ "to": to, "text": "d" }));
+    worker.tool("comos_send", json!({ "to": to, "text": "e" }));
+    let d = sup.tool("comos_wait", json!({ "any": true, "timeout_s": 5 }));
+    let thread = d["messages"][0]["thread"].clone();
+    assert_eq!(d["more"], json!(1), "{d}");
+    let got = sup.tool("comos_wait", json!({ "thread": thread, "timeout_s": 0 }));
+    assert_eq!(got["pending"], json!(true), "{got}");
+    assert!(got.get("more").is_none(), "{got}");
+    let inbox = sup.tool("comos_inbox", json!({}));
+    assert_eq!(inbox["messages"][0]["text"], json!("e"), "{inbox}");
+
+    // any with thread or all is invalid.
+    for args in [
+        json!({ "any": true, "thread": thread }),
+        json!({ "any": true, "all": true }),
+    ] {
+        let r = sup.request(
+            "tools/call",
+            json!({ "name": "comos_wait", "arguments": args }),
+        );
+        assert_eq!(r["isError"], json!(true), "{r}");
+        assert!(r.to_string().contains("any cannot be combined"), "{r}");
+    }
 }
