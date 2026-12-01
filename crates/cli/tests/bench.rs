@@ -52,7 +52,7 @@ fn check(r: &Value, rounds: u64) {
     let list = &r["tools_list"];
     assert_eq!(list["tools"].as_u64(), Some(19), "{r}");
     // comos_result and the dispatch's done_when, max_steps_without_change, expects and
-    // shape (DESIGN.md 16.12) took 2712 description characters and 7714 bytes.
+    // shape (DESIGN.md 16.14) took 2712 description characters and 7714 bytes.
     assert!(list["description_chars"].as_u64() < Some(2750), "{r}");
     // The bytes grew with the ComOS protocol's parameters (DESIGN.md section 5); the
     // description characters above did not.

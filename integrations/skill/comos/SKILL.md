@@ -140,6 +140,12 @@ Dispatch with `fresh: true` to start the task in a new session in the same direc
 worker takes over from the idle one; use the name the dispatch returns). Give each separate
 piece of work a fresh session rather than one worker for the whole evening.
 
+**Name the pull request** a task is about with `pr` (URL or number) and `role` (`implementer` or
+`reviewer`) on `comos_dispatch`. The task records its repo, branch, `pr` and `role`. If another
+worker already holds that PR as implementer, the dispatch still succeeds but returns a `warning`
+(`PR <x> is owned by <worker> (implementer, task <id>)`): send the work to that worker instead,
+or dispatch with `role: reviewer`.
+
 **Run tests and builds with `comos run -- <command>`** (in any agent's shell): it prints pass or
 fail, the failing lines and the last few, and keeps the whole output in a file. Reading a full
 test log into the context is the expensive way to learn one line failed.

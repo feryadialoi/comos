@@ -112,6 +112,33 @@ pub struct TaskRow {
     /// The done check's command.
     pub check: Option<String>,
     pub created_at: String,
+    /// When the task last changed; an older daemon does not send it.
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// The worker's git remote, the branch, the pull request and the role: each absent when unset.
+    #[serde(default)]
+    pub repo: Option<String>,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub pr: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+}
+
+impl TaskRow {
+    /// Whether the task is over.
+    pub fn finished(&self) -> bool {
+        matches!(self.state.as_str(), "done" | "cancelled" | "failed")
+    }
+
+    /// When the task last changed, as Unix milliseconds.
+    pub fn changed_ms(&self) -> Option<i64> {
+        self.updated_at
+            .as_deref()
+            .and_then(millis)
+            .or_else(|| millis(&self.created_at))
+    }
 }
 
 /// One open request of the `approvals` answer, oldest first.
@@ -490,6 +517,8 @@ pub enum View {
     Stats,
     /// Every open ask, between any agents.
     Asks,
+    /// The tasks as a table: who works where, on which pull request.
+    Board,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -859,6 +888,32 @@ impl App {
         }
     }
 
+    /// The tasks of the board view: unfinished ones first, the latest change first in each part.
+    pub fn board(&self) -> Vec<&TaskRow> {
+        let mut rows: Vec<&TaskRow> = self.tasks.iter().collect();
+        rows.sort_by_key(|t| {
+            (
+                t.finished(),
+                std::cmp::Reverse(t.changed_ms()),
+                t.id.clone(),
+            )
+        });
+        rows
+    }
+
+    /// Whether an unfinished task names a pull request that another worker's unfinished task
+    /// also holds as its implementer.
+    pub fn pr_clash(&self, task: &TaskRow) -> bool {
+        let holds = |t: &TaskRow| !t.finished() && t.role.as_deref() == Some("implementer");
+        let Some(pr) = task.pr.as_deref().map(str::trim).filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        holds(task)
+            && self.tasks.iter().any(|o| {
+                holds(o) && o.worker != task.worker && o.pr.as_deref().map(str::trim) == Some(pr)
+            })
+    }
+
     /// The newest task given to this worker process.
     fn latest_task(&self, w: &WorkerRow) -> Option<&TaskRow> {
         let since = millis(&w.started_at);
@@ -1222,7 +1277,7 @@ impl App {
                 .map(id)
                 .filter(|n| matches!(n, NodeId::Worker(_)))
                 .collect(),
-            View::Tree | View::Graph | View::Stats | View::Asks => {
+            View::Tree | View::Graph | View::Stats | View::Asks | View::Board => {
                 layout::visible(&self.tree, &self.collapsed)
                     .into_iter()
                     .map(id)
@@ -1569,12 +1624,13 @@ impl App {
         }
         match code {
             KeyCode::Char('q') => return Some(Action::Quit),
-            KeyCode::Char(view @ ('g' | 'w' | 't' | 's' | 'k')) if self.focus.is_none() => {
+            KeyCode::Char(view @ ('g' | 'w' | 't' | 's' | 'k' | 'b')) if self.focus.is_none() => {
                 self.view = match view {
                     'g' => View::Graph,
                     't' => View::Timeline,
                     's' => View::Stats,
                     'k' => View::Asks,
+                    'b' => View::Board,
                     _ => View::Tree,
                 };
                 self.keep_selection();
@@ -2019,6 +2075,7 @@ pub mod tests {
             handed_from: from.map(str::to_owned),
             check: None,
             created_at: at(at_s),
+            ..TaskRow::default()
         };
         let mut app = app(
             vec![

@@ -1,4 +1,4 @@
-//! Supervising without watching (DESIGN.md 16.12): a worker that researches too long is
+//! Supervising without watching (DESIGN.md 16.14): a worker that researches too long is
 //! steered once and its supervisor told, a task can ask for a JSON result read whole with
 //! `comos_result`, and a final report that waits on a background job ends after
 //! `[workers] background_wait_s` with the job stopped. The worker is a script that speaks

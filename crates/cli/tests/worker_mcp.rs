@@ -113,7 +113,7 @@ fn a_claude_worker_starts_only_the_named_servers_of_the_users() {
         json!({ "mcpServers": { "memoryos": theirs["mcpServers"]["memoryos"] } })
     );
     let said = call("events", json!({ "since": 0, "kinds": ["note"] }));
-    assert!(said.to_string().contains("does not have: nope"), "{said}");
+    assert!(said.to_string().contains("nope (not in .claude.json user or project scope, nor .mcp.json)"), "{said}");
 
     let file = Paths::new(&home).worker_mcp(&worker);
     assert!(file.exists());

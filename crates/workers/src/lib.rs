@@ -43,6 +43,9 @@ pub struct Mcp {
 pub struct UserMcp {
     /// claude, which starts none of them: a file defining those it keeps.
     pub config: Option<PathBuf>,
+    /// claude: the servers of `config` whose every tool is allowed without asking
+    /// (`--allowedTools mcp__<server>`); `[workers] mcp_allow`.
+    pub allow: Vec<String>,
     /// The other kinds, which start all of them: the names to leave out.
     pub off: Vec<String>,
     /// pi: a config directory of its own for `PI_CODING_AGENT_DIR`, the same as the user's but
@@ -641,6 +644,16 @@ mod tests {
         assert!(!args.contains("--mcp-config"), "{args}");
         let (args, _) = told(AgentKind::Claude, kept());
         assert!(args.contains("--mcp-config /h/worker-mcp/w.json"), "{args}");
+        assert!(!args.contains("mcp__jira"), "{args}");
+        let allowed = UserMcp {
+            allow: vec!["jira".into(), "memoryos".into()],
+            ..kept()
+        };
+        let (args, _) = told(AgentKind::Claude, allowed);
+        assert!(
+            args.contains("--allowedTools mcp__jira --allowedTools mcp__memoryos"),
+            "{args}"
+        );
 
         let (args, _) = told(AgentKind::Codex, off());
         assert!(

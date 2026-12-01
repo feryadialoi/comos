@@ -620,6 +620,8 @@ fn tools() -> Value {
                 "max_steps_without_change": { "type": "integer", "description": "Steer after N tool calls with no file change." },
                 "expects": { "type": "string", "enum": ["json"], "description": "Ends with a JSON object: result_json." },
                 "shape": text("Its shape."),
+                "pr": text("PR URL/number; warns if owned."),
+                "role": { "type": "string", "enum": ["implementer", "reviewer"] },
             }),
             &["worker", "prompt"],
         ),

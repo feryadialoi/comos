@@ -39,6 +39,8 @@ pub struct Claude {
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
     user_mcp: Option<std::path::PathBuf>,
+    /// Kept servers whose tools are allowed without asking.
+    allow_mcp: Vec<String>,
     resume: Option<String>,
     session: Option<String>,
     ready: bool,
@@ -68,6 +70,7 @@ impl Claude {
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
             user_mcp: spec.user_mcp.config.clone(),
+            allow_mcp: spec.user_mcp.allow.clone(),
             resume: spec.resume.clone(),
             session: None,
             ready: false,
@@ -229,6 +232,9 @@ impl Protocol for Claude {
         }
         if let Some(file) = &self.user_mcp {
             a.extend(["--mcp-config".into(), file.display().to_string()]);
+            for server in &self.allow_mcp {
+                a.extend(["--allowedTools".into(), format!("mcp__{server}")]);
+            }
         }
         a
     }

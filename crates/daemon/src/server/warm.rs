@@ -299,6 +299,7 @@ impl Daemon {
                     job.kind,
                     std::path::Path::new(&job.cwd),
                     &self.cfg.workers.mcp,
+                    self.cfg.workers.mcp_allow,
                     &Paths::new(&self.home).worker_mcp(&job.endpoint),
                 )
                 .map(|(plan, _missing)| plan)

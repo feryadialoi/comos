@@ -45,6 +45,7 @@
 //! [workers]             # DESIGN.md section 9.9
 //! # Workers start none of the MCP servers in the CLI's own config but these (and comos).
 //! mcp = ["memoryos"]
+//! mcp_allow = false     # true: claude may call every tool of those servers without asking
 //!
 //! [policy]              # DESIGN.md section 9.7: approval policy hold rules
 //! # Regexes matched against shell commands under `policy: "worktree"`; a match asks the
@@ -208,6 +209,10 @@ impl Default for MetricsConfig {
 pub struct WorkersConfig {
     /// Names of servers in the CLI's own MCP config that workers keep.
     pub mcp: Vec<String>,
+    /// Allow every tool of the servers in `mcp` without asking the supervisor (claude only,
+    /// `--allowedTools mcp__<server>`). Default false: each call arrives as an approval
+    /// request named `mcp__<server>__<tool>`, unless `[policy] allow_tools` lists it.
+    pub mcp_allow: bool,
     /// A turn that failed on the API or the network for a moment is tried again after each of
     /// these pauses in turn; `[]` fails the task at once.
     pub retry_delays_s: Vec<u64>,
@@ -227,6 +232,7 @@ impl Default for WorkersConfig {
     fn default() -> Self {
         WorkersConfig {
             mcp: Vec::new(),
+            mcp_allow: false,
             retry_delays_s: vec![30, 60, 120],
             context_warn_tokens: 150_000,
             max_steps_without_change: 0,
@@ -403,6 +409,15 @@ mod tests {
         assert!(!cfg.wake.attaches(AgentKind::Agy));
         let off: Config = toml::from_str("[wake]\nattach_mcp = false\n").expect("parse");
         assert!(!off.wake.attaches(AgentKind::Claude));
+    }
+
+    #[test]
+    fn workers_mcp_allow_defaults_off() {
+        assert!(!Config::default().workers.mcp_allow);
+        let cfg: Config =
+            toml::from_str("[workers]\nmcp = [\"jira\"]\nmcp_allow = true\n").expect("parse");
+        assert!(cfg.workers.mcp_allow);
+        assert_eq!(cfg.workers.mcp, ["jira"]);
     }
 
     #[test]

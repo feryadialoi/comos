@@ -46,7 +46,7 @@ pub(super) struct WorkerSlot {
     stopping: bool,
     /// Turns of the current task tried again after a transient failure.
     retries: u32,
-    /// Tool calls of the current task since its last file change (DESIGN.md 16.12).
+    /// Tool calls of the current task since its last file change (DESIGN.md 16.14).
     steps: steps::StepGuard,
     /// Counts the waits of the current task on background jobs, so a bound set for an
     /// earlier wait does not end a later one.
@@ -236,6 +236,10 @@ pub(super) struct WorkerInfo {
     /// The tokens its last model call read: what each further turn pays to read again.
     #[serde(skip_serializing_if = "Option::is_none")]
     context_tokens: Option<u64>,
+    /// Why servers of `[workers] mcp` were left out, and how the kept ones are allowed; the
+    /// spawn reply puts these in its `note`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mcp_notes: Vec<String>,
     #[serde(with = "time::serde::rfc3339")]
     started_at: OffsetDateTime,
 }
@@ -329,7 +333,7 @@ pub(super) struct DispatchParams {
     /// worker's directory takes over from it, which must be idle.
     #[serde(default)]
     fresh: bool,
-    /// The finish condition, told to the worker with the prompt (DESIGN.md 16.12).
+    /// The finish condition, told to the worker with the prompt (DESIGN.md 16.14).
     done_when: Option<String>,
     /// Steer the worker after this many tool calls without a file change; `0` is off. The
     /// `[workers]` default without it.
@@ -338,6 +342,10 @@ pub(super) struct DispatchParams {
     expects: Option<String>,
     /// The shape of that object: text, or a JSON value taken as its text.
     shape: Option<Value>,
+    /// The pull request the task is about: a URL or a number.
+    pr: Option<String>,
+    /// `implementer` or `reviewer`: whose the pull request is, for the task.
+    role: Option<String>,
 }
 
 /// A list of paths, or one string of them separated by commas.
@@ -527,7 +535,7 @@ fn mail_text(task: Option<Uuid>, worker: &str, kind: &str, data: &Value) -> Opti
     };
     // Where the whole text is: the task's events and result, or the worker's events.
     let whole = match task {
-        // A final text is read whole with comos_result (DESIGN.md 16.12).
+        // A final text is read whole with comos_result (DESIGN.md 16.14).
         Some(id) if kind == "turn_ended" => format!("comos_result {id}"),
         Some(id) => format!("comos_watch {id}"),
         None => format!("comos events --worker {worker}"),
@@ -742,6 +750,107 @@ fn worktree_free(root: &str, worker: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     !path.exists() && !branch_exists
+}
+
+/// What `git remote get-url origin` says in `cwd`, without credentials; `None` for no remote.
+fn git_remote_url(cwd: &str) -> Option<String> {
+    let out = git_in(cwd, &["remote", "get-url", "origin"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let url = strip_credentials(String::from_utf8_lossy(&out.stdout).trim());
+    (!url.is_empty()).then_some(url)
+}
+
+/// The branch checked out in `cwd`; `None` for a detached HEAD or no repository.
+fn git_branch(cwd: &str) -> Option<String> {
+    let out = git_in(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
+    let b = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (out.status.success() && !b.is_empty() && b != "HEAD").then_some(b)
+}
+
+/// `url` without a `user:pass@` or `token@` before the host (`scheme://user:pass@host/x`).
+fn strip_credentials(url: &str) -> String {
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            // ssh://git@host keeps its user: it is a login name, not a secret.
+            if scheme != "ssh"
+                || authority
+                    .split_once('@')
+                    .is_some_and(|(u, _)| u.contains(':'))
+            {
+                return if path.is_empty() && !rest.contains('/') {
+                    format!("{scheme}://{host}")
+                } else {
+                    format!("{scheme}://{host}/{path}")
+                };
+            }
+        }
+    }
+    url.to_string()
+}
+
+/// The pull request number at the end of a URL (`/pull/12`, `/pulls/12`, `/pull-requests/12`).
+fn pr_number(pr: &str) -> Option<&str> {
+    let pr = pr.trim().trim_end_matches('/');
+    let last = pr.rsplit('/').next()?;
+    if !last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()) {
+        let before = pr[..pr.len() - last.len()].trim_end_matches('/');
+        if before.is_empty()
+            || before.ends_with("/pull")
+            || before.ends_with("/pulls")
+            || before.ends_with("/pull-requests")
+        {
+            return Some(last);
+        }
+    }
+    None
+}
+
+/// Whether two pull request names are the same one: by full URL when both are URLs, by
+/// number when one is a bare number.
+fn same_pr(a: &str, b: &str) -> bool {
+    let (a, b) = (
+        a.trim().trim_end_matches('/'),
+        b.trim().trim_end_matches('/'),
+    );
+    let url = |x: &str| x.contains("://");
+    if url(a) && url(b) {
+        return a.eq_ignore_ascii_case(b);
+    }
+    match (pr_number(a), pr_number(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
+/// The warning for naming `pr` on `worker` when an unfinished task of another worker names it
+/// as its implementer (a task without a role counts as one). A bare number matches only a
+/// task in the same repo.
+fn owner_conflict(
+    worker: &str,
+    repo: Option<&str>,
+    pr: &str,
+    open: &[comos_store::Task],
+) -> Option<String> {
+    open.iter()
+        .filter(|t| t.worker != worker)
+        .filter(|t| matches!(t.owner.role.as_deref(), None | Some("implementer")))
+        .find(|t| {
+            let Some(other) = t.owner.pr.as_deref() else {
+                return false;
+            };
+            let bare = !pr.contains("://") || !other.contains("://");
+            (!bare || repo.is_none() || t.owner.repo.is_none() || repo == t.owner.repo.as_deref())
+                && same_pr(pr, other)
+        })
+        .map(|t| {
+            format!(
+                "PR {pr} is owned by {} (implementer, task {})",
+                t.worker, t.id
+            )
+        })
 }
 
 /// git in `root`, as the daemon runs it: never in a repository the environment names.
@@ -1190,6 +1299,12 @@ impl Daemon {
                     .to_owned(),
             );
         }
+        if let Some(mcp) = out.as_object_mut().and_then(|o| o.remove("mcp_notes")) {
+            let mcp: Vec<String> = serde_json::from_value(mcp).unwrap_or_default();
+            if !mcp.is_empty() {
+                notes.push(format!("[workers] mcp: {}", mcp.join("; ")));
+            }
+        }
         if !notes.is_empty() {
             out["note"] = json!(notes.join(" "));
         }
@@ -1487,6 +1602,7 @@ impl Daemon {
             row.kind,
             std::path::Path::new(&row.cwd),
             &self.cfg.workers.mcp,
+            self.cfg.workers.mcp_allow,
             &Paths::new(&self.home).worker_mcp(&row.name),
         )
         .map_err(|e| RpcError::app("spawn_failed", format!("cannot write its MCP config: {e}")))?;
@@ -1533,6 +1649,7 @@ impl Daemon {
             usage: None,
             context_tokens: None,
             done_when: None,
+            mcp_notes: missing.clone(),
             started_at: row.started_at,
         };
         let mut workers = self.workers();
@@ -1571,11 +1688,7 @@ impl Daemon {
             self.store().delete_worker(&row.name).map_err(store_err)?;
         }
         if !missing.is_empty() {
-            let text = format!(
-                "[workers] mcp names servers {}'s MCP config does not have: {}",
-                row.kind.as_str(),
-                missing.join(", ")
-            );
+            let text = format!("[workers] mcp for {}: {}", row.kind.as_str(), missing.join("; "));
             self.event(None, &row.name, "note", json!({ "text": text }));
         }
         let d = self.clone();
@@ -2178,7 +2291,7 @@ impl Daemon {
     }
 
     /// The worker of `task` has taken a run of tool calls without changing a file
-    /// (DESIGN.md 16.12): steer it once, and tell the supervisor with a `stalled` event.
+    /// (DESIGN.md 16.14): steer it once, and tell the supervisor with a `stalled` event.
     fn stalled(self: &Arc<Self>, name: &str, task: Uuid, alert: steps::StepAlert) {
         let (n, steered, note) = match alert {
             steps::StepAlert::Steer(n) => {
@@ -2283,6 +2396,14 @@ impl Daemon {
         let max_steps = p
             .max_steps_without_change
             .unwrap_or(self.cfg.workers.max_steps_without_change);
+        let role = p.role.as_deref().map(str::trim).filter(|r| !r.is_empty());
+        if let Some(r) = role
+            && !matches!(r, "implementer" | "reviewer")
+        {
+            return Err(RpcError::invalid_params(
+                "role must be implementer or reviewer",
+            ));
+        }
         let allow = allow_paths(&p.allow_read, &p.allow_write)?;
         if !allow.is_empty() && p.policy.as_deref() != Some("worktree") {
             return Err(RpcError::invalid_params(
@@ -2301,9 +2422,29 @@ impl Daemon {
                     format!("{} has exited", p.worker),
                 ));
             }
-            w.info.root.clone()
+            (
+                w.info.root.clone(),
+                w.info.cwd.clone(),
+                w.info.branch.clone(),
+            )
         };
+        let (root, cwd, branch) = root;
         self.check_budget(&root)?;
+        let owner = comos_store::Owner {
+            repo: git_remote_url(&cwd),
+            branch: branch.or_else(|| git_branch(&cwd)),
+            pr: p
+                .pr
+                .as_deref()
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(String::from),
+            role: role.map(String::from),
+        };
+        let ownership = owner
+            .pr
+            .as_deref()
+            .and_then(|pr| self.ownership_warning(&p.worker, owner.repo.as_deref(), pr));
         let now = OffsetDateTime::now_utc();
         let task = comos_store::Task {
             id: Uuid::now_v7(),
@@ -2324,6 +2465,7 @@ impl Daemon {
             shape,
             max_steps: (max_steps > 0).then_some(max_steps),
             result_json: None,
+            owner,
             created_at: now,
             updated_at: now,
         };
@@ -2334,6 +2476,14 @@ impl Daemon {
             "dispatched",
             json!({ "by": p.caller, "prompt": p.prompt }),
         );
+        if let Some(w) = &ownership {
+            self.event(
+                Some(task.id),
+                &p.worker,
+                "ownership_warning",
+                json!({ "warning": w }),
+            );
+        }
         if let Some(w) = self.workers().get_mut(&p.worker) {
             w.queue.push_back(task.id);
             w.info.queued = w.queue.len();
@@ -2357,7 +2507,24 @@ impl Daemon {
                 tokens / 1000
             ));
         }
+        if let Some(w) = ownership {
+            out["warning"] = match out["warning"].as_str() {
+                Some(old) => json!(format!("{old} {w}")),
+                None => json!(w),
+            };
+        }
         Ok(out)
+    }
+
+    /// A warning when another worker already holds the pull request `pr` as its implementer.
+    fn ownership_warning(&self, worker: &str, repo: Option<&str>, pr: &str) -> Option<String> {
+        let store = self.store();
+        let candidates = store.tasks(500).ok()?;
+        let open: Vec<_> = candidates
+            .into_iter()
+            .filter(|t| t.owner.pr.is_some() && !t.is_finished())
+            .collect();
+        owner_conflict(worker, repo, pr, &open)
     }
 
     /// Store a new task of a worker under the root supervisor `root`.
@@ -2820,6 +2987,7 @@ impl Daemon {
             shape: old.shape.clone(),
             max_steps: old.max_steps,
             result_json: None,
+            owner: Default::default(),
             created_at: now,
             updated_at: now,
         };
@@ -2939,6 +3107,89 @@ impl Daemon {
 mod tests {
     use super::*;
 
+    fn owned(worker: &str, repo: &str, pr: &str, role: Option<&str>) -> comos_store::Task {
+        let now = OffsetDateTime::now_utc();
+        comos_store::Task {
+            id: Uuid::now_v7(),
+            worker: worker.into(),
+            supervisor: HUMAN.into(),
+            prompt: "p".into(),
+            approvals: "supervisor".into(),
+            policy: None,
+            state: "running".into(),
+            result: None,
+            usage: None,
+            check: None,
+            handoff: None,
+            handed_from: None,
+            allow: Default::default(),
+            done_when: None,
+            expects: None,
+            shape: None,
+            max_steps: None,
+            result_json: None,
+            owner: comos_store::Owner {
+                repo: Some(repo.into()),
+                branch: None,
+                pr: Some(pr.into()),
+                role: role.map(String::from),
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn pull_requests_compare_by_url_or_number() {
+        let u = "https://bitbucket.org/a/b/pull-requests/12";
+        assert!(same_pr(u, u));
+        assert!(same_pr("12", u));
+        assert!(same_pr("https://github.com/a/b/pull/12", "12"));
+        assert!(same_pr("https://github.com/a/b/pulls/12/", "12"));
+        assert!(!same_pr(u, "https://bitbucket.org/a/c/pull-requests/12"));
+        assert!(!same_pr("13", u));
+        assert!(same_pr("12", "12"));
+    }
+
+    #[test]
+    fn credentials_are_stripped_from_remotes() {
+        assert_eq!(
+            strip_credentials("https://user:secret@github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+        assert_eq!(
+            strip_credentials("https://token@github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+        assert_eq!(
+            strip_credentials("git@github.com:a/b.git"),
+            "git@github.com:a/b.git"
+        );
+        assert_eq!(
+            strip_credentials("ssh://git@github.com/a/b.git"),
+            "ssh://git@github.com/a/b.git"
+        );
+        assert_eq!(
+            strip_credentials("https://github.com/a/b.git"),
+            "https://github.com/a/b.git"
+        );
+    }
+
+    #[test]
+    fn another_workers_implementer_triggers_a_warning() {
+        let open = [
+            owned("w1", "r", "12", Some("implementer")),
+            owned("w3", "r", "14", Some("reviewer")),
+            owned("w4", "r", "15", None),
+        ];
+        let w = owner_conflict("w2", Some("r"), "12", &open).expect("warned");
+        assert!(w.starts_with("PR 12 is owned by w1 (implementer, task "));
+        assert!(owner_conflict("w1", Some("r"), "12", &open).is_none());
+        assert!(owner_conflict("w2", Some("r"), "14", &open).is_none());
+        assert!(owner_conflict("w2", Some("r"), "15", &open).is_some());
+        assert!(owner_conflict("w2", Some("other"), "12", &open).is_none());
+    }
+
     /// A daemon that serves nothing: a store in memory and no workers yet.
     fn daemon(home: &std::path::Path) -> Arc<Daemon> {
         let paths = Paths::new(home);
@@ -3050,6 +3301,7 @@ mod tests {
                 usage: None,
                 context_tokens: None,
             done_when: None,
+                mcp_notes: Vec::new(),
                 started_at: OffsetDateTime::now_utc(),
             },
             commands: mpsc::unbounded_channel().0,
@@ -3113,6 +3365,7 @@ mod tests {
             shape: None,
             max_steps: None,
             result_json: None,
+            owner: Default::default(),
             created_at: at(ended),
             updated_at: at(ended),
         };

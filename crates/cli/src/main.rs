@@ -168,6 +168,12 @@ enum Cmd {
         /// With --expects json: the shape of the object, a description or JSON text.
         #[arg(long, requires = "expects")]
         shape: Option<String>,
+        /// The pull request the task is about (URL or number).
+        #[arg(long)]
+        pr: Option<String>,
+        /// implementer or reviewer, on that pull request.
+        #[arg(long)]
+        role: Option<String>,
     },
     /// Workers and their state.
     Status {
@@ -220,7 +226,7 @@ enum Cmd {
         /// project.
         #[arg(long)]
         focus: Option<String>,
-        /// The view to open in: tree, graph, timeline or stats.
+        /// The view to open in: tree, graph, timeline, stats or board.
         #[arg(long, value_enum)]
         view: Option<top::state::View>,
     },
@@ -509,8 +515,10 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             max_steps_without_change,
             expects,
             shape,
+            pr,
+            role,
         } => {
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "done_when": done_when, "max_steps_without_change": max_steps_without_change, "expects": expects, "shape": shape, "pr": pr, "role": role });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(

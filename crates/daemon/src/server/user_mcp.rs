@@ -31,14 +31,17 @@ impl Env<'_> {
     }
 }
 
-/// What a worker of `kind` in `cwd` is to be told, and the names in `keep` that its config does
-/// not have. Claude's definitions of the kept servers go to `file`, which only the user can
-/// read, as they may hold tokens that must not show in a process list.
+/// What a worker of `kind` in `cwd` is to be told, and messages for the spawn reply: why each
+/// name in `keep` that its config does not have is left out, and, for claude, how the kept
+/// servers' tools get allowed. Claude's definitions of the kept servers go to `file`, which
+/// only the user can read, as they may hold tokens that must not show in a process list. With
+/// `allow` (`[workers] mcp_allow`), claude is also told to allow every tool of those servers.
 pub(super) fn plan(
     env: &Env,
     kind: AgentKind,
     cwd: &Path,
     keep: &[String],
+    allow: bool,
     file: &Path,
 ) -> std::io::Result<(UserMcp, Vec<String>)> {
     // comos is attached apart from these, or comes with the kind's own config.
@@ -48,9 +51,11 @@ pub(super) fn plan(
         .filter(|name| *name != "comos")
         .collect();
     let mut plan = UserMcp::default();
+    let mut connectors = BTreeSet::new();
     let found: BTreeSet<String> = match kind {
         AgentKind::Claude => {
-            let servers = claude_servers(env, cwd);
+            let (servers, ever) = claude_servers(env, cwd);
+            connectors = ever;
             let kept: Map<String, Value> = servers
                 .iter()
                 .filter(|(name, _)| keep.contains(name.as_str()))
@@ -59,6 +64,9 @@ pub(super) fn plan(
             if !kept.is_empty() {
                 write_private(file, &json!({ "mcpServers": kept }))?;
                 plan.config = Some(file.to_owned());
+                if allow {
+                    plan.allow = kept.keys().cloned().collect();
+                }
             }
             servers.into_keys().collect()
         }
@@ -76,7 +84,7 @@ pub(super) fn plan(
             let missing = keep
                 .into_iter()
                 .filter(|name| !own.contains(*name) && !project.contains(*name))
-                .map(str::to_owned)
+                .map(|name| why_missing(kind, name, &connectors))
                 .collect();
             return Ok((plan, missing));
         }
@@ -90,12 +98,42 @@ pub(super) fn plan(
             .cloned()
             .collect();
     }
-    let missing = keep
-        .into_iter()
-        .filter(|name| !found.contains(*name))
-        .map(str::to_owned)
+    let mut missing: Vec<String> = keep
+        .iter()
+        .filter(|name| !found.contains(**name))
+        .map(|name| why_missing(kind, name, &connectors))
         .collect();
+    if kind == AgentKind::Claude && plan.config.is_some() && !allow {
+        let tools: Vec<String> = keep
+            .iter()
+            .filter(|name| found.contains(**name))
+            .map(|name| format!("mcp__{name}__..."))
+            .collect();
+        missing.push(format!(
+            "tool calls of the kept MCP servers arrive as approval requests named {}; allow \
+             them with `[policy] allow_tools` (exact names) or `[workers] mcp_allow = true` \
+             in config.toml",
+            tools.join(", ")
+        ));
+    }
     Ok((plan, missing))
+}
+
+/// Why `name` of `[workers] mcp` is not given to a worker of `kind`. Names only: nothing of a
+/// server's definition goes into a message.
+fn why_missing(kind: AgentKind, name: &str, connectors: &BTreeSet<String>) -> String {
+    if kind != AgentKind::Claude {
+        return format!("{name} (not in {}'s MCP config)", kind.as_str());
+    }
+    let lower = name.to_lowercase();
+    let bare = lower.strip_prefix("claude.ai ").unwrap_or(&lower);
+    if connectors.contains(bare) {
+        format!("{name} (claude.ai connector, account side, cannot be passed to a headless worker)")
+    } else if name.starts_with("plugin:") || name.starts_with("plugin_") {
+        format!("{name} (plugin server, account side, cannot be passed to a headless worker)")
+    } else {
+        format!("{name} (not in .claude.json user or project scope, nor .mcp.json)")
+    }
 }
 
 /// The config directory of its own a pi worker gets, beside its file of kept servers. Removed,
@@ -178,9 +216,12 @@ fn entries(value: &Value, pointer: &str) -> Vec<(String, Value)> {
     found.map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
-/// Claude's servers of the user scope, and over them those of the local scope of `cwd` or the
-/// nearest directory above it, which is where claude keeps the ones added for one project.
-fn claude_servers(env: &Env, cwd: &Path) -> BTreeMap<String, Value> {
+/// Claude's servers: those of the user scope, over them the project scope (`.mcp.json` of
+/// `cwd` and each directory above it, the nearest winning), over them the local scope of
+/// `cwd` or the nearest directory above it in `.claude.json`, which is where claude keeps the
+/// ones added for one project. Entries stay as written. Also the lowercase names of the
+/// claude.ai connectors the account has used, which a headless worker cannot be given.
+fn claude_servers(env: &Env, cwd: &Path) -> (BTreeMap<String, Value>, BTreeSet<String>) {
     let file = match (env.var)("CLAUDE_CONFIG_DIR").filter(|v| !v.is_empty()) {
         Some(dir) => PathBuf::from(dir).join(".claude.json"),
         None => env.home().join(".claude.json"),
@@ -188,13 +229,34 @@ fn claude_servers(env: &Env, cwd: &Path) -> BTreeMap<String, Value> {
     let config = read_json(&file);
     let mut servers: BTreeMap<String, Value> =
         entries(&config, "/mcpServers").into_iter().collect();
+    let dirs: Vec<&Path> = cwd.ancestors().collect();
+    for dir in dirs.into_iter().rev() {
+        servers.extend(entries(&read_json(&dir.join(".mcp.json")), "/mcpServers"));
+    }
     let projects = config.get("projects");
     let local = cwd.ancestors().find_map(|dir| {
         let project = projects?.get(dir.to_str()?)?;
         Some(entries(project, "/mcpServers"))
     });
     servers.extend(local.into_iter().flatten());
-    servers
+    let ever: Vec<String> = match config.get("claudeAiMcpEverConnected") {
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Some(Value::Object(names)) => names.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    let connectors = ever
+        .iter()
+        .map(|name| name.to_lowercase())
+        .map(|name| {
+            name.strip_prefix("claude.ai ")
+                .map_or(name.clone(), str::to_owned)
+        })
+        .collect();
+    (servers, connectors)
 }
 
 fn codex_servers(env: &Env) -> BTreeSet<String> {
@@ -236,17 +298,29 @@ fn pi_servers(
 ) -> std::io::Result<(BTreeSet<String>, BTreeSet<String>)> {
     let own_dir = env.dir("PI_CODING_AGENT_DIR", ".pi/agent");
     let mut own_config = read_json(&own_dir.join("mcp.json"));
-    let own: BTreeSet<String> = entries(&own_config, "/mcpServers").into_iter().map(|(n, _)| n).collect();
+    let own: BTreeSet<String> = entries(&own_config, "/mcpServers")
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect();
     let project = entries(&read_json(&cwd.join(".pi/mcp.json")), "/mcpServers");
     let project = project.into_iter().map(|(name, _)| name).collect();
-    let dropped = own.iter().any(|n| n != "comos" && !keep.contains(n.as_str()));
-    if dropped && let Some(servers) = own_config.get_mut("mcpServers").and_then(Value::as_object_mut) {
+    let dropped = own
+        .iter()
+        .any(|n| n != "comos" && !keep.contains(n.as_str()));
+    if dropped
+        && let Some(servers) = own_config
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+    {
         servers.retain(|name, _| name == "comos" || keep.contains(name.as_str()));
         if dir.symlink_metadata().is_ok() {
             // Links and one file of the last run: removing it follows none of the links.
             std::fs::remove_dir_all(dir)?;
         }
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         for entry in std::fs::read_dir(&own_dir)? {
             let name = entry?.file_name();
             if name != "mcp.json" {
@@ -271,6 +345,15 @@ mod tests {
         kind: AgentKind,
         keep: &[&str],
     ) -> (UserMcp, Vec<String>, tempfile::TempDir) {
+        planned_allowing(files, kind, keep, false)
+    }
+
+    fn planned_allowing(
+        files: &[(&str, &str)],
+        kind: AgentKind,
+        keep: &[&str],
+        allow: bool,
+    ) -> (UserMcp, Vec<String>, tempfile::TempDir) {
         let home = tempfile::tempdir().expect("tempdir");
         let at = home.path().display().to_string();
         for (name, text) in files {
@@ -285,6 +368,7 @@ mod tests {
             kind,
             &home.path().join("work/sub"),
             &keep,
+            allow,
             &home.path().join("c/mcp/w.json"),
         )
         .expect("plan");
@@ -306,7 +390,18 @@ mod tests {
         let keep = ["memoryos", "jira", "comos", "other", "nope"];
         let (plan, missing, _home) = planned(&[(".claude.json", CLAUDE)], AgentKind::Claude, &keep);
         // `other` is another project's.
-        assert_eq!(missing, ["nope", "other"]);
+        let unknown = "(not in .claude.json user or project scope, nor .mcp.json)";
+        assert_eq!(
+            missing[..2],
+            [format!("nope {unknown}"), format!("other {unknown}")]
+        );
+        assert_eq!(missing.len(), 3, "and how to allow the kept servers' tools");
+        assert!(
+            missing[2].contains("mcp__jira__..., mcp__memoryos__..."),
+            "{missing:?}"
+        );
+        assert!(missing[2].contains("mcp_allow"));
+        assert_eq!(plan.allow, Vec::<String>::new());
         assert_eq!(plan.off, Vec::<String>::new());
         let file = plan.config.expect("a file");
         let mode = std::fs::metadata(&file).expect("file").permissions().mode();
@@ -337,7 +432,11 @@ mod tests {
             let (plan, missing, _home) = planned(&files, kind, &["b", "c"]);
             assert_eq!(plan.off, ["a"], "{kind:?}");
             assert_eq!(plan.config, None);
-            assert_eq!(missing, ["c"], "{kind:?}");
+            assert_eq!(
+                missing,
+                [format!("c (not in {}'s MCP config)", kind.as_str())],
+                "{kind:?}"
+            );
         }
         let (plan, missing, _home) = planned(&files, AgentKind::Agy, &["c"]);
         assert_eq!((plan, missing), (UserMcp::default(), Vec::new()));
@@ -356,7 +455,7 @@ mod tests {
             ("work/sub/.pi/mcp.json", r#"{"mcpServers":{"p":{},"b":{}}}"#),
         ];
         let (plan, missing, home) = planned(&files, AgentKind::Pi, &["b", "c"]);
-        assert_eq!(missing, ["c"]);
+        assert_eq!(missing, ["c (not in pi's MCP config)"]);
         // A project's server can only be hidden.
         assert_eq!(plan.off, ["p"]);
         assert_eq!(plan.config, None);
@@ -369,19 +468,97 @@ mod tests {
             json!({ "autoEnableCodemode": false,
                 "mcpServers": { "b": { "env": { "T": "t" } }, "comos": { "command": "c" } } })
         );
-        let mode = std::fs::metadata(dir.join("mcp.json")).expect("file").permissions().mode();
+        let mode = std::fs::metadata(dir.join("mcp.json"))
+            .expect("file")
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
         // The rest is the user's own, linked, so a write there lands in the user's config.
         let own_dir = home.path().join(".pi/agent");
         for name in ["settings.json", "extensions"] {
-            assert_eq!(std::fs::read_link(dir.join(name)).expect("a link"), own_dir.join(name));
+            assert_eq!(
+                std::fs::read_link(dir.join(name)).expect("a link"),
+                own_dir.join(name)
+            );
         }
         // The user's own mcp.json is untouched.
-        assert_eq!(std::fs::read_to_string(own_dir.join("mcp.json")).expect("read"), own);
+        assert_eq!(
+            std::fs::read_to_string(own_dir.join("mcp.json")).expect("read"),
+            own
+        );
 
         // Keeping every server needs no directory.
         let (plan, _, _home) = planned(&files, AgentKind::Pi, &["a", "b"]);
         assert_eq!(plan.agent_dir, None);
+    }
+
+    #[test]
+    fn claude_reads_project_mcp_json_between_user_and_local_scope() {
+        let files = [
+            (
+                ".claude.json",
+                r#"{"mcpServers": {"a": {"url": "user"}, "b": {"url": "user"}, "c": {"url": "user"}},
+                    "projects": {"$HOME/work": {"mcpServers": {"c": {"url": "local"}}}}}"#,
+            ),
+            (
+                ".mcp.json",
+                r#"{"mcpServers": {"b": {"url": "home"}, "d": {"url": "home"}}}"#,
+            ),
+            (
+                "work/.mcp.json",
+                r#"{"mcpServers": {"b": {"url": "work"}, "c": {"url": "work"}}}"#,
+            ),
+            (
+                "work/sub/.mcp.json",
+                r#"{"mcpServers": {"e": {"url": "sub"}, "d": {"url": "sub"}}}"#,
+            ),
+        ];
+        let (plan, missing, _home) = planned(&files, AgentKind::Claude, &["a", "b", "c", "d", "e"]);
+        assert_eq!(missing.len(), 1, "only how to allow the tools: {missing:?}");
+        assert_eq!(
+            read_json(&plan.config.expect("a file")),
+            json!({ "mcpServers": {
+                "a": { "url": "user" }, "b": { "url": "work" }, "c": { "url": "local" },
+                "d": { "url": "sub" }, "e": { "url": "sub" } } })
+        );
+    }
+
+    #[test]
+    fn missing_says_why_for_connectors_plugins_and_unknown_names_without_secrets() {
+        let files = [(
+            ".claude.json",
+            r#"{"mcpServers": {"kept": {"env": {"TOKEN": "s3cret-value"}}},
+                "claudeAiMcpEverConnected": ["claude.ai Atlassian", "Slack"]}"#,
+        )];
+        let keep = [
+            "Atlassian",
+            "claude.ai slack",
+            "plugin:figma:figma",
+            "bitbucket",
+            "kept",
+        ];
+        let (_, missing, _home) = planned(&files, AgentKind::Claude, &keep);
+        let account = "cannot be passed to a headless worker)";
+        assert_eq!(
+            missing[..4],
+            [
+                format!("Atlassian (claude.ai connector, account side, {account}"),
+                "bitbucket (not in .claude.json user or project scope, nor .mcp.json)".to_owned(),
+                format!("claude.ai slack (claude.ai connector, account side, {account}"),
+                format!("plugin:figma:figma (plugin server, account side, {account}"),
+            ]
+        );
+        assert!(!missing.join("\n").contains("s3cret-value"));
+    }
+
+    #[test]
+    fn mcp_allow_lists_the_kept_servers_for_claude_and_drops_the_hint() {
+        let keep = ["memoryos", "jira", "nope"];
+        let (plan, missing, _home) =
+            planned_allowing(&[(".claude.json", CLAUDE)], AgentKind::Claude, &keep, true);
+        assert_eq!(plan.allow, ["jira", "memoryos"]);
+        assert_eq!(missing.len(), 1, "{missing:?}");
+        assert!(missing[0].starts_with("nope ("));
     }
 
     #[test]
