@@ -1448,12 +1448,14 @@ an approval except for held requests. It also found three gaps, fixed here.
 - **A held command took the rest of its call with it.** claude ran `git add && git commit &&
   git push` as one call; the push was held and denied, so the commit never ran. A denial of a
   request a hold rule held now carries a note naming the rule and saying the other commands of
-  that call may run on their own. claude passes it to the model with the denial; a codex decline
-  carries no message, so the note goes in as a `turn/steer` of the running turn; an ACP rejection
-  carries none either, and the go-on prompt below carries it.
+  that call may run on their own. claude passes it to the model with the denial. A codex decline
+  or an ACP rejection carries no message, and a live codex ended its turn 4 s after the decline
+  without retrying the rest (a `turn/steer` with the note came too late to matter), so for them
+  the go-on prompt below carries the note.
 - **agy and opencode stopped without a report after a denial.** agy ends the turn 3 ms after a
   rejected permission with no text at all (its usage shows tokens it never streamed), and opencode
   cancels the whole turn. The task then ended with no report and no `result_json`. Once per task,
   the ACP driver now answers such an end (no text, or a cancel ComOS did not ask for, after a
   denial) with a prompt that says what was denied and asks the worker to go on without it and
-  report; the usage of both turns is summed.
+  report; the usage of both turns is summed. The codex driver does the same when a turn with a
+  denial completes.

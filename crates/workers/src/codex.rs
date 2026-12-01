@@ -40,6 +40,11 @@ pub struct Codex {
     backlog: Vec<Command>,
     turn: Turn,
     perms: HashMap<String, Value>,
+    /// The note of a request of this task that was denied, if one was: a decline carries no
+    /// message, so codex learns it from a follow-up prompt once the turn ends.
+    denied: Option<String>,
+    /// Whether this task's worker was already prompted to go on after a denial.
+    followed_up: bool,
     /// The files of each file change under way, by item id: an approval request names only
     /// the item.
     changes: HashMap<String, Vec<Value>>,
@@ -66,6 +71,8 @@ impl Codex {
             backlog: Vec::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            denied: None,
+            followed_up: false,
             changes: HashMap::new(),
             thread_tokens: None,
         }
@@ -108,18 +115,6 @@ impl Codex {
             Usage::merge(&mut self.turn.usage, Some(minus(&total, &before)));
         }
         self.thread_tokens = Some(total);
-    }
-
-    /// Add `text` to the running turn (`turn/steer`); the caller made sure one is running.
-    fn steer_in_place(&mut self, text: String, out: &mut Out) {
-        let tid = self.thread.clone().unwrap_or_default();
-        let turn = self.active_turn.clone().unwrap_or_default();
-        self.request(
-            "turn/steer",
-            json!({ "threadId": tid, "expectedTurnId": turn, "input": [{ "type": "text", "text": text }] }),
-            Pending::Other,
-            out,
-        );
     }
 
     fn interrupt(&mut self, out: &mut Out) {
@@ -416,6 +411,28 @@ impl Protocol for Codex {
                         .unwrap_or_default();
                 }
                 self.active_turn = None;
+                // A decline ends the request only: codex goes on or ends its turn without knowing
+                // why, and it does not retry the other commands of a held chain (seen live
+                // 2026-12-01). Once per task it is told what was denied and asked to go on.
+                if outcome == Outcome::Done
+                    && !self.followed_up
+                    && let Some(why) = self.denied.take()
+                {
+                    self.followed_up = true;
+                    out.event(Event::Note {
+                        text: "a request was denied in this turn; asked the worker to go on \
+                               without it"
+                            .into(),
+                    });
+                    self.start_turn(
+                        format!(
+                            "A request of yours was denied: {why}\nDo not try it another way. \
+                             Go on with the task without it, and end your turn with your report."
+                        ),
+                        out,
+                    );
+                    return;
+                }
                 if let Some(next) = self.turn.end(outcome, text, None, out) {
                     self.start_turn(next, out);
                 }
@@ -430,15 +447,25 @@ impl Protocol for Codex {
             return;
         }
         match cmd {
-            Command::Prompt(t) => self.start_turn(t, out),
+            Command::Prompt(t) => {
+                self.denied = None;
+                self.followed_up = false;
+                self.start_turn(t, out)
+            }
             Command::StopBackground => {}
             Command::Cancel => {
                 self.turn.after = None;
                 self.interrupt(out);
             }
             Command::Steer(t) => match (self.turn.busy, self.active_turn.clone()) {
-                (true, Some(_)) => {
-                    self.steer_in_place(t, out);
+                (true, Some(turn)) => {
+                    let tid = self.thread.clone().unwrap_or_default();
+                    self.request(
+                        "turn/steer",
+                        json!({ "threadId": tid, "expectedTurnId": turn, "input": [{ "type": "text", "text": t }] }),
+                        Pending::Other,
+                        out,
+                    );
                     out.event(Event::Note {
                         text: "steered the running turn".into(),
                     });
@@ -455,17 +482,12 @@ impl Protocol for Codex {
                 note,
             } => match self.perms.remove(&request) {
                 Some(id) => {
+                    if !allow {
+                        self.denied =
+                            Some(note.unwrap_or_else(|| "denied by the supervisor".into()));
+                    }
                     let decision = if allow { "accept" } else { "decline" };
                     out.write(json!({ "id": id, "result": { "decision": decision } }));
-                    // A decline carries no message, so the note (why it was denied, and that
-                    // the other commands of that call may run on their own) goes in as a steer
-                    // of the running turn.
-                    if let Some(note) = note.filter(|n| !allow && !n.trim().is_empty())
-                        && self.turn.busy
-                        && self.active_turn.is_some()
-                    {
-                        self.steer_in_place(format!("Your request was denied: {note}"), out);
-                    }
                 }
                 None => out.event(Event::Note {
                     text: format!("no open permission request {request}"),
@@ -489,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn a_denial_with_a_note_steers_the_running_turn() {
+    fn a_denial_gets_one_follow_up_prompt_when_the_turn_ends() {
         let mut p = Codex::new(&spec(AgentKind::Codex));
         let mut steps = ready();
         steps.extend([
@@ -498,21 +520,26 @@ mod tests {
             Step::Line(json!({ "id": 9, "method": "item/commandExecution/requestApproval",
                 "params": { "threadId": "T1", "turnId": "U1", "itemId": "e1", "command": "git add x && git commit -m x && git push" } })),
             Step::Cmd(Command::Answer { request: "codex-9".into(), allow: false, note: Some("held: cmd:git push *".into()) }),
+            Step::Line(json!({ "method": "turn/completed", "params": { "turn": { "id": "U1", "status": "completed" } } })),
         ]);
-        let (writes, _) = run(&mut p, steps);
-        assert!(
-            writes.contains(&json!({ "id": 9, "result": { "decision": "decline" } })),
-            "{writes:?}"
-        );
-        let steer = writes
+        let (writes, events) = run(&mut p, steps);
+        assert!(writes.contains(&json!({ "id": 9, "result": { "decision": "decline" } })));
+        let follow = writes
             .iter()
-            .find(|w| w["method"] == "turn/steer")
-            .expect("steer");
-        assert_eq!(steer["params"]["expectedTurnId"], "U1");
-        let text = steer["params"]["input"][0]["text"]
+            .filter(|w| w["method"] == "turn/start")
+            .nth(1)
+            .expect("a follow-up turn");
+        let text = follow["params"]["input"][0]["text"]
             .as_str()
             .unwrap_or_default();
-        assert!(text.contains("held: cmd:git push *"), "{text}");
+        assert!(
+            text.contains("held: cmd:git push *") && text.contains("Go on"),
+            "{text}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::TurnEnded { .. })),
+            "{events:?}"
+        );
     }
 
     #[test]
