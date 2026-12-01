@@ -267,6 +267,17 @@ pub fn protocol(spec: &Spec) -> Box<dyn Protocol> {
     }
 }
 
+/// The prompt that tells a worker to go on after one of its requests was denied, when the agent
+/// cannot be told in the answer itself. What was denied stays denied in any form; the rest of
+/// what that call did (the `git add` and `git commit` before a held `git push`) still runs.
+pub(crate) fn go_on_after_denial(why: &str) -> String {
+    format!(
+        "A request of yours was denied: {why}\nDo not run what was denied, in this or any other \
+         form. If that call also did other things the task needs, do those now, each on its \
+         own. Then end your turn with your report."
+    )
+}
+
 /// Whether `Command::Steer` changes the running turn in place rather than interrupting it.
 pub fn native_steer(kind: AgentKind) -> bool {
     matches!(kind, AgentKind::Codex | AgentKind::Pi)

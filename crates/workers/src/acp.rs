@@ -374,13 +374,7 @@ impl Acp {
                                on without it"
                             .into(),
                     });
-                    self.prompt(
-                        format!(
-                            "A request of yours was denied: {why}\nDo not try it another way. \
-                             Go on with the task without it, and end your turn with your report."
-                        ),
-                        out,
-                    );
+                    self.prompt(crate::go_on_after_denial(&why), out);
                     return;
                 }
                 if let Some(next) = self.turn.end(outcome, text, usage, out) {
@@ -767,7 +761,7 @@ mod tests {
                 .as_str()
                 .unwrap_or_default();
             assert!(
-                text.contains("held: cmd:git push *") && text.contains("Go on"),
+                text.contains("held: cmd:git push *") && text.contains("do those now"),
                 "{text}"
             );
             assert!(
