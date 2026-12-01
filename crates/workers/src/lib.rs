@@ -267,15 +267,29 @@ pub fn protocol(spec: &Spec) -> Box<dyn Protocol> {
     }
 }
 
+/// The prompt that tells a worker to go on after one of its requests was denied, when the agent
+/// cannot be told in the answer itself. What was denied stays denied in any form; the rest of
+/// what that call did (the `git add` and `git commit` before a held `git push`) still runs.
+pub(crate) fn go_on_after_denial(why: &str) -> String {
+    format!(
+        "A request of yours was denied: {why}\nDo not run what was denied, in this or any other \
+         form. If that call also did other things the task needs, do those now, each on its \
+         own. Then end your turn with your report."
+    )
+}
+
 /// Whether `Command::Steer` changes the running turn in place rather than interrupting it.
 pub fn native_steer(kind: AgentKind) -> bool {
     matches!(kind, AgentKind::Codex | AgentKind::Pi)
 }
 
-/// Whether the agent asks its host before risky tool calls. opencode and pi run tools per
-/// their own permission config without asking a host, so no approval reaches ComOS.
+/// Whether the agent asks its host before risky tool calls. pi runs tools without asking a
+/// host; opencode asks for shell commands and edits because its driver configures it to.
 pub fn asks_approval(kind: AgentKind) -> bool {
-    matches!(kind, AgentKind::Claude | AgentKind::Codex | AgentKind::Agy)
+    matches!(
+        kind,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Agy | AgentKind::Opencode
+    )
 }
 
 /// A running worker: send commands, receive events. Dropping `commands` or calling `kill`
@@ -702,7 +716,10 @@ mod tests {
         assert_eq!(name, "OPENCODE_CONFIG_CONTENT");
         let config: Value = serde_json::from_str(config).expect("json");
         assert_eq!(config["mcp"]["discord"]["enabled"], false);
-        assert_eq!(told(AgentKind::Opencode, UserMcp::default()).1, Vec::new());
+        // No server to switch off: only the permission config opencode is always given.
+        let (_, env) = told(AgentKind::Opencode, UserMcp::default());
+        let config: Value = serde_json::from_str(&env[0].1).expect("json");
+        assert!(config.get("mcp").is_none() && config.get("permission").is_some(), "{config}");
 
         let own_dir = UserMcp {
             agent_dir: Some("/h/worker-mcp/w.pi".into()),

@@ -40,6 +40,11 @@ pub struct Codex {
     backlog: Vec<Command>,
     turn: Turn,
     perms: HashMap<String, Value>,
+    /// The note of a request of this task that was denied, if one was: a decline carries no
+    /// message, so codex learns it from a follow-up prompt once the turn ends.
+    denied: Option<String>,
+    /// Whether this task's worker was already prompted to go on after a denial.
+    followed_up: bool,
     /// The files of each file change under way, by item id: an approval request names only
     /// the item.
     changes: HashMap<String, Vec<Value>>,
@@ -66,6 +71,8 @@ impl Codex {
             backlog: Vec::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            denied: None,
+            followed_up: false,
             changes: HashMap::new(),
             thread_tokens: None,
         }
@@ -404,6 +411,22 @@ impl Protocol for Codex {
                         .unwrap_or_default();
                 }
                 self.active_turn = None;
+                // A decline ends the request only: codex goes on or ends its turn without knowing
+                // why, and it does not retry the other commands of a held chain (seen live
+                // 2026-12-01). Once per task it is told what was denied and asked to go on.
+                if outcome == Outcome::Done
+                    && !self.followed_up
+                    && let Some(why) = self.denied.take()
+                {
+                    self.followed_up = true;
+                    out.event(Event::Note {
+                        text: "a request was denied in this turn; asked the worker to go on \
+                               without it"
+                            .into(),
+                    });
+                    self.start_turn(crate::go_on_after_denial(&why), out);
+                    return;
+                }
                 if let Some(next) = self.turn.end(outcome, text, None, out) {
                     self.start_turn(next, out);
                 }
@@ -418,7 +441,11 @@ impl Protocol for Codex {
             return;
         }
         match cmd {
-            Command::Prompt(t) => self.start_turn(t, out),
+            Command::Prompt(t) => {
+                self.denied = None;
+                self.followed_up = false;
+                self.start_turn(t, out)
+            }
             Command::StopBackground => {}
             Command::Cancel => {
                 self.turn.after = None;
@@ -443,8 +470,16 @@ impl Protocol for Codex {
                 }
                 (false, _) => self.start_turn(t, out),
             },
-            Command::Answer { request, allow, .. } => match self.perms.remove(&request) {
+            Command::Answer {
+                request,
+                allow,
+                note,
+            } => match self.perms.remove(&request) {
                 Some(id) => {
+                    if !allow {
+                        self.denied =
+                            Some(note.unwrap_or_else(|| "denied by the supervisor".into()));
+                    }
                     let decision = if allow { "accept" } else { "decline" };
                     out.write(json!({ "id": id, "result": { "decision": decision } }));
                 }
@@ -467,6 +502,38 @@ mod tests {
             Step::Line(json!({ "id": 1, "result": { "userAgent": "x" } })),
             Step::Line(json!({ "id": 2, "result": { "thread": { "id": "T1" } } })),
         ]
+    }
+
+    #[test]
+    fn a_denial_gets_one_follow_up_prompt_when_the_turn_ends() {
+        let mut p = Codex::new(&spec(AgentKind::Codex));
+        let mut steps = ready();
+        steps.extend([
+            Step::Cmd(Command::Prompt("commit and push".into())),
+            Step::Line(json!({ "id": 3, "result": { "turn": { "id": "U1" } } })),
+            Step::Line(json!({ "id": 9, "method": "item/commandExecution/requestApproval",
+                "params": { "threadId": "T1", "turnId": "U1", "itemId": "e1", "command": "git add x && git commit -m x && git push" } })),
+            Step::Cmd(Command::Answer { request: "codex-9".into(), allow: false, note: Some("held: cmd:git push *".into()) }),
+            Step::Line(json!({ "method": "turn/completed", "params": { "turn": { "id": "U1", "status": "completed" } } })),
+        ]);
+        let (writes, events) = run(&mut p, steps);
+        assert!(writes.contains(&json!({ "id": 9, "result": { "decision": "decline" } })));
+        let follow = writes
+            .iter()
+            .filter(|w| w["method"] == "turn/start")
+            .nth(1)
+            .expect("a follow-up turn");
+        let text = follow["params"]["input"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains("held: cmd:git push *") && text.contains("do those now"),
+            "{text}"
+        );
+        assert!(
+            !events.iter().any(|e| matches!(e, Event::TurnEnded { .. })),
+            "{events:?}"
+        );
     }
 
     #[test]
