@@ -569,10 +569,12 @@ is true.
 **Approval policy.** `comos_dispatch` takes `policy: "worktree"`. The daemon then answers the
 worker's approvals itself: it allows a file edit inside the worker's directory and a shell command
 that matches no `hold` rule and names no path outside the directory (besides read-only system
-paths); everything else goes to the supervisor as before. `hold` rules are regexes in
-`[policy] hold = [...]`, with defaults for push, `gh`, `sudo`, `curl | sh`, `reset --hard`,
-`rm -r /...`, `kill`, `ssh` and the real `~/.comos`. They are matched against what the shell
-runs, not the data it carries (section 16.10). The system temp directories (`/tmp`,
+paths); everything else goes to the supervisor as before. Entries of `[policy] hold = [...]`
+are regexes (as before), `cmd:<glob>` or `mcp:<server>:<tool-glob>` (section 16.12). A hold rule
+holds any request it matches, MCP calls too, and wins over `allow_tools`. The defaults cover
+push, `gh`, `sudo`, `curl | sh`, `reset --hard`, `rm -r /...`, `kill`, `ssh` and the real
+`~/.comos`. They are matched against what the shell runs, not the data it carries (sections
+16.10 and 16.12). The system temp directories (`/tmp`,
 `/private/tmp`, `/var/folders`) count as scratch space, like the read-only system paths
 (decided 2026-11-28): workers keep test homes and notes there. File edits count the same as
 commands (since 2026-11-30; before, a `Write` there still asked): an edit there is allowed
@@ -1151,4 +1153,58 @@ and inode), and stops (workers, warm answerers and mesh connections as on `SIGTE
 is gone or made anew. That covers a test that forgets to stop its daemon, one that panics
 before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
 removed, which has no store or socket left to serve.
+
+### 16.12 Hold rules read commands, not text (2026-12-01)
+
+User feedback 2026-12-01: regex rules matched `kubectl` and `main` inside a PR description,
+held harmless steps and stalled agy's PR creation for minutes. agy sends one `CommandLine`
+string with heredocs mixed in, e.g. `gh pr create --body "$(cat <<'EOF' ... EOF)"`. The quoted
+body kept a `$(`, so the whole word was scanned as shell text.
+
+Each request is now parsed.
+
+- Shell becomes a list of commands, each with `argv` (the words after quote removal; heredoc
+  bodies and quoted data stay single elements and are never scanned), `env` (leading
+  `VAR=value`) and `heredoc` (a body it reads). Commands split on `;`, `&&`, `||`, `|`, `&`,
+  newlines and parentheses; redirections are dropped from argv.
+- Command substitutions (`$(...)` and backquotes, not inside single quotes, not escaped) are
+  parsed as commands of their own. So are the scripts of `sh -c` / `bash -lc`, `eval`, and a
+  heredoc fed to a shell.
+- MCP calls give `{server, tool}`: claude `mcp__<server>__<tool>` (split at the first `__`
+  after the prefix), an ACP title `<tool> (<server> MCP Server)`, codex `mcpToolCall` with
+  `server` and `tool` fields. File calls give their paths.
+
+Rule forms in `[policy] hold` (still a list of strings):
+
+- A regex (unchanged), now matched against text built from the parsed commands with data left
+  out.
+- `cmd:<glob>`, matched against each command's argv joined by single spaces. `*` is any run of
+  characters and the glob must match the whole string. It is also tried with argv[0] as its
+  basename and with wrappers (`sudo`, `env`, `timeout <n>`, `nohup`, `time`, `nice`, `xargs`,
+  `command`, `exec`) stripped. Examples: `cmd:git push * main`, `cmd:git push --force*`,
+  `cmd:kubectl *`.
+- `mcp:<server-glob>:<tool-glob>`. Examples: `mcp:bitbucket:merge_pull_request`,
+  `mcp:slack:send_*`.
+
+Decision: no `bitbucket:merge_pull_request` shorthand. An entry without a prefix stays a regex,
+because a regex like `HEAD:main` (a refspec) has one colon and no spaces and would silently
+change meaning. A regex that must start with `cmd:` or `mcp:` can be written `cm[d]:` or
+`mc[p]:`. A bad pattern (bad regex, `mcp:` without a tool part) fails daemon start naming the
+pattern.
+
+There is one hold check, `policy::held(tool, detail, hold)`, used by the worktree policy and
+by any other policy mode. Hold rules win over `allow_tools`. A shell command that cannot be
+read whole (cut short) is held.
+
+`comos approvals --json` and the `approvals` RPC carry `parsed`: `{kind:"shell",
+commands:[{argv:[...]}]}`, `{kind:"mcp", server, tool}`, `{kind:"file", paths:[...]}` or
+`{kind:"other"}`, so an external approver can filter on structure.
+
+Limits:
+
+- `cmd:git push * main` does not match `git -C x push origin main` or `HEAD:main`. Write the
+  glob for the form.
+- Unquoted heredoc bodies (`<<EOF`) do run substitutions in a real shell but are not scanned,
+  as before.
+- agy's MCP request shape is not verified against a live run.
 
