@@ -120,13 +120,13 @@ fn valid_label(l: &str) -> bool {
 }
 
 /// The control plane methods (DESIGN.md section 9.4), local or across the mesh.
-pub(super) const CONTROL: [&str; 10] = [
+pub(super) const CONTROL: [&str; 11] = [
     "spawn", "dispatch", "status", "watch", "steer", "approve", "cancel", "kill", "tasks",
-    "handover",
+    "handover", "result",
 ];
 
 /// The control methods that only read, so their callers need not name themselves.
-const READS: [&str; 3] = ["status", "watch", "tasks"];
+const READS: [&str; 4] = ["status", "watch", "tasks", "result"];
 
 /// Take the host a control call is for out of its params: the `host` field, or the `@<host>` of
 /// a worker name (`worker`, or a handover's `to`). `None` for a call on this machine.
@@ -189,6 +189,7 @@ fn qualify(method: &str, answer: &mut Value, host: &str) {
                 at(above.filter(|s| s.as_str().is_some_and(|s| !s.contains('@'))));
             }
         }
+        "result" => at(answer.get_mut("worker")),
         "watch" => {
             at(answer.get_mut("task").and_then(|t| t.get_mut("worker")));
             let events = answer.get_mut("events").and_then(Value::as_array_mut);
@@ -560,7 +561,7 @@ impl Daemon {
         let caller = format!("{endpoint}@{from}");
         p["as"] = json!(caller);
 
-        if method == "watch"
+        if matches!(method.as_str(), "watch" | "result")
             && let Some(id) = p["task"].as_str().and_then(|t| t.parse().ok())
         {
             // A statement of its own, so the store is unlocked for the check.
@@ -644,6 +645,7 @@ impl Daemon {
             "status" => self.status(params(p)?),
             "tasks" => self.tasks(params(p)?),
             "watch" => self.watch(params(p)?).await,
+            "result" => self.task_result(params(p)?),
             "steer" => self.steer(params(p)?),
             "approve" => self.approve(params(p)?),
             "cancel" => self.cancel(params(p)?),
