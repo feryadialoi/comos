@@ -5,7 +5,7 @@
 
 use std::path::Path;
 
-use comos_proto::{AgentKind, AskState, Envelope, MessageKind};
+use comos_proto::{AgentKind, AskState, Envelope, MessageKind, Permissions};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -70,6 +70,9 @@ pub struct Task {
     /// Optional automatic approval policy, such as `worktree`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<String>,
+    /// The dispatch's `hold`, None when not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<bool>,
     /// queued, running, awaiting_approval, done, cancelled, failed
     pub state: String,
     pub result: Option<String>,
@@ -123,8 +126,18 @@ pub struct Worker {
     pub worktree: Option<String>,
     pub branch: Option<String>,
     pub exited: bool,
+    /// How its permission requests are answered. Ask in a row older than the column.
+    #[serde(default)]
+    pub permissions: Permissions,
+    /// Whether `[policy] hold` rules apply to it under auto. True in a row older than the column.
+    #[serde(default = "default_hold")]
+    pub hold: bool,
     #[serde(with = "time::serde::rfc3339")]
     pub started_at: OffsetDateTime,
+}
+
+fn default_hold() -> bool {
+    true
 }
 
 impl Task {
@@ -174,6 +187,7 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
         prompt: row.get("prompt")?,
         approvals: row.get("approvals")?,
         policy: row.get("policy")?,
+        hold: row.get::<_, Option<i64>>("hold")?.map(|v| v != 0),
         state: row.get("state")?,
         result: row.get("result")?,
         usage: row
@@ -297,7 +311,8 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS workers (
  name TEXT PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL, cwd TEXT NOT NULL,
  model TEXT, effort TEXT, supervisor TEXT NOT NULL, session TEXT, started_at TEXT NOT NULL,
- worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0, lineage TEXT
+ worktree TEXT, branch TEXT, exited INTEGER NOT NULL DEFAULT 0, lineage TEXT,
+ permissions TEXT, hold INTEGER NOT NULL DEFAULT 1
 );
 CREATE TABLE IF NOT EXISTS events (
     seq    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -363,6 +378,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("messages", "state", "TEXT")?;
     add("messages", "progress", "TEXT")?;
     add("tasks", "allow", "TEXT")?;
+    add("workers", "permissions", "TEXT")?;
+    add("workers", "hold", "INTEGER NOT NULL DEFAULT 1")?;
+    add("tasks", "hold", "INTEGER")?;
     Ok(())
 }
 
@@ -437,7 +455,7 @@ impl Store {
     }
 
     pub fn insert_worker(&self, w: &Worker) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string()])?;
+        self.conn.execute("INSERT OR REPLACE INTO workers (name,kind,project,cwd,model,effort,supervisor,session,started_at,worktree,branch,exited,lineage,permissions,hold) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)", params![w.name,w.kind.as_str(),w.project,w.cwd,w.model,w.effort,w.supervisor,w.session,ts(w.started_at)?,w.worktree,w.branch,w.exited as i64,serde_json::json!(w.lineage).to_string(),w.permissions.as_str(),w.hold as i64])?;
         Ok(())
     }
     pub fn set_worker_lineage(&self, name: &str, lineage: &[String]) -> Result<()> {
@@ -502,6 +520,11 @@ impl Store {
                     worktree: r.get("worktree")?,
                     branch: r.get("branch")?,
                     exited: r.get::<_, i64>("exited")? != 0,
+                    permissions: r
+                        .get::<_, Option<String>>("permissions")?
+                        .and_then(|s| s.parse().ok())
+                        .unwrap_or_default(),
+                    hold: r.get::<_, i64>("hold")? != 0,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -623,8 +646,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow, hold)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -641,7 +664,8 @@ impl Store {
                 t.handoff,
                 t.handed_from.map(|id| id.to_string()),
                 (!t.allow.is_empty())
-                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default())
+                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default()),
+                t.hold.map(|h| h as i64)
             ],
         )?;
         Ok(())
@@ -1355,6 +1379,8 @@ mod tests {
             worktree: None,
             branch: None,
             exited: false,
+            permissions: Permissions::Ask,
+            hold: true,
             started_at: now(),
         };
         s.insert_worker(&worker).expect("insert worker");
@@ -1429,6 +1455,8 @@ mod tests {
         assert_eq!(existing[0].worktree, None);
         assert_eq!(existing[0].branch, None);
         assert!(!existing[0].exited);
+        assert_eq!(existing[0].permissions, Permissions::Ask);
+        assert!(existing[0].hold);
 
         let wt_worker = Worker {
             name: "claude.project.w2".into(),
@@ -1443,6 +1471,8 @@ mod tests {
             worktree: Some("/tmp/project/.comos/worktrees/claude.project.w2".into()),
             branch: Some("comos/claude.project.w2".into()),
             exited: false,
+            permissions: Permissions::Auto,
+            hold: false,
             started_at: now(),
         };
         store.insert_worker(&wt_worker).expect("insert wt worker");
@@ -1460,6 +1490,8 @@ mod tests {
         );
         assert_eq!(all[1].branch.as_deref(), Some("comos/claude.project.w2"));
         assert!(all[1].exited);
+        assert_eq!(all[1].permissions, Permissions::Auto);
+        assert!(!all[1].hold);
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}-wal", path.display()));
@@ -1735,6 +1767,7 @@ mod tests {
             prompt: "p".into(),
             approvals: "supervisor".into(),
             policy: Some("worktree".into()),
+            hold: Some(false),
             state: "queued".into(),
             result: None,
             usage: None,
@@ -1764,6 +1797,7 @@ mod tests {
             ),
             ("done", Some("ok"), Some("worktree"))
         );
+        assert_eq!(got.hold, Some(false));
 
         let a = s
             .add_event(
@@ -2186,6 +2220,7 @@ mod tests {
             prompt: "p".into(),
             approvals: "supervisor".into(),
             policy: None,
+            hold: None,
             state: "running".into(),
             result: None,
             usage: None,
