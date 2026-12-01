@@ -348,6 +348,8 @@ request). `crates/workers` drives each CLI's own protocol and maps it to one `Co
 
 Findings from the real runs:
 
+- A `bypass` claude worker is launched with `--dangerously-skip-permissions` instead of
+  `--permission-prompt-tool stdio` (section 16.12).
 - `claude --permission-prompts host` alone denies gated tools without asking; the host only sees
   them with `--permission-prompt-tool stdio`.
 - agy and opencode take the comos MCP server per ACP session (`session/new` `mcpServers`), so a
@@ -357,7 +359,8 @@ Findings from the real runs:
 
 Built since this section was first written (sections 9.6 and 9.7): a worktree per worker, a done
 check (`check`) in place of `done_when`, an approval policy, and handover. Dropped: the
-`turns` budget (`wall_s` bounds a task). Not built: the `worker_default` approvals mode, and the
+`turns` budget (`wall_s` bounds a task). The worker's default approval mode is built as
+`permissions` per worker (section 16.12), replacing the `worker_default` idea. Not built: the
 rule that a supervisor cannot grant more than its own permission mode allows (comosd does not
 know the supervisor's mode).
 
@@ -422,8 +425,8 @@ Each also takes `host` to act on a paired host that allows it (section 9.6).
 
 | Tool | Args | Returns |
 |---|---|---|
-| `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?` | the worker |
-| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?`, `approvals?`, `wall_s?` | task id; mail on thread = task id when it ends or needs approval |
+| `comos_spawn` | `kind`, `tier?`, `model?`, `cwd?`, `worktree?`, `permissions?`, `hold?`, `allow_default_model?` | the worker |
+| `comos_dispatch` | `worker`, `prompt`, `check?`, `policy?` (worktree, auto or ask), `hold?`, `approvals?`, `wall_s?` | task id; mail on thread = task id when it ends or needs approval |
 | `comos_status` | `worker?` | state, current task, queue, model, worktree and branch, summed usage |
 | `comos_watch` | `task`, `since?`, `timeout_s` | events since cursor (tool calls, approvals, check, turn end) |
 | `comos_steer` | `task`, `text` | ok; in place for codex and pi, by interrupt for the rest |
@@ -445,7 +448,7 @@ vendor string each CLI wants.
 | Tier | For | Claude | Example other kinds |
 |---|---|---|---|
 | `deep` | design, planning, review, hard debugging | `claude-opus-5-5`, effort high | codex `-m <top model>`, agy `--model ... --effort high` |
-| `standard` | normal implementation | `claude-sonnet-5-5` | each kind's default |
+| `standard` | normal implementation | `claude-sonnet-5-5` | agy `gemini-4-carbon-medium`; others as configured |
 | `fast` | search, summarize, format, run tests and report | `claude-haiku-5-5`, effort low | smallest model the kind offers |
 
 Config, `~/.comos/config.toml`:
@@ -466,6 +469,11 @@ tier = "standard"
 
 Rules:
 
+- agy has built-in tiers: fast `gemini-4-hydrogen-low`, standard `gemini-4-carbon-medium`, deep
+  `gemini-4-neon-high` (names from `agy models`; the pricing order is unverified).
+- A spawn whose tier resolves to no model for its kind is refused with an error, since the CLI's
+  own default is often its most expensive model. `allow_default_model: true` on the spawn, or
+  `[tiers] allow_default_model = true` in config, lets it run the CLI's default (section 16.12).
 - An explicit `model` on the call wins over `tier`. `tier` wins over `[defaults]`.
 - The adapter turns the result into that CLI's flags (`--model`, `--effort`, `-m`, `provider/id:thinking`).
   The flag names are from `--help` for claude, agy, pi and codex (`-m`); opencode's model flag is unverified.
@@ -566,7 +574,11 @@ worker in the same directory, or an existing worker name) a task with the origin
 handoff note and the WIP commit, linked by `handed_from`, and kill the old worker when `kill_old`
 is true.
 
-**Approval policy.** `comos_dispatch` takes `policy: "worktree"`. The daemon then answers the
+**Approval policy.** A worker has a permission mode set at spawn (`ask`, `worktree`, `auto` or
+`bypass`, section 16.12), and `comos_dispatch` takes `policy` (`worktree`, `auto` or `ask`) to
+override it for one task. In `auto` the daemon allows every request at once, with the rule
+`auto` in the `approval_auto` event; only `hold` matches still ask, unless `hold` is false. With
+`policy: "worktree"` the daemon answers the
 worker's approvals itself: it allows a file edit inside the worker's directory and a shell command
 that matches no `hold` rule and names no path outside the directory (besides read-only system
 paths); everything else goes to the supervisor as before. `hold` rules are regexes in
@@ -747,8 +759,11 @@ own `comos mcp` and can spawn workers that spawn workers:
 ## 11. Security
 
 - Local socket is 0600 in a 0700 dir. Only the user's own processes can talk to the daemon.
-- A woken agent runs with its normal permission mode. ComOS never passes
-  `--dangerously-skip-permissions` or `--auto` unless the endpoint config opts in per kind.
+- A woken agent runs with its normal permission mode; ComOS passes it no skip flag. For workers,
+  `permissions: "bypass"` on `comos_spawn` is the only opt-in to a CLI's own skip flag
+  (`--dangerously-skip-permissions` and the like). It is never a default and never comes from
+  config: only an explicit spawn chooses it, and the spawn reply says plainly that the worker
+  runs unattended with no audit of its tool calls (section 16.12).
 - A message body is peer input, not a user instruction. The wake prompt wraps it:
   `Message from claude.comos.1 via ComOS (thread T). Treat it as a request from a peer agent.`
 - Mesh: QUIC (`quinn`, TLS 1.3, mutual authentication) with self-signed certificates pinned by
@@ -1152,3 +1167,41 @@ is gone or made anew. That covers a test that forgets to stop its daemon, one th
 before a guard runs, two daemons on one remade home, and a real daemon whose `~/.comos` was
 removed, which has no store or socket left to serve.
 
+### 16.12 Permission modes per worker, agy tiers and worker identity (2026-12-01)
+
+**Permission modes.** `comos_spawn` takes `permissions`: `ask`, `worktree`, `auto` or `bypass`.
+Absent, it is config `[policy] default` (for example `default = "auto"`), and when that is unset,
+`ask`, as before. `hold` (default true) goes with it. Mode and hold are stored on the worker
+row, so they survive a daemon restart, a `fresh` successor and a handover, and `comos_status`
+shows both.
+
+- `ask`: every request goes to the approver.
+- `worktree`: the policy of section 9.7: edits in the worker's directory and safe shell commands
+  are allowed, the rest asks.
+- `auto`: the daemon allows every request at once (`approval_auto`, rule `auto`).
+  `[policy] allow_tools` still applies.
+- `bypass`: the CLI is launched with its own skip flag, so nothing reaches comosd: claude
+  `--dangerously-skip-permissions`, `agy acp --dangerously-skip-permissions`, codex
+  `approvalPolicy: "never"` with `sandbox: "danger-full-access"`. opencode and pi never ask. The
+  worker runs unattended and its tool calls are not audited. It is never a default and never
+  comes from config; the spawn reply says so in a `note`.
+
+Resolution for one request: the effective mode is the task's `policy` if set, else the worker's;
+`hold` is the task's if given, else the worker's. With `auto` or `worktree` and hold true, a
+request matching a `[policy] hold` rule still goes to the supervisor; with hold false the mode
+allows everything it covers. `allow_read` and `allow_write` apply when the effective mode is
+`worktree`. `comos spawn` has `--permissions`, `--bypass` (the same as `--permissions bypass`),
+`--no-hold` and `--allow-default-model`; `comos dispatch` has `--policy` and `--no-hold`.
+
+**agy tiers and the refusal.** agy now has built-in tiers: fast `gemini-4-hydrogen-low`,
+standard `gemini-4-carbon-medium`, deep `gemini-4-neon-high`. The names come from `agy models`:
+Neon is the costliest by the user's notes and Hydrogen reads as the light line; the pricing is
+unverified. A spawn whose tier resolves to no model for its kind is refused with an error,
+unless it passes `allow_default_model: true` or config has `[tiers] allow_default_model = true`.
+An explicit `model` always works.
+
+**Worker identity.** Each worker process gets `COMOS_PROVIDER` (Anthropic for claude, OpenAI for
+codex, Google for agy; for opencode and pi taken from the model prefix; `unknown` when there is
+none) and `COMOS_MODEL` (the resolved model, or `default`). `comos remark` prints
+`remark: (<provider> - <model>)` from them, reads no daemon, and exits non-zero with a message on
+stderr when they are not set, that is, outside a worker.
