@@ -122,8 +122,8 @@ In any agent session, ask in plain words ("ask codex to review this diff") or us
 | Tool | Does |
 |---|---|
 | `comos_ask` | ask one agent or up to 5 at once; returns a thread, or with `wait_s` the reply in the same call |
-| `comos_wait` | wait for replies on a thread (with where each open ask is), or for any new mail |
-| `comos_send` | tell, with no reply expected |
+| `comos_wait` | wait for replies on a thread (with where each open ask is), or for any new mail (`any`: the oldest one, from any thread, with `more` counting the rest) |
+| `comos_send` | tell, with no reply expected; `to` may be up to 5 targets |
 | `comos_reply` | answer an ask, or say no with status `declined` or `busy` |
 | `comos_progress` | while answering a long ask, one line on how far you are |
 | `comos_inbox` | read mail now |

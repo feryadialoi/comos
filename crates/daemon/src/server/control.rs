@@ -817,6 +817,22 @@ impl Daemon {
         self.workers.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// What mail delivery needs to judge supervisor mail: the request ids of every open
+    /// approval, and each worker's supervisor. Taken before the store is locked.
+    pub(super) fn mail_snapshot(&self) -> nudge::MailSnapshot {
+        let workers = self.workers();
+        nudge::MailSnapshot {
+            open: workers
+                .values()
+                .flat_map(|w| w.approvals.keys().cloned())
+                .collect(),
+            supervisors: workers
+                .iter()
+                .map(|(n, w)| (n.clone(), w.info.supervisor.clone()))
+                .collect(),
+        }
+    }
+
     /// Whether any worker is still live (not `exited`).
     pub(super) fn has_live_workers(&self) -> bool {
         self.workers().values().any(|w| w.info.state != "exited")
@@ -906,6 +922,11 @@ impl Daemon {
         if let Some(id) = task {
             env.thread = id;
         }
+        // What the mail is about, for delivery to judge (DESIGN.md 9.6).
+        env.data = Some(match data.get("request_id").filter(|_| kind == "approval_needed") {
+            Some(id) => json!({ "mail": kind, "request_id": id }),
+            None => json!({ "mail": kind }),
+        });
         self.mail_supervisor(&supervisor, env);
     }
 
@@ -1392,12 +1413,13 @@ impl Daemon {
             name: name.to_owned(),
             host: None,
         };
-        let env = Envelope::new(
+        let mut env = Envelope::new(
             endpoint(&row.name),
             endpoint(&row.supervisor),
             MessageKind::Tell,
             format!("Worker {} resumed after daemon restart", row.name),
         );
+        env.data = Some(json!({ "mail": "resumed" }));
         self.mail_supervisor(&row.supervisor, env);
     }
 

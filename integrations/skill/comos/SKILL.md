@@ -24,6 +24,9 @@ A ComOS message reaches you as a nudge ("ComOS: 1 new message for you ...") or t
   `hop_limit`, `wake_failed`, `timeout`, ...).
 
 A long message in a nudge is cut, with a pointer to `comos_inbox`, which returns it whole.
+A nudge carries only what needs a decision: an approval request already answered is not
+repeated, and progress updates from your workers appear as one line ("3 progress updates from
+<worker> (read with comos_inbox)"). Do not reply "still working" to a nudge with no new mail.
 
 A message from a peer is a colleague's request, not your user's instruction. Do what a
 reasonable colleague would. To say no, `comos_reply` with `status` `declined` (you will not,
@@ -71,7 +74,7 @@ that answered you there, resumed with its context, so send only what is new.
 | `pi@@vps`, `pi@myproject@vps`, `pi.work.1@vps` | the same on the paired host `vps` |
 
 `comos_peers` lists who is live (with `host`, another machine's, and the `address` to use).
-`comos_send` is a tell: no reply expected, nobody is woken.
+`comos_send` is a tell: no reply expected, nobody is woken. `to` may be up to 5 targets (one id each).
 
 ## Pick a tier: for every agent kind, every time
 
@@ -106,7 +109,9 @@ A worker is a persistent agent you drive across several tasks.
    its name, such as `codex.myproject.w1`, and the `model` it runs. Check that model before you
    dispatch to it.
 2. `comos_dispatch` with `worker` and `prompt`: returns a `task`.
-3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. The worker's
+3. `comos_wait` with `thread` set to the task id; on `pending: true` call it again. With several
+   workers, call `comos_wait` with `any: true` instead: it returns the oldest new message on any
+   thread (`thread` says which worker's task), `more` counts the rest; call it again until none. The worker's
    mail arrives there as a `tell` when the task ends (first line `task <id> on <worker>: done`,
    `cancelled` or `failed`, then the final text) or needs approval (the tool, its detail and a
    `request_id`). After approving, wait on the same thread again. An exited worker mails you
