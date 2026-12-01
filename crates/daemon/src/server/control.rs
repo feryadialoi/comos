@@ -2214,6 +2214,7 @@ impl Daemon {
             let approvals = self.task_row(task)?.approvals;
             out.push(json!({
                 "request_id": request_id, "worker": worker, "task": task,
+                "parsed": policy::parse(&tool, &full),
                 "tool": tool, "detail": detail, "full": full, "approvals": approvals,
             }));
         }
@@ -2763,7 +2764,7 @@ mod tests {
             warm: warm::WarmState::default(),
             expired: exchange::Expired::default(),
             answering: exchange::Answering::default(),
-            policy_hold: Vec::new(),
+            policy_hold: policy::Hold::default(),
             connections: AtomicUsize::new(0),
             activity_seq: AtomicU64::new(0),
             idle_notify: Notify::new(),
