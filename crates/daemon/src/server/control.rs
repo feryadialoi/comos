@@ -205,6 +205,8 @@ struct Approval {
     detail: String,
     /// All of the request, for whoever must read it before allowing it.
     full: String,
+    /// Why the policy held it for an answer, when a hold rule did.
+    held: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1413,8 +1415,15 @@ impl Daemon {
                  {kind}'s own default model, which is often its most costly; tell your user"
             ));
         }
+        if kind == AgentKind::Pi && mode.permissions != Permissions::Bypass {
+            notes.push(format!(
+                "{}: pi never asks for permission, so no request reaches ComOS: the policy and \
+                 its hold rules cannot stop a pi worker's tool calls",
+                mode.permissions.as_str()
+            ));
+        }
         if mode.permissions == Permissions::Bypass {
-            let never_asks = matches!(kind, AgentKind::Opencode | AgentKind::Pi);
+            let never_asks = kind == AgentKind::Pi;
             notes.push(format!(
                 "bypass: the worker runs with {kind}'s own permission bypass: its tool calls run \
                  unattended and ComOS keeps no audit of them{}.",
@@ -1983,6 +1992,7 @@ impl Daemon {
                             tool: tool.clone(),
                             detail: detail.clone(),
                             full,
+                            held: held.clone(),
                         },
                     );
                     w.info.state = "awaiting_approval";
@@ -2886,10 +2896,11 @@ impl Daemon {
                     a.task,
                     w.commands.clone(),
                     json!({ "tool": a.tool, "detail": a.detail, "cwd": w.info.cwd }),
+                    a.held.clone(),
                 )
             })
         });
-        let (worker, request, task, commands, asked) = found.ok_or_else(|| {
+        let (worker, request, task, commands, asked, held) = found.ok_or_else(|| {
             RpcError::app(
                 "unknown_request",
                 format!("no open approval {}", p.request_id),
@@ -2909,10 +2920,11 @@ impl Daemon {
                 w.info.state = "busy";
             }
         }
+        let note = answer_note(p.allow, p.note.as_deref(), held.as_deref());
         let _ = commands.send(Command::Answer {
             request,
             allow: p.allow,
-            note: p.note.clone(),
+            note: note.clone(),
         });
         let _ = self
             .store()
@@ -2922,7 +2934,7 @@ impl Daemon {
         data["request_id"] = json!(p.request_id);
         data["allow"] = json!(p.allow);
         data["by"] = json!(p.caller);
-        data["note"] = json!(p.note);
+        data["note"] = json!(note);
         self.event(Some(task), &worker, "approval_answered", data);
         Ok(json!({ "ok": true }))
     }
@@ -3391,8 +3403,41 @@ impl Daemon {
     }
 }
 
+/// The note a worker gets with an answer. A denied request that a hold rule held may be one call
+/// of several commands (`git add x && git commit && git push`), all refused with the one held, so
+/// the worker is told which rule held it and that the rest may run on their own.
+fn answer_note(allow: bool, note: Option<&str>, held: Option<&str>) -> Option<String> {
+    let note = note.map(str::trim).filter(|n| !n.is_empty());
+    match (allow, held) {
+        (false, Some(why)) => {
+            let hint = format!(
+                "Held for an answer ({why}) and denied. Only the commands matching that rule are \
+                 refused: if this call also ran other commands, run those again on their own."
+            );
+            Some(match note {
+                Some(n) => format!("{n}\n{hint}"),
+                None => hint,
+            })
+        }
+        _ => note.map(str::to_owned),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_denied_held_request_tells_the_worker_the_rest_may_run() {
+        let held = Some("matched hold rule: cmd:git push *");
+        let n = answer_note(false, None, held).expect("note");
+        assert!(n.contains("cmd:git push *") && n.contains("on their own"), "{n}");
+        let n = answer_note(false, Some("not now"), held).expect("note");
+        assert!(n.starts_with("not now\n"), "{n}");
+        // Allowed, or not held by a rule: the supervisor's note as it was.
+        assert_eq!(answer_note(true, None, held), None);
+        assert_eq!(answer_note(false, Some("no"), None).as_deref(), Some("no"));
+        assert_eq!(answer_note(false, Some("  "), None), None);
+    }
     use super::*;
 
     fn owned(worker: &str, repo: &str, pr: &str, role: Option<&str>) -> comos_store::Task {

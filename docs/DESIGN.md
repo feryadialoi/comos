@@ -352,7 +352,7 @@ request). `crates/workers` drives each CLI's own protocol and maps it to one `Co
 | Agent | Process | Prompt / end of turn | Cancel | Steer | Permission requests |
 |---|---|---|---|---|---|
 | agy | `agy acp` | `session/prompt` / its `stopReason` | `session/cancel` | interrupt, then new prompt | `session/request_permission` |
-| opencode | `opencode acp` | same as agy; model by `session/set_config_option` (no `session/set_model`) | `session/cancel` | interrupt, then new prompt | none: its own permission config decides |
+| opencode | `opencode acp` | same as agy; model by `session/set_config_option` (no `session/set_model`) | `session/cancel` | interrupt, then new prompt | `session/request_permission` for shell and edit calls, which the driver asks for in `OPENCODE_CONFIG_CONTENT` (`permission: {bash: ask, edit: ask}`) unless the worker bypasses (section 16.18) |
 | claude | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | user message / `result` | `interrupt` control request (the result comes back `is_error`, read as cancelled) | interrupt, then new prompt (a mid-turn message only queues) | `can_use_tool` control request |
 | codex | `codex app-server` | `turn/start` / `turn/completed` | `turn/interrupt` with the live turn id | `turn/steer`, in place | `item/*/requestApproval`, with `approvalPolicy: "untrusted"` |
 | pi | `pi --mode rpc` | `prompt` / `agent_settled` | `abort` | `steer`, in place | none: pi does not ask (its docs/security.md) |
@@ -1374,7 +1374,8 @@ shows both.
   hold keeps for the supervisor (below).
 - `bypass`: the CLI is launched with its own skip flag, so nothing reaches comosd: claude
   `--dangerously-skip-permissions`, `agy acp --dangerously-skip-permissions`, codex
-  `approvalPolicy: "never"` with `sandbox: "danger-full-access"`. opencode and pi never ask. The
+  `approvalPolicy: "never"` with `sandbox: "danger-full-access"`, opencode without its `ask`
+  permission config (section 16.18); pi never asks. The
   worker runs unattended and its tool calls are not audited. It is never a default and never
   comes from config; the spawn reply says so in a `note`.
 
@@ -1432,3 +1433,26 @@ Exited workers flooded the tree, the graph and the timeline, and nothing cleared
 - A worker killed before a daemon restart has no row and no slot left, so its tasks and
   events stay in the store. No view lists it as a worker.
 
+### 16.18 What a 4-worker live run found (2026-12-01)
+
+A live run of 4 fast-tier workers (claude, codex, agy, opencode) under `[policy] default = "auto"`
+with `hold = ["cmd:git push *"]` and no approver met the goal of section 16.16: no time waiting on
+an approval except for held requests. It also found three gaps, fixed here.
+
+- **opencode ran past the hold rules.** opencode runs every tool unasked unless its config says
+  `ask`, so no request reached the policy and its `git push` went through. The driver now gives
+  opencode `permission: {bash: "ask", edit: "ask"}` in `OPENCODE_CONFIG_CONTENT` unless the
+  worker bypasses (checked with opencode 2.4.3: both kinds of call then arrive as
+  `session/request_permission`). pi still never asks: a pi worker spawned in any mode but
+  `bypass` gets a spawn note saying the policy and its hold rules cannot stop it.
+- **A held command took the rest of its call with it.** claude ran `git add && git commit &&
+  git push` as one call; the push was held and denied, so the commit never ran. A denial of a
+  request a hold rule held now carries a note naming the rule and saying the other commands of
+  that call may run on their own (claude passes it to the model; ACP and codex rejections carry
+  no message, so there it is in the event and mail only).
+- **agy and opencode stopped without a report after a denial.** agy ends the turn 3 ms after a
+  rejected permission with no text at all (its usage shows tokens it never streamed), and opencode
+  cancels the whole turn. The task then ended with no report and no `result_json`. Once per task,
+  the ACP driver now answers such an end (no text, or a cancel ComOS did not ask for, after a
+  denial) with a prompt that says what was denied and asks the worker to go on without it and
+  report; the usage of both turns is summed.

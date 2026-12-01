@@ -48,6 +48,10 @@ pub struct Acp {
     turn: Turn,
     /// Permission request id (as text) -> (JSON-RPC id, options offered).
     perms: HashMap<String, (Value, Vec<Value>)>,
+    /// What the worker is told after a request of this task was denied, if one was.
+    denied: Option<String>,
+    /// Whether this task's worker was already prompted to go on after a denial.
+    followed_up: bool,
     /// Session cost in USD from `usage_update` (cumulative in ACP), and how much of it
     /// earlier turns already took.
     session_cost: Option<f64>,
@@ -78,6 +82,8 @@ impl Acp {
             backlog: VecDeque::new(),
             turn: Turn::default(),
             perms: HashMap::new(),
+            denied: None,
+            followed_up: false,
             session_cost: None,
             billed: 0.0,
             calls: Vec::new(),
@@ -352,6 +358,31 @@ impl Acp {
                 };
                 let usage = self.turn_usage(msg);
                 self.flush_calls(out);
+                // After a denial agy ends the turn at once with no text, and opencode cancels the
+                // turn, so the task would end with no report. Once per task the worker is told
+                // what was denied and asked to go on without it.
+                let stopped_by_denial = (outcome == Outcome::Done && text.trim().is_empty())
+                    || (outcome == Outcome::Cancelled && !self.turn.cancelling);
+                if stopped_by_denial
+                    && !self.followed_up
+                    && let Some(why) = self.denied.take()
+                {
+                    self.followed_up = true;
+                    crate::Usage::merge(&mut self.turn.usage, usage);
+                    out.event(Event::Note {
+                        text: "the turn stopped after a denied request; asked the worker to go \
+                               on without it"
+                            .into(),
+                    });
+                    self.prompt(
+                        format!(
+                            "A request of yours was denied: {why}\nDo not try it another way. \
+                             Go on with the task without it, and end your turn with your report."
+                        ),
+                        out,
+                    );
+                    return;
+                }
                 if let Some(next) = self.turn.end(outcome, text, usage, out) {
                     self.prompt(next, out);
                 }
@@ -399,19 +430,32 @@ impl Protocol for Acp {
     }
 
     fn env(&self) -> Vec<(String, String)> {
-        if self.mcp_off.is_empty() {
+        // opencode runs every tool unasked unless its config says "ask" (seen with 2.4.3), so
+        // outside bypass it is told to ask for shell commands and edits, which then reach the
+        // policy and its hold rules like any other agent's requests.
+        let ask = self.kind == AgentKind::Opencode && !self.bypass;
+        if self.mcp_off.is_empty() && !ask {
             return Vec::new();
         }
-        // opencode lays this over its configs. It takes only a whole entry, which replaces the
-        // real one, so a stand-in that is switched off: nothing of the real one is copied.
-        let off = json!({ "type": "local", "command": ["true"], "enabled": false });
-        let servers: serde_json::Map<String, Value> = self
-            .mcp_off
-            .iter()
-            .map(|name| (name.clone(), off.clone()))
-            .collect();
-        let config = json!({ "mcp": servers }).to_string();
-        vec![("OPENCODE_CONFIG_CONTENT".to_owned(), config)]
+        let mut config = serde_json::Map::new();
+        if !self.mcp_off.is_empty() {
+            // opencode lays this over its configs. It takes only a whole entry, which replaces
+            // the real one, so a stand-in that is switched off: nothing of the real one is copied.
+            let off = json!({ "type": "local", "command": ["true"], "enabled": false });
+            let servers: serde_json::Map<String, Value> = self
+                .mcp_off
+                .iter()
+                .map(|name| (name.clone(), off.clone()))
+                .collect();
+            config.insert("mcp".into(), Value::Object(servers));
+        }
+        if ask {
+            config.insert("permission".into(), json!({ "bash": "ask", "edit": "ask" }));
+        }
+        vec![(
+            "OPENCODE_CONFIG_CONTENT".to_owned(),
+            Value::Object(config).to_string(),
+        )]
     }
 
     fn is_busy(&self) -> bool {
@@ -504,7 +548,11 @@ impl Protocol for Acp {
             return;
         }
         match cmd {
-            Command::Prompt(t) => self.prompt(t, out),
+            Command::Prompt(t) => {
+                self.denied = None;
+                self.followed_up = false;
+                self.prompt(t, out)
+            }
             Command::StopBackground => {}
             Command::Cancel => {
                 self.turn.after = None;
@@ -515,7 +563,14 @@ impl Protocol for Acp {
                 self.cancel(out);
             }
             Command::Steer(t) => self.prompt(t, out),
-            Command::Answer { request, allow, .. } => {
+            Command::Answer {
+                request,
+                allow,
+                note,
+            } => {
+                if !allow {
+                    self.denied = Some(note.unwrap_or_else(|| "denied by the supervisor".into()));
+                }
                 let Some((id, options)) = self.perms.remove(&request) else {
                     out.event(Event::Note {
                         text: format!("no open permission request {request}"),
@@ -680,6 +735,66 @@ mod tests {
             of(Some("claude-agent/haiku"), Some(rejected)).as_deref(),
             Some("opencode/flint-40b-free")
         );
+    }
+
+    /// A denial, then the turn's end as `kind` sends it: agy ends with no text, opencode cancels.
+    fn after_denial(kind: AgentKind, stop: &str) -> (Vec<Value>, Vec<Event>) {
+        let mut p = Acp::new(&spec(kind));
+        let mut steps = handshake(kind);
+        steps.extend([
+            Step::Cmd(Command::Prompt("push it".into())),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 7, "method": "session/request_permission", "params": { "sessionId": "S1",
+                "toolCall": { "toolCallId": "c1", "title": "git push origin HEAD", "rawInput": { "command": "git push origin HEAD" } },
+                "options": [ { "optionId": "allow", "kind": "allow_once" }, { "optionId": "deny", "kind": "reject_once" } ] } })),
+            Step::Cmd(Command::Answer { request: "acp-7".into(), allow: false, note: Some("held: cmd:git push *".into()) }),
+            Step::Line(json!({ "jsonrpc": "2.0", "id": 4, "result": { "stopReason": stop } })),
+        ]);
+        run(&mut p, steps)
+    }
+
+    #[test]
+    fn a_turn_stopped_by_a_denial_is_prompted_to_go_on_once() {
+        for (kind, stop) in [
+            (AgentKind::Agy, "end_turn"),
+            (AgentKind::Opencode, "cancelled"),
+        ] {
+            let (writes, events) = after_denial(kind, stop);
+            let follow = writes
+                .iter()
+                .find(|w| w["method"] == "session/prompt" && w["id"] == 5)
+                .unwrap_or_else(|| panic!("{kind:?}: no follow-up prompt in {writes:?}"));
+            let text = follow["params"]["prompt"][0]["text"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                text.contains("held: cmd:git push *") && text.contains("Go on"),
+                "{text}"
+            );
+            assert!(
+                !events.iter().any(|e| matches!(e, Event::TurnEnded { .. })),
+                "{kind:?}: the task must not end yet: {events:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn opencode_is_told_to_ask_unless_bypassed() {
+        let env = |bypass| {
+            let s = crate::Spec {
+                bypass,
+                ..spec(AgentKind::Opencode)
+            };
+            Acp::new(&s).env()
+        };
+        let asked = env(false);
+        let config: Value = serde_json::from_str(&asked[0].1).expect("json");
+        assert_eq!(asked[0].0, "OPENCODE_CONFIG_CONTENT");
+        assert_eq!(
+            config["permission"],
+            json!({ "bash": "ask", "edit": "ask" })
+        );
+        assert!(env(true).is_empty());
+        assert!(Acp::new(&spec(AgentKind::Agy)).env().is_empty());
     }
 
     #[test]
