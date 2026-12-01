@@ -3292,6 +3292,7 @@ mod tests {
             shape: None,
             max_steps: None,
             result_json: None,
+            hold: None,
             owner: comos_store::Owner {
                 repo: Some(repo.into()),
                 branch: None,
@@ -4022,6 +4023,7 @@ mod tests {
             shape: None,
             max_steps: None,
             result_json: None,
+            owner: Default::default(),
             created_at: now,
             updated_at: now,
         }
