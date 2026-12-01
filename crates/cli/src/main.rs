@@ -156,6 +156,12 @@ enum Cmd {
         /// Start the task in a new session: a new worker in this one's directory takes over.
         #[arg(long)]
         fresh: bool,
+        /// The pull request the task is about (URL or number).
+        #[arg(long)]
+        pr: Option<String>,
+        /// implementer or reviewer, on that pull request.
+        #[arg(long)]
+        role: Option<String>,
     },
     /// Workers and their state.
     Status {
@@ -198,7 +204,7 @@ enum Cmd {
         /// project.
         #[arg(long)]
         focus: Option<String>,
-        /// The view to open in: tree, graph, timeline or stats.
+        /// The view to open in: tree, graph, timeline, stats or board.
         #[arg(long, value_enum)]
         view: Option<top::state::View>,
     },
@@ -483,8 +489,10 @@ async fn run(cmd: Cmd, zone: time::UtcOffset) -> ExitCode {
             allow_read,
             allow_write,
             fresh,
+            pr,
+            role,
         } => {
-            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh });
+            let p = json!({ "as": caller(), "worker": worker, "prompt": prompt, "approvals": approvals, "policy": policy, "wall_s": wall_s, "check": check, "allow_read": allow_read, "allow_write": allow_write, "fresh": fresh, "pr": pr, "role": role });
             print(Client::new(paths).call("dispatch", p).await)
         }
         Cmd::Status { host } => print(

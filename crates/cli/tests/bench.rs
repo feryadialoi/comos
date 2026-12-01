@@ -53,8 +53,8 @@ fn check(r: &Value, rounds: u64) {
     assert_eq!(list["tools"].as_u64(), Some(18), "{r}");
     assert!(list["description_chars"].as_u64() < Some(2600), "{r}");
     // The bytes grew with the ComOS protocol's parameters (DESIGN.md section 5); the
-    // description characters above did not.
-    assert!(list["bytes"].as_u64() < Some(7200), "{r}");
+    // description characters above did not. 7500 since pr and role on comos_dispatch.
+    assert!(list["bytes"].as_u64() < Some(7500), "{r}");
     // Budgets (DESIGN.md section 16.8). Before the results were made lean, the same calls
     // took 7996 bytes in total and a waited-for message 763.
     let bytes = |tool: &str| results[tool]["bytes"].as_u64().expect("bytes");

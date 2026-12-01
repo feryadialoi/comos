@@ -84,10 +84,30 @@ pub struct Task {
     /// Paths outside the worker's directory its supervisor allowed under the worktree policy.
     #[serde(default, skip_serializing_if = "AllowPaths::is_empty")]
     pub allow: AllowPaths,
+    /// Which repo, branch and pull request the task is about, and whose it is (DESIGN.md 16.12).
+    #[serde(flatten)]
+    pub owner: Owner,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
     #[serde(with = "time::serde::rfc3339")]
     pub updated_at: OffsetDateTime,
+}
+
+/// What a task is about: the repo and branch its worker is in, the pull request it names, and
+/// whether the worker implements it or reviews it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Owner {
+    /// The worker's git remote, as `origin` says it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// A pull request URL or number.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pr: Option<String>,
+    /// `implementer` or `reviewer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 /// Paths a task's worker may use outside its own directory, by what it may do there.
@@ -196,6 +216,12 @@ fn task_from_row(row: &Row<'_>) -> rusqlite::Result<Task> {
             .get::<_, Option<String>>("allow")?
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default(),
+        owner: Owner {
+            repo: row.get("repo")?,
+            branch: row.get("branch")?,
+            pr: row.get("pr")?,
+            role: row.get("role")?,
+        },
         created_at: parse_ts(&row.get::<_, String>("created_at")?)?,
         updated_at: parse_ts(&row.get::<_, String>("updated_at")?)?,
     })
@@ -363,6 +389,9 @@ fn migrate(conn: &Connection) -> Result<()> {
     add("messages", "state", "TEXT")?;
     add("messages", "progress", "TEXT")?;
     add("tasks", "allow", "TEXT")?;
+    for column in ["repo", "branch", "pr", "role"] {
+        add("tasks", column, "TEXT")?;
+    }
     Ok(())
 }
 
@@ -623,8 +652,8 @@ impl Store {
 
     pub fn insert_task(&self, t: &Task) -> Result<()> {
         self.conn.execute(
-            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            "INSERT INTO tasks (id, worker, supervisor, prompt, approvals, policy, state, result, usage, \"check\", created_at, updated_at, handoff, handed_from, allow, repo, branch, pr, role)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 t.id.to_string(),
                 t.worker,
@@ -641,7 +670,11 @@ impl Store {
                 t.handoff,
                 t.handed_from.map(|id| id.to_string()),
                 (!t.allow.is_empty())
-                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default())
+                    .then(|| serde_json::to_string(&t.allow).unwrap_or_default()),
+                t.owner.repo,
+                t.owner.branch,
+                t.owner.pr,
+                t.owner.role,
             ],
         )?;
         Ok(())
@@ -761,6 +794,18 @@ impl Store {
         )?;
         let rows = stmt
             .query_map(params![limit], task_from_row)?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(rows)
+    }
+
+    /// The unfinished tasks that name the pull request `pr`, oldest first.
+    pub fn open_tasks_for_pr(&self, pr: &str) -> Result<Vec<Task>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM tasks WHERE pr = ?1 AND state NOT IN ('done', 'cancelled', 'failed')
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt
+            .query_map(params![pr], task_from_row)?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -1742,6 +1787,7 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            owner: Default::default(),
             created_at: now(),
             updated_at: now(),
         };
@@ -2193,6 +2239,7 @@ mod tests {
             handoff: None,
             handed_from: None,
             allow: Default::default(),
+            owner: Default::default(),
             created_at: now(),
             updated_at: now(),
         };
@@ -2289,6 +2336,41 @@ mod tests {
         let s = Store { conn };
         let got = s.task(id).expect("q").expect("kept");
         assert_eq!(got.policy, None);
+    }
+
+    #[test]
+    fn old_tasks_table_gains_the_owner_columns() {
+        let conn = Connection::open_in_memory().expect("open");
+        let id = Uuid::now_v7();
+        conn.execute_batch(&format!(
+            "CREATE TABLE tasks (
+                id TEXT PRIMARY KEY, worker TEXT NOT NULL, supervisor TEXT NOT NULL,
+                prompt TEXT NOT NULL, approvals TEXT NOT NULL, state TEXT NOT NULL,
+                result TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             INSERT INTO tasks VALUES ('{id}', 'w', 's', 'p', 'supervisor', 'done', NULL,
+                '2026-11-27T00:00:00Z', '2026-11-27T00:00:00Z');"
+        ))
+        .expect("old schema");
+        conn.execute_batch(SCHEMA).expect("schema");
+        migrate(&conn).expect("migrate");
+        migrate(&conn).expect("a second run changes nothing");
+        let s = Store { conn };
+        let mut t = s.task(id).expect("q").expect("kept");
+        assert_eq!(t.owner, Owner::default());
+        t.id = Uuid::now_v7();
+        t.state = "running".into();
+        t.owner = Owner {
+            repo: Some("https://github.com/a/b.git".into()),
+            branch: Some("feat".into()),
+            pr: Some("12".into()),
+            role: Some("implementer".into()),
+        };
+        s.insert_task(&t).expect("insert");
+        let got = s.task(t.id).expect("q").expect("task");
+        assert_eq!(got.owner, t.owner);
+        let open = s.open_tasks_for_pr("12").expect("q");
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, t.id);
     }
 
     #[test]

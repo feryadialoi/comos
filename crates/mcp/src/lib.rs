@@ -609,6 +609,8 @@ fn tools() -> Value {
                 "allow_read": text("worktree: dirs it may read (a,b)."),
                 "allow_write": text("worktree: and write."),
                 "fresh": flag("New session in its dir."),
+                "pr": text("PR URL/number; warns if owned."),
+                "role": { "type": "string", "enum": ["implementer", "reviewer"] },
             }),
             &["worker", "prompt"],
         ),
