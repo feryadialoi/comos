@@ -23,10 +23,13 @@ use std::collections::HashMap;
 
 use serde_json::{Value, json};
 
-use crate::{Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of};
+use crate::{
+    Command, Event, Out, Outcome, Protocol, Spec, Turn, Usage, compact, count, str_at, text_of,
+};
 
 pub struct Claude {
     model: Option<String>,
+    bypass: bool,
     effort: Option<String>,
     mcp: Option<crate::Mcp>,
     user_mcp: Option<std::path::PathBuf>,
@@ -53,6 +56,7 @@ impl Claude {
     pub fn new(spec: &Spec) -> Self {
         Claude {
             model: spec.model.clone(),
+            bypass: spec.bypass,
             effort: spec.effort.clone(),
             mcp: spec.mcp.clone(),
             user_mcp: spec.user_mcp.config.clone(),
@@ -161,14 +165,17 @@ impl Protocol for Claude {
             "stream-json",
             "--verbose",
             "--replay-user-messages",
-            "--permission-prompt-tool",
-            "stdio",
             // None of the user's, plugins' or claude.ai's servers: only those given here.
             "--strict-mcp-config",
         ]
         .iter()
         .map(|s| s.to_string())
         .collect();
+        if self.bypass {
+            a.push("--dangerously-skip-permissions".into());
+        } else {
+            a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+        }
         if let Some(m) = &self.model {
             a.extend(["--model".into(), m.clone()]);
         }
@@ -252,7 +259,9 @@ impl Protocol for Claude {
                         Some("text") => {
                             let text = str_at(&b, "/text").unwrap_or("").trim();
                             if !text.is_empty() {
-                                out.event(Event::Said { text: text.to_owned() });
+                                out.event(Event::Said {
+                                    text: text.to_owned(),
+                                });
                             }
                         }
                         _ => {}
@@ -426,6 +435,22 @@ mod tests {
             "{a:?}"
         );
         assert!(a.windows(2).any(|w| w == ["--model", "m1"]));
+        assert!(!a.iter().any(|x| x == "--dangerously-skip-permissions"));
+    }
+
+    #[test]
+    fn bypass_skips_permissions_instead_of_the_stdio_tool() {
+        let s = Spec {
+            bypass: true,
+            ..spec(AgentKind::Claude)
+        };
+        let a = Claude::new(&s).args();
+        assert!(
+            a.iter().any(|x| x == "--dangerously-skip-permissions"),
+            "{a:?}"
+        );
+        assert!(!a.iter().any(|x| x == "--permission-prompt-tool"), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["--model", "m1"]));
     }
 
     /// The policy needs all of a long request; only the display copy is cut.
@@ -544,7 +569,9 @@ mod tests {
             .enumerate()
             .map(|(i, d)| json!({ "task_id": format!("b{i}"), "task_type": "local_bash", "description": d }))
             .collect();
-        Step::Line(json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks }))
+        Step::Line(
+            json!({ "type": "system", "subtype": "background_tasks_changed", "tasks": tasks }),
+        )
     }
 
     /// A turn that ends with a background job running is not the task's end: the turn the CLI
@@ -564,14 +591,19 @@ mod tests {
         );
         assert!(ends(&events).is_empty(), "{events:?}");
         assert!(p.is_busy(), "the task goes on while the job runs");
-        let note = events.iter().any(|e| matches!(e, Event::Note { text }
-            if text.contains("1 background job(s) running") && text.contains("e2e flicker test")));
+        let note = events.iter().any(|e| {
+            matches!(e, Event::Note { text }
+            if text.contains("1 background job(s) running") && text.contains("e2e flicker test"))
+        });
         assert!(note, "{events:?}");
 
         // Its end, then the CLI's own turn about it.
         let (_, events) = run(
             &mut p,
-            vec![jobs(&[]), own_result("The flicker test passed against dev.")],
+            vec![
+                jobs(&[]),
+                own_result("The flicker test passed against dev."),
+            ],
         );
         assert_eq!(
             ends(&events),
@@ -615,19 +647,26 @@ mod tests {
         run(&mut p, waiting());
         // No turn runs, so nothing would answer an interrupt: the task ends cancelled now.
         let (writes, events) = run(&mut p, vec![Step::Cmd(Command::Cancel)]);
-        assert_eq!(
-            ends(&events),
-            [(Outcome::Cancelled, "started the server")]
+        assert_eq!(ends(&events), [(Outcome::Cancelled, "started the server")]);
+        assert!(
+            !writes
+                .iter()
+                .any(|w| w["request"]["subtype"] == json!("interrupt"))
         );
-        assert!(!writes.iter().any(|w| w["request"]["subtype"] == json!("interrupt")));
 
         let mut p = Claude::new(&spec(AgentKind::Claude));
         run(&mut p, waiting());
         let (writes, events) = run(&mut p, vec![Step::Cmd(Command::Steer("stop it".into()))]);
         assert!(ends(&events).is_empty());
-        assert_eq!(writes.last().expect("write")["message"]["content"], json!("stop it"));
+        assert_eq!(
+            writes.last().expect("write")["message"]["content"],
+            json!("stop it")
+        );
         // The steer's turn ends the task when no job is left.
-        let (_, events) = run(&mut p, vec![taken_up("stop it"), jobs(&[]), result("stopped")]);
+        let (_, events) = run(
+            &mut p,
+            vec![taken_up("stop it"), jobs(&[]), result("stopped")],
+        );
         assert_eq!(ends(&events), [(Outcome::Done, "stopped")]);
     }
 

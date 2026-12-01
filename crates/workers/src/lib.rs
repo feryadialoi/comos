@@ -4,7 +4,7 @@
 //! | Kind | Process | Protocol |
 //! |---|---|---|
 //! | agy, opencode | `agy acp`, `opencode acp` | ACP (JSON-RPC 2.0) |
-//! | claude | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` | stream-json + control requests |
+//! | claude | `claude -p --input-format stream-json --output-format stream-json --permission-prompt-tool stdio` (`--dangerously-skip-permissions` instead when bypassed) | stream-json + control requests |
 //! | codex | `codex app-server` | codex app-server JSON-RPC |
 //! | pi | `pi --mode rpc` | pi RPC (JSONL) |
 //!
@@ -64,6 +64,9 @@ pub struct Spec {
     /// Existing agent session to continue after a daemon restart.
     pub resume: Option<String>,
     pub mcp: Option<Mcp>,
+    /// The worker runs with its CLI's own permission bypass, so no approval reaches comosd
+    /// (spawn `permissions: "bypass"`, DESIGN.md section 11).
+    pub bypass: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,6 +342,29 @@ pub fn spawn_answerer(spec: &Spec) -> std::io::Result<Handle> {
     spawn_as(spec, false)
 }
 
+/// The company behind a worker's model, for `COMOS_PROVIDER`. agy, opencode and pi can run
+/// other vendors' models, so the model name decides where it can.
+pub fn provider(kind: AgentKind, model: Option<&str>) -> String {
+    let known = |name: &str| match name.to_ascii_lowercase().as_str() {
+        "anthropic" => Some("Anthropic"),
+        "openai" => Some("OpenAI"),
+        "google" => Some("Google"),
+        _ => None,
+    };
+    match kind {
+        AgentKind::Claude => "Anthropic".into(),
+        AgentKind::Codex => "OpenAI".into(),
+        AgentKind::Agy => match model {
+            Some(m) if m.to_ascii_lowercase().starts_with("claude") => "Anthropic".into(),
+            _ => "Google".into(),
+        },
+        _ => match model.and_then(|m| m.split_once('/')).map(|(p, _)| p) {
+            Some(p) if !p.is_empty() => known(p).unwrap_or(p).into(),
+            _ => "unknown".into(),
+        },
+    }
+}
+
 fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     let mut proto = protocol(spec);
     let mut cmd = tokio::process::Command::new(&spec.program);
@@ -355,6 +381,8 @@ fn spawn_as(spec: &Spec, worker: bool) -> std::io::Result<Handle> {
     if worker {
         // The `comos` CLI in its shells and tools acts as this worker (DESIGN.md section 10).
         cmd.env("COMOS_WORKER", &spec.name);
+        cmd.env("COMOS_PROVIDER", provider(spec.kind, spec.model.as_deref()));
+        cmd.env("COMOS_MODEL", spec.model.as_deref().unwrap_or("default"));
     } else {
         cmd.env_remove("COMOS_WORKER");
         // As the one-shot wake: on the process too, so a comos server the agent takes from its
@@ -663,8 +691,36 @@ mod tests {
         };
         let (args, env) = told(AgentKind::Pi, own_dir);
         assert!(!args.contains("--exclude-tools"), "{args}");
-        assert_eq!(env, [("PI_CODING_AGENT_DIR".to_owned(), "/h/worker-mcp/w.pi".to_owned())]);
+        assert_eq!(
+            env,
+            [(
+                "PI_CODING_AGENT_DIR".to_owned(),
+                "/h/worker-mcp/w.pi".to_owned()
+            )]
+        );
         assert_eq!(told(AgentKind::Pi, UserMcp::default()).1, Vec::new());
+    }
+
+    #[test]
+    fn provider_follows_the_kind_then_the_model() {
+        use super::provider;
+        assert_eq!(provider(AgentKind::Claude, Some("opus")), "Anthropic");
+        assert_eq!(provider(AgentKind::Codex, None), "OpenAI");
+        assert_eq!(provider(AgentKind::Agy, None), "Google");
+        assert_eq!(provider(AgentKind::Agy, Some("gemini-3")), "Google");
+        assert_eq!(provider(AgentKind::Agy, Some("Claude-Sonnet")), "Anthropic");
+        assert_eq!(
+            provider(AgentKind::Opencode, Some("anthropic/x")),
+            "Anthropic"
+        );
+        assert_eq!(provider(AgentKind::Opencode, Some("OpenAI/gpt")), "OpenAI");
+        assert_eq!(provider(AgentKind::Pi, Some("google/gemini")), "Google");
+        assert_eq!(
+            provider(AgentKind::Pi, Some("opencode-go/glm")),
+            "opencode-go"
+        );
+        assert_eq!(provider(AgentKind::Pi, Some("glm")), "unknown");
+        assert_eq!(provider(AgentKind::Opencode, None), "unknown");
     }
 
     pub(crate) fn spec(kind: AgentKind) -> Spec {
@@ -678,6 +734,7 @@ mod tests {
             resume: None,
             mcp: None,
             user_mcp: UserMcp::default(),
+            bypass: false,
         }
     }
 

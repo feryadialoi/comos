@@ -312,6 +312,7 @@ impl Daemon {
                     model: model.model.clone(),
                     effort: model.effort.clone(),
                     resume: job.resume.clone(),
+                    bypass: false,
                     mcp: Some(comos_workers::Mcp {
                         exe: self.exe.clone(),
                         env: vec![
