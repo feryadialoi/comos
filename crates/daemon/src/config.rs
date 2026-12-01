@@ -121,7 +121,9 @@ pub struct NotifyConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PolicyConfig {
-    /// Regexes matched against shell commands; any match holds the request for the supervisor.
+    /// Hold rules. An entry is a regex matched against what the shell runs, or `cmd:<glob>`
+    /// over each command's argv, or `mcp:<server>:<tool-glob>`. Any match holds the request
+    /// for the supervisor.
     pub hold: Vec<String>,
     /// Tool names the policy allows without asking, matched exactly.
     pub allow_tools: Vec<String>,
